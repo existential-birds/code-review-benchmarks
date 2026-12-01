@@ -1,8 +1,8 @@
 {
-  "source_commit": "ca1b35e18ecab8e6e4e5b6c1dad968c23ceb14af",
-  "version": "0.38.1",
-  "wheel_name": "daydream-0.38.1-py3-none-any.whl",
-  "wheel_sha256": "fad80899090eab46f1525b850b992792aa9201e3cf06eae427254252527c275e",
+  "source_commit": "86da3190036da2862eaa5dafe643aa94f8f559f3",
+  "version": "0.40.0",
+  "wheel_name": "daydream-0.40.0-py3-none-any.whl",
+  "wheel_sha256": "e6a34a59e810a472283f96c2363a647efd96367184cdb53fc776e1f3c1360b9b",
   "codex_cli": "0.171.0",
   "pi_cli": "1.6.0"
 }

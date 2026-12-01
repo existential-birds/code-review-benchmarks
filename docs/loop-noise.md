@@ -11,7 +11,7 @@ written by [`loop/noise.py`](../loop/noise.py); the settings it derives are in
 ## What was measured
 
 - **Build:** Daydream 0.38.1 (`ca1b35e18ecab8e6e4e5b6c1dad968c23ceb14af`,
-  `existential-birds/daydream#1983`), the pinned build.
+  `existential-birds/daydream#1983`), the build pinned when this was measured.
 - **Reviewer slot:** `harness = "daydream"`, `backend = "pi"`, `provider = "openrouter"`,
   `model = "deepseek/deepseek-v4.1-flash-1017"`, `effort = "default"`.
 - **Cases:** the loop's climb set, 50 pull requests from ReviewBench's dev split,

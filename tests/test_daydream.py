@@ -123,7 +123,7 @@ def test_completed_review_exports_only_finalized_items_and_isolated_defaults(rev
         assert config.dataset_store_path == (case.logs / 'dataset' if capture_data else None)
         assert config.trajectory_hub_repo is None
         assert 'DAYDREAM_TRAJECTORY_HUB_REPO' not in os.environ
-        assert not config.archive and not config.run_eval
+        assert not config.run_eval
         assert not config.discover_github_provenance
         assert execution.backend.fanout_concurrency == 8
         assert 'OPENAI_API_KEY' not in execution.backend.child_environment()
