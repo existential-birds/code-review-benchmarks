@@ -152,7 +152,7 @@ def _configuration(config, backend) -> dict:
     return {
         **{name: getattr(config, name) for name in ('backend', 'output_mode', 'flow_name',
             'non_interactive', 'dataset_capture', 'dataset_capture_disabled',
-            'dataset_store_path', 'trajectory_hub_repo', 'archive', 'run_eval',
+            'dataset_store_path', 'trajectory_hub_repo', 'run_eval',
             'discover_github_provenance', 'base', 'approved_head_sha', 'model', 'reasoning_effort')},
         'file_config': asdict(config.file_config),
         'review_profile': {'source_kind': config.review_profile.source_kind,
@@ -215,12 +215,12 @@ def _changed_outside_review(status: str) -> bool:
 
 
 @contextmanager
-def _isolated_environment(private: Path):
+def _isolated_environment():
     previous = dict(os.environ)
     controls = {key: value for key, value in previous.items()
         if key in {'PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}}
     os.environ.clear()
-    os.environ.update(controls, DAYDREAM_ARCHIVE_DIR=str(private / 'archive'))
+    os.environ.update(controls)
     try:
         yield controls
     finally:
@@ -332,7 +332,7 @@ async def review_once(*, case_dir: Path, artifacts: Path, agent_logs: Path,
             staged = private / 'run-artifacts'
             staged.mkdir()
             source = dict(os.environ)
-            with (_isolated_environment(private) as controls,
+            with (_isolated_environment() as controls,
                   _reviewer_controls(reviewer, case.get('reviewer_credential'), credential_home,
                                      private, source) as added):
                 controls.update(added)
@@ -341,7 +341,7 @@ async def review_once(*, case_dir: Path, artifacts: Path, agent_logs: Path,
                     model=_setting(reviewer['model']), reasoning_effort=_setting(reviewer['effort']),
                     non_interactive=True, dataset_capture=capture_data, dataset_capture_disabled=not capture_data,
                     dataset_store_path=agent_logs / 'dataset' if capture_data else None,
-                    archive=False, run_eval=False,
+                    run_eval=False,
                     discover_github_provenance=False, base=expected['base_sha'],
                     approved_head_sha=expected['head_sha'], file_config=DaydreamFileConfig(),
                     review_profile=ResolvedProfile(profile=build_default_profile(), source_kind='default'),

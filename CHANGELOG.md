@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Pin Daydream [`0.40.0`](https://github.com/existential-birds/daydream/releases/tag/v0.40.0) (`86da319`)
+  in `benchmarks/daydream/build.json`, from `0.38.1` at `ca1b35e`. Catalogs and loop runs built for
+  `ca1b35e` must be regenerated, since the agent and the loop refuse a different pin; the first loop
+  run on the new pin may show a pin gap from 0.40.0's behavior changes, such as exploration
+  specialists' 50-call budget ([existential-birds/daydream#1993](https://github.com/existential-birds/daydream/issues/1993)).
+
+### Removed
+
+- The reviewer's private `DAYDREAM_ARCHIVE_DIR` redirect and `archive=False`, and `archive` from the
+  recorded `resolved_configuration`: Daydream 0.40.0's dump is the run bundle's only destination
+  ([existential-birds/daydream#1988](https://github.com/existential-birds/daydream/issues/1988)).
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

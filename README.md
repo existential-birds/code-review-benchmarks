@@ -13,8 +13,8 @@ comparable with either benchmark's published results, because the judge differs;
 see [score equivalence](docs/citing.md#score-equivalence).
 
 Every benchmark runs the one Daydream build pinned in
-[`benchmarks/daydream/build.json`](benchmarks/daydream/build.json), currently unreleased
-`main` at `ca1b35e` (Daydream `0.38.1` plus the OpenRouter socket-retry fix). To measure another
+[`benchmarks/daydream/build.json`](benchmarks/daydream/build.json), currently the
+[Daydream `0.40.0`](https://github.com/existential-birds/daydream/releases/tag/v0.40.0) release at `86da319`. To measure another
 version, change that file, run `make setup` and regenerate the catalogs; Harbor
 refuses to run a task generated for a different pin. To score an unreleased commit
 without changing the pin, build it with `--candidate <commit>` and pass the
