@@ -1,6 +1,7 @@
-"""Remove what a finished iteration no longer needs, keeping what records it.
+"""Remove what the loop no longer needs, keeping what records it.
 
     .venv/bin/python -m loop.prune --run <run> [--dry-run]
+    .venv/bin/python -m loop.prune --expired [--dry-run]
 
 Run it from the repository root, as ``loop.iterate``; the loop calls ``prune`` between
 iterations. The ledger ``loop-runs/<run>/ledger.jsonl`` decides. For every iteration
@@ -27,6 +28,20 @@ those of trials that never ended. The build cache is not pruned: ``docker builde
 prune`` can't select one catalog's cache, and a candidate's layers sit on layers every
 catalog shares.
 
+``--expired`` removes, across every run, what no run can use again; ``loop.run`` calls it
+each time it starts or resumes, so nothing needs remembering. A ``loop.rounds`` folder,
+``artifacts/loop/<name>/`` or one under ``confirmations/``, is expired once its newest
+round finished more than ``baseline_max_age_days`` ago, the age past which no baseline is
+compared with: then its catalog, its jobs, the images its trials left behind and, for
+a baseline, its evidence pack ``.cache/loop/evidence/<name>`` go, as does a pack that age
+whose baseline's folder is gone. These stay, whatever
+their age: the ``summary.json`` of every folder; the ledgers and patches; and under
+``confirmations/``, ``uses.json``, each candidate's ``verdict.json``, ``result.json`` and
+``request.json``. Nothing is expired while a round of it is still started, nor a
+confirmation with no verdict yet, nor anything of a run whose ledger doesn't end in a stop,
+or that ``loop.run`` is resuming, which a resume may still need: its own folders, its
+baseline's and its baseline's held-out rounds.
+
 ``--dry-run`` lists what would go and removes nothing. Prints JSON: each item with its
 bytes, their total ``bytes`` and ``bytes_freed``. An image's bytes are Docker's size,
 which counts the layers it shares with other images. Exits 1 when an item couldn't be
@@ -37,6 +52,9 @@ called by the loop between iterations.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -45,7 +63,7 @@ import shutil
 import subprocess
 import sys
 
-from loop import guard, iterate, ledger, rounds, settings
+from loop import confirm, evidence, guard, iterate, ledger, rounds, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 # benchmarks.daydream.build's CANDIDATES and loop.propose's folders, under the root.
@@ -112,6 +130,10 @@ def _remove(item: dict, root: Path) -> None:
             result = docker('image', 'rm', item['image'])
             if result.returncode:
                 raise RuntimeError(f'docker image rm failed: {result.stderr.strip()}')
+    elif item['kind'] == 'evidence':
+        # Made read-only by loop.evidence; writable again so its files can be unlinked.
+        evidence._set_mode(root / item['path'], 0o644, 0o755)
+        shutil.rmtree(root / item['path'])
     elif item['kind'] == 'worktree':
         guard.git(root / iterate.CLONE, 'worktree', 'remove', '--force', str(root / item['path']))
     else:
@@ -154,7 +176,83 @@ def prune(run: str, loaded: settings.Settings, *, dry_run: bool = False, between
         images = _images(wanted)
     except RuntimeError as error:
         images = [dict(iteration=None, kind='image', image=None, bytes=0, error=str(error))]
-    items = images + items
+    return dict(run=run) | _apply(images + items, dry_run, root)
+
+
+def _in_use(root: Path, resuming: str | None) -> tuple[set[Path], set[str]]:
+    """What a run whose ledger doesn't end in a stop, or the one being resumed, may still use: its ``loop.rounds``
+    folders and its baseline's, and its baseline commits, whose held-out rounds ``loop.confirm`` reuses."""
+    folders, commits, runs = set(), set(), root / 'loop-runs'
+    summaries = {hashlib.sha256(path.read_bytes()).hexdigest(): path.parent
+                 for path in (root / rounds.ARTIFACTS).glob('*/summary.json')}
+    for folder in sorted(runs.iterdir()) if runs.is_dir() else []:
+        entries = ledger.read(folder) if (folder / 'ledger.jsonl').is_file() else []
+        if not entries or entries[-1]['kind'] == 'stop' and folder.name != resuming:
+            continue
+        start = entries[0]
+        folders |= set((root / rounds.ARTIFACTS).glob(f'{glob.escape(start["run"])}-*'))
+        if base := summaries.get(start['baseline_summary_sha256']):
+            folders |= {base, base.with_name(f'{base.name}-check')}
+        commits.add(start['baseline_commit'])
+    return folders, commits
+
+
+def _needed(folder: Path, jobs_dir: Path, in_use: tuple[set[Path], set[str]], age_days: float, at: datetime,
+            root: Path) -> bool:
+    """Whether a ``loop.rounds`` folder may still be scored or read: in use, started, unconfirmed or recent."""
+    folders, commits = in_use
+    summary = json.loads((folder / 'summary.json').read_text())
+    if folder in folders or any(entry['state'] == 'started' for entry in summary.get('jobs', [])):
+        return True
+    if folder.is_relative_to(root / confirm.CONFIRMATIONS):
+        # <candidate>/<benchmark> or baselines/<commit>/<benchmark>, under pilots/<N>/ for a pilot.
+        side = folder.parent
+        if side.parent.name == 'baselines' and side.name in commits:
+            return True
+        if side.parent.name != 'baselines' and not (side / 'verdict.json').exists():
+            return True
+    return (at - rounds.finished_at(folder / 'summary.json', jobs_dir)).total_seconds() / 86400 <= age_days
+
+
+def expired(loaded: settings.Settings, *, dry_run: bool = False, root: Path = ROOT, at: datetime | None = None,
+            resuming: str | None = None) -> dict:
+    """Remove, or with dry_run list, the catalogs, jobs, images and evidence packs of every ``loop.rounds``
+    folder older than ``baseline_max_age_days`` that nothing still needs, keeping every record."""
+    at, in_use, held_out = at or datetime.now(timezone.utc), _in_use(root, resuming), root / confirm.CONFIRMATIONS
+    found = [(path.parent, root / rounds.JOBS) for path in sorted((root / rounds.ARTIFACTS).glob('*/summary.json'))]
+    found += [(path.parent, path.parent / 'jobs') for path in sorted(held_out.rglob('summary.json'))
+              if 'jobs' not in path.relative_to(held_out).parts]
+    paths, wanted = [], []
+    for folder, jobs_dir in found:
+        if _needed(folder, jobs_dir, in_use, loaded['baseline_max_age_days'], at, root):
+            continue
+        name = str(folder.relative_to(root))
+        jobs = [jobs_dir / entry['job'] for entry in json.loads((folder / 'summary.json').read_text())['jobs']]
+        wanted += [(name, image(trial.name)) for job in jobs if job.is_dir() for trial in sorted(job.iterdir())
+                   if trial.is_dir()]
+        paths.append((name, 'catalog', folder / 'catalog'))
+        if folder.is_relative_to(held_out):
+            # A confirmation's jobs folder is its own.
+            paths.append((name, 'job', jobs_dir))
+        else:
+            paths += [(name, 'job', job) for job in jobs]
+            paths.append((name, 'evidence', root / iterate.EVIDENCE / folder.name))
+    # A pack whose baseline's summary is gone can't be used again.
+    packs = root / iterate.EVIDENCE
+    paths += [(str(pack.relative_to(root)), 'evidence', pack) for pack in sorted(packs.iterdir() if packs.is_dir() else [])
+              if not (root / rounds.ARTIFACTS / pack.name / 'summary.json').exists()
+              and (at.timestamp() - pack.stat().st_mtime) / 86400 > loaded['baseline_max_age_days']]
+    items = [dict(name=name, kind=kind, path=str(path.relative_to(root)), bytes=size(path))
+             for name, kind, path in paths if path.exists() or path.is_symlink()]
+    try:
+        images = [dict(name=item.pop('iteration'), **item) for item in _images(wanted)]
+    except RuntimeError as error:
+        images = [dict(name=None, kind='image', image=None, bytes=0, error=str(error))]
+    return _apply(images + items, dry_run, root)
+
+
+def _apply(items: list[dict], dry_run: bool, root: Path) -> dict:
+    """Remove the items, unless dry_run, recording each one's error; the totals."""
     if not dry_run:
         for item in items:
             if 'error' in item:
@@ -164,16 +262,22 @@ def prune(run: str, loaded: settings.Settings, *, dry_run: bool = False, between
             except (OSError, RuntimeError) as error:
                 item['error'] = str(error)
     total = sum(item['bytes'] for item in items)
-    return dict(run=run, dry_run=dry_run, items=items, bytes=total,
+    return dict(dry_run=dry_run, items=items, bytes=total,
                 bytes_freed=0 if dry_run else sum(item['bytes'] for item in items if 'error' not in item))
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--run', required=True, type=ledger._run_name, help='The run, a folder name under loop-runs/')
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument('--run', type=ledger._run_name, help='The run, a folder name under loop-runs/')
+    which.add_argument('--expired', action='store_true', help='What no run can use again, across every run')
     parser.add_argument('--dry-run', action='store_true', help='List what would go and its size; remove nothing')
     arguments = parser.parse_args(argv)
     try:
+        if arguments.expired:
+            result = expired(settings.load(), dry_run=arguments.dry_run, root=ROOT)
+            print(json.dumps(result, indent=2))
+            return 1 if any('error' in item for item in result['items']) else 0
         # The run's own settings, as it recorded them at its start.
         entries = ledger.read(ROOT / 'loop-runs' / arguments.run)
         recorded = (entries[0].get('settings', {}) if entries else {})
