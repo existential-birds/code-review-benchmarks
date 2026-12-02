@@ -428,7 +428,7 @@ def test_a_pi_review_runs_daydreams_pi_backend_with_the_slots_model_and_only_its
                         agent_dir=[], quiet=entrypoint.PI_QUIET)
     proof = (case.artifacts / 'daydream/execution.json').read_text()
     record = json.loads(proof)
-    assert record['reviewer'] == dict(PI, effort='high') and record['status'] == 'completed_empty'
+    assert record['reviewer'] == dict(PI, effort='high', system1='off') and record['status'] == 'completed_empty'
     assert record['resolved_configuration']['backend'] == 'pi'
     assert record['resolved_configuration']['pi_provider'] == 'openrouter'
     # The key reaches Pi alone: no artifact or log holds it.
@@ -463,6 +463,8 @@ def test_the_reviewer_slots_system1_is_what_daydream_reads_with_its_openrouter_k
     monkeypatch.setattr(runner, 'run', inference)
     assert run_case(case) == 0
     assert seen == dict(flags, key='synthetic-openrouter-key' if system1 != 'off' else None)
+    # The trial's own record says which System 1 setting it ran.
+    assert json.loads((case.artifacts / 'daydream/execution.json').read_text())['reviewer']['system1'] == system1
     assert 'DAYDREAM_SYSTEM1_ENABLED' not in os.environ
     for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]:
         assert not path.is_file() or b'synthetic-openrouter-key' not in path.read_bytes(), path

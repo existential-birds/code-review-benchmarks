@@ -317,7 +317,8 @@ async def review_once(*, case_dir: Path, artifacts: Path, agent_logs: Path,
         case = json.loads((case_dir / 'case.json').read_text())
         repository, output, translate = Path(case['repository']), Path(case['findings']), FORMATS[case['format']]
         reviewer = case['reviewer']
-        record['reviewer'] = {key: reviewer[key] for key in ('harness', 'backend', 'provider', 'model', 'effort')}
+        record['reviewer'] = {**{key: reviewer[key] for key in ('harness', 'backend', 'provider', 'model', 'effort')},
+                              'system1': reviewer.get('system1', 'off')}
         backend_name = reviewer['backend']
         if prior_execution or output.exists() or (agent_logs / 'daydream').exists():
             raise ValueError('Prior reviewer artifacts exist; use a fresh trial')
