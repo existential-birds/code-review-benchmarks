@@ -442,6 +442,21 @@ def test_the_run_prunes_between_iterations_through_loop_prune(loop, monkeypatch)
                                                                              root=loop.root))]
 
 
+def test_a_start_and_a_resume_first_prune_what_no_run_can_use_again(loop, monkeypatch):
+    swept = []
+
+    def expired(loaded, **options):
+        # Before the canary: the ledger has no run-start yet, or only the stop a resume continues from.
+        assert options == dict(root=loop.root, resuming='run-a')
+        swept.append(kinds(loop.entries()) if (loop.root / 'loop-runs/run-a/ledger.jsonl').exists() else [])
+        return {}
+    monkeypatch.setitem(sys.modules, 'loop.prune', SimpleNamespace(
+        prune=lambda run, loaded, **options: {}, expired=expired))
+    assert loop.run('--run', 'run-a', '--set', 'run_max_iterations=1', iterations=['rejected']) == 0
+    assert loop.run('--resume', 'run-a', '--set', 'run_max_iterations=2', iterations=['rejected']) == 0
+    assert swept == [[], ['run-start', '#1 rejected', 'stop']]
+
+
 def test_the_run_prunes_after_the_limit_check_has_read_the_trial_logs(loop, monkeypatch):
     # An invalid iteration whose limit shows only in its trial logs, and a prune that removes every job at once,
     # as keep_rejected_jobs = 0 would: the run still sees the limit and waits.
@@ -463,7 +478,7 @@ def test_the_run_prunes_after_the_limit_check_has_read_the_trial_logs(loop, monk
         shutil.rmtree(loop.root / 'jobs')
         return {}
     monkeypatch.setattr(looprun, 'iterate', iterate)
-    monkeypatch.setitem(sys.modules, 'loop.prune', SimpleNamespace(prune=prune))
+    monkeypatch.setitem(sys.modules, 'loop.prune', SimpleNamespace(prune=prune, expired=lambda loaded, **options: {}))
     assert loop.run('--run', 'run-a', '--set', 'run_max_iterations=2', iterations=['invalid', 'rejected']) == 0
     assert loop.sleeps == [3600]
     assert pruned == [['run-a-1-climb-round-1-attempt-1'], ['run-a-2-climb-round-1-attempt-1']]

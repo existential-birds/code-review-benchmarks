@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `loop.prune --expired`, run by `loop.run` at every start and resume: removes the catalogs,
+  Harbor jobs, left-over images and evidence packs of loop rounds older than
+  `baseline_max_age_days` that no unfinished run or pending confirmation needs, keeping
+  ledgers, patches, summaries, verdicts and the held-out use count.
+
 ### Changed
 
 - Pin Daydream [`0.40.0`](https://github.com/existential-birds/daydream/releases/tag/v0.40.0) (`86da319`)

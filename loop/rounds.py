@@ -45,6 +45,7 @@ Codex reviewer needs ``REVIEWER_CODEX_AUTH_DIR``; a keyed provider needs its key
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import fcntl
 import json
 import os
@@ -87,6 +88,21 @@ def finished(job: str, jobs_dir: Path | None = None) -> bool:
         return json.loads(((jobs_dir or JOBS) / job / 'result.json').read_text()).get('finished_at') is not None
     except (OSError, ValueError):
         return False
+
+
+def finished_at(path: Path, jobs_dir: Path | None = None) -> datetime:
+    """When the summary at ``path``'s newest round finished, by Harbor's job result, or else the summary's
+    modification time."""
+    times = []
+    for entry in json.loads(path.read_text()).get('rounds', []):
+        try:
+            when = datetime.fromisoformat(json.loads(((jobs_dir or JOBS) / entry['job'] / 'result.json').read_text())
+                                          ['finished_at'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        # Harbor writes the machine's local time without a zone.
+        times.append(when.astimezone() if when.tzinfo is None else when)
+    return max(times, default=None) or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
 
 
 def _reviewbench_pool(rewards: list[dict | None]) -> dict:

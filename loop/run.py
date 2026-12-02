@@ -19,6 +19,9 @@ run-start entry, with the effective settings and the reviewer and judge slots. T
 run on a new pin first reports any gap beyond the noise between its baseline and the last
 merged winner's dev scores.
 
+It first removes, with ``loop.prune --expired``, what no run can use again, so old
+catalogs, jobs and evidence packs never pile up; every record stays.
+
 Repeat: before each iteration, the stop rules below; every ``canary_every`` iterations,
 the canary again; then one iteration with ``loop.iterate``, and ``loop.prune`` between
 iterations. After ``accepted-on-dev``, ``loop.confirm`` runs as a
@@ -160,12 +163,13 @@ def confirm(baseline: str, candidate: str, loaded: settings.Settings) -> tuple[s
     return (word, '') if word else (None, 'loop.confirm exited 0 and wrote no verdict')
 
 
-def prune(run: str, loaded: settings.Settings) -> dict | None:
-    """``loop.prune`` between iterations: ``prune(run, loaded, between_iterations=True)``. A failed prune is
-    reported and the run goes on."""
+def prune(run: str, loaded: settings.Settings, *, expired: bool = False) -> dict | None:
+    """``loop.prune`` between iterations, ``prune(run, loaded, between_iterations=True)``, or as the run starts or
+    resumes, ``expired(loaded, resuming=run)``. A failed prune is reported and the run goes on."""
     pruning = importlib.import_module('loop.prune')
     try:
-        result = pruning.prune(run, loaded, between_iterations=True, root=ROOT)
+        result = (pruning.expired(loaded, root=ROOT, resuming=run) if expired
+                  else pruning.prune(run, loaded, between_iterations=True, root=ROOT))
     except (OSError, RuntimeError, ValueError) as error:
         print(f'loop.prune failed, and the run goes on: {error}', file=sys.stderr)
         return None
@@ -236,20 +240,6 @@ def lock(run: str):
         yield
 
 
-def _finished_at(summary: dict, path: Path) -> datetime:
-    """When the summary's newest round finished, by Harbor's job result, or else the summary's modification time."""
-    times = []
-    for entry in summary.get('rounds', []):
-        try:
-            when = datetime.fromisoformat(json.loads((rounds.JOBS / entry['job'] / 'result.json').read_text())
-                                          ['finished_at'])
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        # Harbor writes the machine's local time without a zone.
-        times.append(when.astimezone() if when.tzinfo is None else when)
-    return max(times, default=None) or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-
-
 def _unusable(path: Path, loaded: settings.Settings) -> str | None:
     """Why a baseline summary can't serve this run, or None."""
     if not path.is_file():
@@ -260,7 +250,7 @@ def _unusable(path: Path, loaded: settings.Settings) -> str | None:
         return f"{path} is not the pinned build {build.BUILD['source_commit']} on {sets.CLIMB}"
     if len(summary.get('rounds', [])) != loaded['rounds']:
         return f'{path} has {len(summary.get("rounds", []))} rounds, not {loaded["rounds"]}'
-    age = (now() - _finished_at(summary, path)).total_seconds() / 86400
+    age = (now() - rounds.finished_at(path)).total_seconds() / 86400
     if age > loaded['baseline_max_age_days']:
         return f'{path} is {age:.1f} days old, past baseline_max_age_days {loaded["baseline_max_age_days"]:g}'
     return None
@@ -492,6 +482,7 @@ def start(run: str, baseline_name: str | None, overrides: dict) -> int:
     with lock(run):
         if (folder / 'ledger.jsonl').exists():
             raise ValueError(f'{run} has a ledger already; continue it with --resume {run}, or choose a new name')
+        prune(run, loaded, expired=True)
         try:
             result = _canary(canary_name(run, 0), loaded, dict(waited=False))
         except Stop as stop:
@@ -529,6 +520,7 @@ def resume(run: str, overrides: dict) -> int:
         with open(folder / 'resumes.jsonl', 'a') as file:
             file.write(json.dumps(dict(time=now().isoformat(timespec='seconds'), suite_commit=commit,
                                        overrides=overrides), allow_nan=False) + '\n')
+        prune(run, loaded, expired=True)
         return finish(run, loaded, resumed=True)
 
 

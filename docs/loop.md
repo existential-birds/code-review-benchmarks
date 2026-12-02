@@ -125,6 +125,23 @@ gate, the climb- and check-set scores and the cost. A confirmation holds one wor
 held-out score is ever recorded. Each `--resume` adds a line to
 `loop-runs/<run>/resumes.jsonl` with the settings it changed.
 
+## Disk space
+
+The loop cleans up after itself; nothing needs deleting by hand. Between iterations it
+removes a rejected iteration's catalogs, candidate build and left-over images. Each start
+or resume also removes, across every run, the catalogs, Harbor jobs and evidence packs of
+rounds older than `baseline_max_age_days`, since no baseline that old is compared with.
+Records always stay: ledgers, patches, every `summary.json`, and under `confirmations/`
+the held-out use count `uses.json` and each candidate's verdict and result. Deleting
+`confirmations/` by hand resets that count, so leave it to the loop. To see what would go
+now:
+
+```sh
+.venv/bin/python -m loop.prune --expired --dry-run
+```
+
+The exact rules are in [`loop/prune.py`](../loop/prune.py).
+
 ## Change a setting
 
 Every setting and its reason is in [`loop/settings.toml`](../loop/settings.toml), including

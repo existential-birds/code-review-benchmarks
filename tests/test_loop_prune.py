@@ -1,11 +1,12 @@
 """loop.prune on a made-up run: test_loop_iterate.py's iterations, with a stand-in for Docker."""
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 
 import pytest
 
-from loop import ledger, prune, settings
-from test_loop_iterate import LIMITS, loop, worktree  # noqa: F401 (loop is a fixture)
+from loop import evidence, ledger, prune, settings
+from test_loop_iterate import LIMITS, PIN, loop, worktree  # noqa: F401 (loop is a fixture)
 from test_loop_rounds import workspace  # noqa: F401 (a fixture loop uses)
 
 
@@ -176,3 +177,74 @@ def test_prune_works_on_its_root_from_any_working_directory(loop, docker, tmp_pa
     # The run's catalog under its root went; the like-named one under the working directory stayed.
     assert not (loop.root / 'artifacts/loop/run-a-1-climb/catalog').exists()
     assert (elsewhere / 'artifacts/loop/run-a-1-climb/catalog').is_dir()
+
+
+def confirmation(root, folder, job='round-1-attempt-1'):
+    """A loop.confirm side's folder under confirmations/: its summary, catalog and own jobs folder."""
+    (root / folder / 'catalog/task').mkdir(parents=True)
+    (root / folder / 'catalog/task/task.toml').write_text('x')
+    (root / folder / f'jobs/{job}/case-a__abc').mkdir(parents=True)
+    (root / folder / f'jobs/{job}/result.json').write_text('{}')
+    (root / folder / 'summary.json').write_text(json.dumps(dict(jobs=[dict(round=1, job=job, state='finished')])))
+
+
+def test_expired_takes_the_bulk_no_run_can_use_again_and_keeps_every_record(loop, docker):  # noqa: F811
+    first = loop.run(['base'])
+    assert first['verdict']['verdict'] == 'rejected'
+    root, later = loop.root, datetime.now(timezone.utc) + timedelta(days=30)
+    # The baseline's evidence pack, read-only as loop.evidence leaves it, and one whose baseline is gone.
+    for name in ('base', 'gone'):
+        (root / f'.cache/loop/evidence/{name}').mkdir(parents=True, exist_ok=True)
+        (root / f'.cache/loop/evidence/{name}/index.json').write_text('{}')
+        evidence._set_mode(root / f'.cache/loop/evidence/{name}', 0o444, 0o555)
+    held = {'confirmations/uses.json', f'confirmations/{"c" * 40}/verdict.json',
+            f'confirmations/{"c" * 40}/result.json', f'confirmations/{"c" * 40}/request.json'}
+    for path in held:
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text('{}')
+    confirmation(root, f'confirmations/{"c" * 40}/reviewbench')
+    confirmation(root, f'confirmations/baselines/{PIN}/reviewbench')
+    # A confirmation still waiting for its verdict.
+    confirmation(root, f'confirmations/{"d" * 40}/reviewbench')
+    loaded = settings.load(**LIMITS)
+
+    # Nothing is old enough yet.
+    assert prune.expired(loaded, root=root)['items'] == []
+
+    # The run hasn't stopped, so its folders, its baseline's and its baseline commit's held-out rounds stay.
+    listed = prune.expired(loaded, root=root, at=later, dry_run=True)
+    assert {(item['name'], item['kind']) for item in listed['items']} == {
+        (f'confirmations/{"c" * 40}/reviewbench', 'catalog'), (f'confirmations/{"c" * 40}/reviewbench', 'job'),
+        ('.cache/loop/evidence/gone', 'evidence')}
+    assert listed['bytes_freed'] == 0 and (root / '.cache/loop/evidence/gone').is_dir()
+
+    ledger.append(root / 'loop-runs/run-a', 'stop', dict(reason='plateau'))
+    # Stopped, but being resumed: still in use.
+    assert {item['name'] for item in prune.expired(loaded, root=root, at=later, dry_run=True, resuming='run-a')[
+        'items']} == {item['name'] for item in listed['items']}
+    before = files(root)
+    removed = prune.expired(loaded, root=root, at=later)
+    images = {image('case-a', 'run-a-1-climb-round-1-attempt-1'), image('case-b', 'run-a-1-climb-round-1-attempt-1'),
+              image('case-a', 'base-round-1-attempt-1')}
+    assert {item['image'] for item in removed['items'] if item['kind'] == 'image'} == images
+    assert all('error' not in item for item in removed['items']) and removed['bytes_freed'] == removed['bytes'] > 0
+    left = files(root)
+    for gone in ('artifacts/loop/base/catalog', 'artifacts/loop/run-a-1-climb/catalog', 'jobs',
+                 '.cache/loop/evidence', f'confirmations/{"c" * 40}/reviewbench/catalog',
+                 f'confirmations/{"c" * 40}/reviewbench/jobs', f'confirmations/baselines/{PIN}/reviewbench/jobs'):
+        assert under(before, gone) and not under(left, gone), gone
+    # Every record stays, and the confirmation with no verdict keeps everything.
+    assert {'loop-runs/run-a/ledger.jsonl', 'loop-runs/run-a/patches/1.patch', 'artifacts/loop/base/summary.json',
+            'artifacts/loop/run-a-1-climb/summary.json', f'confirmations/{"c" * 40}/reviewbench/summary.json',
+            f'confirmations/baselines/{PIN}/reviewbench/summary.json', *held,
+            *under(before, f'confirmations/{"d" * 40}')} <= left
+    assert prune.expired(loaded, root=root, at=later)['items'] == []
+
+
+def test_expired_from_the_command_line(loop, docker, monkeypatch, capsys):  # noqa: F811
+    loop.run(['base'])
+    monkeypatch.setattr(prune, 'ROOT', loop.root)
+    assert prune.main(['--expired', '--dry-run']) == 0
+    assert json.loads(capsys.readouterr().out) == dict(dry_run=True, items=[], bytes=0, bytes_freed=0)
+    with pytest.raises(SystemExit):
+        prune.main(['--expired', '--run', 'run-a'])
