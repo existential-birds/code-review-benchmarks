@@ -30,6 +30,12 @@ CODEX_LOGIN_DIR = Path('/run/reviewer-codex')
 DEFAULT = 'default'
 # Pi makes no update checks, downloads or install telemetry from a task container.
 PI_QUIET = {'PI_OFFLINE': '1', 'PI_TELEMETRY': '0', 'PI_SKIP_VERSION_CHECK': '1'}
+# The reviewer slot's system1 (loop/slots.py) as Daydream's flags: base is what DAYDREAM_SYSTEM1_ENABLED alone turns
+# on; all adds every on/off opt-in of a committed review (Daydream 0.39.0's changelog). Jev, Daydream's default
+# System 1 model, reads the Pi reviewer's OpenRouter key.
+SYSTEM1 = {'off': {}, 'base': {'DAYDREAM_SYSTEM1_ENABLED': '1'},
+           'all': {'DAYDREAM_SYSTEM1_ENABLED': '1', 'DAYDREAM_SYSTEM1_SKIP_NON_BEHAVIORAL': '1',
+                   'DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS': '1', 'DAYDREAM_SYSTEM1_GATE_CROSS_ASSIGNMENT': '1'}}
 
 
 def _write_json(path: Path, value) -> None:
@@ -336,6 +342,10 @@ async def review_once(*, case_dir: Path, artifacts: Path, agent_logs: Path,
                   _reviewer_controls(reviewer, case.get('reviewer_credential'), credential_home,
                                      private, source) as added):
                 controls.update(added)
+                if flags := SYSTEM1[reviewer.get('system1', 'off')]:
+                    # Outside a hosted review Daydream's System 1 reads the process environment, not the
+                    # backend's: the flags and the OpenRouter key Jev is called with go there, and only then.
+                    os.environ.update(flags | {'OPENROUTER_API_KEY': controls['OPENROUTER_API_KEY']})
                 backend = BackendExecutionInput.from_environment(controls, backend=backend_name)
                 config = RunConfig(target=str(repository), backend=backend_name, output_mode='review',
                     model=_setting(reviewer['model']), reasoning_effort=_setting(reviewer['effort']),

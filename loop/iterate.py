@@ -95,7 +95,7 @@ def baseline(run: Path, loaded: settings.Settings) -> dict:
         raise ValueError(f'No ledger at {run / "ledger.jsonl"}; a run starts with its run-start entry')
     start = entries[0]
     configured = dict(reviewer=loaded['reviewer'], judge=loaded['judge'])
-    if 'slots' in start and start['slots'] != configured:
+    if 'slots' in start and slots.recorded_slots(start['slots']) != configured:
         raise ValueError(f"The run started under the slots {start['slots']}, not the configured {configured}")
     found = [path for path in sorted(rounds.ARTIFACTS.glob('*/summary.json'))
              if _sha256(path) == start['baseline_summary_sha256']]

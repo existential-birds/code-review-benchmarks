@@ -152,7 +152,7 @@ def task_metadata(identity: dict, reviewer: dict) -> str:
     """The task.toml ``[metadata]`` lines naming the Daydream build a task runs and its reviewer slot."""
     lines = ''.join(f'daydream_{key} = {json.dumps(identity[key])}\n'
                     for key in ('source_commit', 'wheel_sha256', 'codex_cli', 'pi_cli', 'reviewer_runtime_lock_sha256'))
-    lines += ''.join(f'reviewer_{key} = {json.dumps(reviewer[key])}\n' for key in slots.REVIEWER_FIELDS)
+    lines += ''.join(f'reviewer_{key} = {json.dumps(value)}\n' for key, value in slots.reviewer(reviewer).items())
     return lines + ('daydream_candidate = true\n' if identity.get('candidate') else '')
 
 

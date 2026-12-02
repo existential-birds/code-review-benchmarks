@@ -97,6 +97,9 @@ backend = "pi"
 provider = "openrouter"
 model = "deepseek/deepseek-v4.1-flash-1017"
 effort = "default"
+# Daydream's System 1 (Jev): "off", "base" (DAYDREAM_SYSTEM1_ENABLED alone) or "all" (every on/off
+# opt-in of a committed review too). On needs the pi backend's OpenRouter key; see loop/slots.py.
+system1 = "off"
 
 # Who judges: Pi on the ChatGPT subscription login, with the provider's default reasoning, as
 # docs/citing.md describes. Changing it restarts every baseline.

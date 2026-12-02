@@ -2,9 +2,13 @@
 
 Each slot is a table in ``loop/settings.toml`` that everything running that role reads:
 
-- ``[reviewer]``: ``harness``, ``backend``, ``provider``, ``model``, ``effort``. Daydream
-  is the only harness; its ``codex`` backend uses the Codex ChatGPT login, its ``pi``
-  backend a provider's API key from the environment.
+- ``[reviewer]``: ``harness``, ``backend``, ``provider``, ``model``, ``effort``, ``system1``.
+  Daydream is the only harness; its ``codex`` backend uses the Codex ChatGPT login, its
+  ``pi`` backend a provider's API key from the environment. ``system1`` turns on Daydream's
+  System 1 (Jev, through OpenRouter's Decisions API with the Pi reviewer's OpenRouter key):
+  ``off``, the default; ``base``, what ``DAYDREAM_SYSTEM1_ENABLED`` alone turns on; or
+  ``all``, that and every on/off opt-in of a committed review. The entrypoint's ``SYSTEM1``
+  maps each to Daydream's flags.
 - ``[judge]``: ``harness``, ``provider``, ``model``, ``effort``. Pi on the ``openai``
   provider's ChatGPT subscription login is the only judge whose login the suite can hand
   over, so the model and effort are what can change.
@@ -25,7 +29,8 @@ DEFAULT = 'default'
 EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 # What the judge's openai-responses API takes as reasoningEffort (Pi SDK 1.6.0); it has no 'off'.
 JUDGE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-REVIEWER_FIELDS = ('harness', 'backend', 'provider', 'model', 'effort')
+REVIEWER_FIELDS = ('harness', 'backend', 'provider', 'model', 'effort', 'system1')
+SYSTEM1 = ('off', 'base', 'all')
 JUDGE_FIELDS = ('harness', 'provider', 'model', 'effort')
 PROPOSER_FIELDS = ('cli', 'model', 'effort')
 # What each Daydream backend needs to reach its model from a task container: the hosts its
@@ -42,7 +47,7 @@ REVIEWER_KEYS = tuple(sorted({entry['key'] for providers in REVIEWER_BACKENDS.va
                               for entry in providers.values() if entry['key']}))
 # The reviewer every run made before slots existed: Daydream's defaults on Codex.
 LEGACY_REVIEWER = MappingProxyType(dict(harness='daydream', backend='codex', provider='openai',
-                                        model=DEFAULT, effort=DEFAULT))
+                                        model=DEFAULT, effort=DEFAULT, system1='off'))
 
 
 def _table(value: object, fields: tuple[str, ...], name: str) -> dict[str, str]:
@@ -61,8 +66,8 @@ def _table(value: object, fields: tuple[str, ...], name: str) -> dict[str, str]:
 
 
 def reviewer(value: object) -> dict[str, str]:
-    """A checked ``[reviewer]`` table."""
-    slot = _table(value, REVIEWER_FIELDS, 'reviewer')
+    """A checked ``[reviewer]`` table; one without ``system1``, from before it existed, has it off."""
+    slot = _table(dict(system1='off') | value if isinstance(value, dict) else value, REVIEWER_FIELDS, 'reviewer')
     if slot['harness'] != 'daydream':
         raise ValueError("[reviewer] harness must be 'daydream', the system the loop improves")
     providers = REVIEWER_BACKENDS.get(slot['backend'])
@@ -73,6 +78,11 @@ def reviewer(value: object) -> dict[str, str]:
     if slot['backend'] == 'pi' and slot['model'] == DEFAULT:
         # Without a model, Daydream's Pi backend falls back to its own DEFAULT_PI_MODEL.
         raise ValueError('[reviewer] the pi backend needs an explicit model')
+    if slot['system1'] not in SYSTEM1:
+        raise ValueError(f'[reviewer] system1 must be one of {list(SYSTEM1)}')
+    if slot['system1'] != 'off' and (slot['backend'], slot['provider']) != ('pi', 'openrouter'):
+        raise ValueError("[reviewer] system1 calls OpenRouter with the reviewer's OpenRouter key: it needs "
+                         "backend 'pi' and provider 'openrouter'")
     return slot
 
 
@@ -110,7 +120,12 @@ def judge_name(slot: dict) -> str:
 
 def recorded_reviewer(identity: dict) -> dict:
     """The reviewer slot a catalog or summary identity records; one made before slots ran Codex."""
-    return dict(identity.get('reviewer') or LEGACY_REVIEWER)
+    return reviewer(dict(identity.get('reviewer') or LEGACY_REVIEWER))
+
+
+def recorded_slots(given: dict) -> dict:
+    """The reviewer and judge slots a ledger's run-start records, as the configured ones compare."""
+    return dict(reviewer=reviewer(given['reviewer']), judge=dict(given['judge']))
 
 
 def check_measured(identity: dict, loaded_reviewer: dict, loaded_judge: dict, what: str) -> None:
