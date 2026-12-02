@@ -428,10 +428,44 @@ def test_a_pi_review_runs_daydreams_pi_backend_with_the_slots_model_and_only_its
                         agent_dir=[], quiet=entrypoint.PI_QUIET)
     proof = (case.artifacts / 'daydream/execution.json').read_text()
     record = json.loads(proof)
-    assert record['reviewer'] == dict(PI, effort='high') and record['status'] == 'completed_empty'
+    assert record['reviewer'] == dict(PI, effort='high', system1='off') and record['status'] == 'completed_empty'
     assert record['resolved_configuration']['backend'] == 'pi'
     assert record['resolved_configuration']['pi_provider'] == 'openrouter'
     # The key reaches Pi alone: no artifact or log holds it.
+    for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]:
+        assert not path.is_file() or b'synthetic-openrouter-key' not in path.read_bytes(), path
+
+
+@pytest.mark.parametrize('system1, flags', [
+    ('off', dict(enabled=False, skip_non_behavioral=False, fast_reject_claims=False, gate_cross_assignment=False)),
+    ('base', dict(enabled=True, skip_non_behavioral=False, fast_reject_claims=False, gate_cross_assignment=False)),
+    ('all', dict(enabled=True, skip_non_behavioral=True, fast_reject_claims=True, gate_cross_assignment=True))])
+def test_the_reviewer_slots_system1_is_what_daydream_reads_with_its_openrouter_key(review_case, monkeypatch,
+                                                                                    system1, flags):
+    from daydream import runner
+    from daydream.system1 import System1Config
+    case = review_case
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
+        'findings': str(case.artifacts / 'findings.json'), 'reviewer': dict(PI, system1=system1),
+        'reviewer_credential': 'OPENROUTER_API_KEY'}))
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
+    # An operator's own System 1 flags never reach the review, and the slot's leave with it.
+    monkeypatch.setenv('DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS', '1')
+    monkeypatch.delenv('DAYDREAM_SYSTEM1_ENABLED', raising=False)
+    seen = {}
+    async def inference(config, *, review_result_handler, execution):
+        # Outside a hosted review Daydream builds System 1 from the process environment.
+        read = System1Config.from_environment()
+        seen.update({name: getattr(read, name) for name in flags}, key=read.api_key)
+        await record_evidence(Path(config.dump_artifacts))
+        review_result_handler(finalized(case, []))
+        return 0
+    monkeypatch.setattr(runner, 'run', inference)
+    assert run_case(case) == 0
+    assert seen == dict(flags, key='synthetic-openrouter-key' if system1 != 'off' else None)
+    # The trial's own record says which System 1 setting it ran.
+    assert json.loads((case.artifacts / 'daydream/execution.json').read_text())['reviewer']['system1'] == system1
+    assert 'DAYDREAM_SYSTEM1_ENABLED' not in os.environ
     for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]:
         assert not path.is_file() or b'synthetic-openrouter-key' not in path.read_bytes(), path
 

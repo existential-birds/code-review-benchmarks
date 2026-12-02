@@ -53,6 +53,10 @@ def test_loader_rejects_unknown_missing_and_mistyped_settings(tmp_path):
             (text, {'concurrency': True}, r'wrong type: \[.concurrency.\]'),
             (text.replace('[judge]\n', '[judges]\n'), {}, r'Unknown loop settings in settings: \[.judges.\]'),
             (text, {'reviewer': {'harness': 'daydream'}}, r'\[reviewer\] lacks'),
+            (text.replace('system1 = "off"', 'system1 = "on"'), {}, r'\[reviewer\] system1 must be one of'),
+            # Jev is called with the Pi reviewer's OpenRouter key; Codex has none to give it.
+            (text, {'reviewer': {'harness': 'daydream', 'backend': 'codex', 'provider': 'openai', 'model': 'default',
+                                 'effort': 'default', 'system1': 'base'}}, r"system1 .* needs backend 'pi'"),
             (text, {'proposer': {'cli': 'agy', 'model': 'm', 'effort': 'extreme'}}, r'\[proposer\] effort must be'),
             # The judge's API has no 'off'; Pi's --thinking does.
             (text, {'judge': {'harness': 'pi', 'provider': 'openai', 'model': 'gpt-6.1-sol', 'effort': 'off'}},
@@ -98,7 +102,9 @@ def test_the_committed_derived_values_are_the_noise_measurements():
     noise_data = json.loads((ROOT / 'loop/noise.json').read_text())
     derived = noise_data['derived']
     loaded = settings.load()
-    assert noise_data['measured'] == {'reviewer': loaded['reviewer'], 'judge': slots.judge_name(loaded['judge'])}
+    measured = noise_data['measured']
+    assert {'reviewer': slots.reviewer(measured['reviewer']), 'judge': measured['judge']} == {
+        'reviewer': loaded['reviewer'], 'judge': slots.judge_name(loaded['judge'])}
     for name in settings.DERIVED:
         assert loaded[name] == derived[name]
     for rounds, threshold in derived['accept_threshold'].items():

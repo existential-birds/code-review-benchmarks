@@ -85,7 +85,7 @@ import tomllib
 
 from benchmarks.daydream import build
 from loop import canary, confirm as confirmation, guard, iterate as iteration, land as landing, ledger, rounds, sets, \
-    settings
+    settings, slots
 
 ROOT = Path(__file__).resolve().parents[1]
 # One loop per machine: its Docker and both subscriptions are shared.
@@ -508,7 +508,7 @@ def resume(run: str, overrides: dict) -> int:
         raise ValueError(f'No ledger at {folder / "ledger.jsonl"}; start a run without --resume')
     loaded = settings.load(**(entries[0]['settings'] | overrides))
     configured = dict(reviewer=loaded['reviewer'], judge=loaded['judge'])
-    if 'slots' in entries[0] and entries[0]['slots'] != configured:
+    if 'slots' in entries[0] and slots.recorded_slots(entries[0]['slots']) != configured:
         raise ValueError(f"The run started under the slots {entries[0]['slots']}, not the configured {configured}")
     _derived(loaded)
     prereqs()

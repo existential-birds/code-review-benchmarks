@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Harbor jobs, left-over images and evidence packs of loop rounds older than
   `baseline_max_age_days` that no unfinished run or pending confirmation needs, keeping
   ledgers, patches, summaries, verdicts and the held-out use count.
+- `system1` in the `[reviewer]` slot turns on Daydream's System 1 (Jev) for the Pi reviewer through
+  its OpenRouter key: `off` (the default, and what every earlier score ran), `base`
+  (`DAYDREAM_SYSTEM1_ENABLED` alone) or `all` (also skip-non-behavioral, fast-reject-claims and
+  cross-assignment gating). Catalogs, summaries and ledgers record it, so the loop never compares
+  scores made with and without it.
 
 ### Changed
 
