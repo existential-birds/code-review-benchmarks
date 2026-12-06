@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin Daydream [`0.43.0`](https://github.com/existential-birds/daydream/releases/tag/v0.43.0) (`b4b803a`)
+  in `benchmarks/daydream/build.json`, from `0.40.0` at `86da319`, keeping the pinned Codex CLI
+  (`0.171.0`) and Pi CLI (`1.6.0`). Catalogs and loop runs built for `86da319` must be regenerated
+  ([#96](https://github.com/existential-birds/code-review-benchmarks/issues/96),
+  [existential-birds/daydream#2014](https://github.com/existential-birds/daydream/issues/2014)).
 - Pin Daydream [`0.40.0`](https://github.com/existential-birds/daydream/releases/tag/v0.40.0) (`86da319`)
   in `benchmarks/daydream/build.json`, from `0.38.1` at `ca1b35e`. Catalogs and loop runs built for
   `ca1b35e` must be regenerated, since the agent and the loop refuse a different pin; the first loop
