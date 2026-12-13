@@ -181,7 +181,7 @@ def daydream_artifacts(tmp_path, findings):
     invocation = str(uuid.uuid4())
     comparison = {'base_sha': 'a' * 40, 'head_sha': 'b' * 40, 'merge_base_sha': 'a' * 40, 'patch_sha256': 'c' * 64}
     result = {'schema_version': 'daydream.review-result.v1', 'state': 'complete', 'exit_code': 0,
-              'daydream_version': '0.50.0', 'session_id': str(uuid.uuid4()), 'evidence': 'complete',
+              'daydream_version': '0.50.1', 'session_id': str(uuid.uuid4()), 'evidence': 'complete',
               'analyzed': {**{key: comparison[key] for key in ('base_sha', 'head_sha', 'merge_base_sha')},
                            'diff_key': 'd' * 64, 'source_id': None},
               'reason_codes': []}

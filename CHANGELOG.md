@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Pin Daydream [`0.50.0`](https://github.com/existential-birds/daydream/releases/tag/v0.50.0) (`fc70291`)
+- Pin Daydream [`0.50.1`](https://github.com/existential-birds/daydream/releases/tag/v0.50.1) (`04a7877`)
   in `benchmarks/daydream/build.json`, from `0.43.0` at `b4b803a`, with the Pi CLI it requires
   (`1.10.0`, from `1.6.0`) and the same Codex CLI (`0.171.0`). The reviewer image also installs the
   `daydream-atif` wheel built from the same commit, pinned by its own hash. Catalogs and loop runs
@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The reviewer runs Daydream's supported headless review
   ([existential-birds/daydream#2122](https://github.com/existential-birds/daydream/issues/2122)):
   `daydream review --non-interactive` of the pinned head, read through its
-  `daydream.review-result.v1` result file, with the trajectory from `daydream-atif export`
+  `daydream.review-result.v1` result file, whose findings Daydream redacts as it does evidence
+  ([existential-birds/daydream#2127](https://github.com/existential-birds/daydream/pull/2127)), with the trajectory from `daydream-atif export`
   ([existential-birds/daydream#2123](https://github.com/existential-birds/daydream/issues/2123)).
   The suite imports no Daydream module. `execution.json` is schema 3: `result`, `command` and
   `exit_code` replace `terminal_result`, `resolved_configuration` and `runner_exit_code`, and the

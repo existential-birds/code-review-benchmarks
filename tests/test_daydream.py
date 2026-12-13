@@ -1,6 +1,6 @@
 """The sandbox reviewer, with a faked Git checkout and a stand-in for Daydream's headless review.
 
-The stand-in writes what Daydream 0.50.0 writes (its docs/headless.md): the result file, the artifact bundle and
+The stand-in writes what the pinned Daydream writes (its docs/headless.md): the result file, the artifact bundle and
 the run's evidence in the checkout, here a recorded run's. ``daydream-atif`` is the real one.
 """
 import asyncio
