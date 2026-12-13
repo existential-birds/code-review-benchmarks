@@ -48,8 +48,7 @@ def _validate_daydream_completion(instance, findings_path: Path, findings: dict,
                                   proof: Path, comparison_path: Path, host_receipt_path: Path) -> dict:
     """Require that this invocation exited successfully and Daydream completed its analysis."""
     expected = json.loads(comparison_path.read_text())
-    revision_lengths = {'base_sha': 40, 'head_sha': 40, 'merge_base_sha': 40,
-                        'diff_key': 64, 'patch_sha256': 64}
+    revision_lengths = {'base_sha': 40, 'head_sha': 40, 'merge_base_sha': 40, 'patch_sha256': 64}
     if (not isinstance(expected, dict) or set(expected) != set(revision_lengths)
             or any(not isinstance(expected[key], str)
                    or not re.fullmatch('[0-9a-f]{' + str(length) + '}', expected[key])
@@ -73,23 +72,20 @@ def _validate_daydream_completion(instance, findings_path: Path, findings: dict,
         raise VerificationError('Daydream invocation evidence is stale or mismatched')
     if (receipt.get('status') != 'succeeded'
             or type(receipt.get('return_code')) is not int or receipt['return_code'] != 0
-            or type(execution.get('schema_version')) is not int or execution['schema_version'] not in (1, 2)
-            or type(execution.get('runner_exit_code')) is not int or execution['runner_exit_code'] != 0
+            or execution.get('schema_version') != 3
+            or type(execution.get('exit_code')) is not int or execution['exit_code'] != 0
             or execution.get('status') != ('complete' if findings['review_output'] else 'completed_empty')):
         raise VerificationError('Daydream invocation did not finish successfully')
     if (execution.get('analyzed_comparison') != expected or execution.get('post_comparison') != expected
             or execution.get('findings_sha256') != hashlib.sha256(findings_path.read_bytes()).hexdigest()):
         raise VerificationError('Daydream comparison or finalized findings differ')
-    # Imported here because the oracle task's verifier image has no Daydream.
-    from daydream.review_result import validate_terminal_result
-    terminal = execution.get('terminal_result')
-    validate_terminal_result(terminal, expected_head_sha=instance.head_commit)
-    if (terminal['analysis_state'] != 'complete' or terminal['pipeline_state'] != 'completed'
-            or any(terminal['analyzed_revision'].get(key) != expected[key]
-                   for key in ('head_sha', 'merge_base_sha', 'diff_key'))):
+    # Daydream's own result file (docs/headless.md), as the entrypoint kept it.
+    result = execution.get('result')
+    if (not isinstance(result, dict) or result.get('schema_version') != 'daydream.review-result.v1'
+            or result.get('state') != 'complete' or not isinstance(result.get('analyzed'), dict)
+            or any(result['analyzed'].get(key) != expected[key] for key in ('base_sha', 'head_sha', 'merge_base_sha'))):
         raise VerificationError('Daydream did not complete the expected comparison')
-    return {'invocation_id': invocation, 'analysis_state': terminal['analysis_state'],
-            'analyzed_comparison': expected}
+    return {'invocation_id': invocation, 'analysis_state': result['state'], 'analyzed_comparison': expected}
 
 
 class _VerdictGuard:

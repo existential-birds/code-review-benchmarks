@@ -36,7 +36,7 @@ def test_daydream_task_freezes_runtime_comparison_and_keeps_oracle_separate(tmp_
     patch = (task / 'environment/daydream-case/diff.patch').read_bytes()
     assert patch == PATCH.encode()
     assert comparison == dict(base_sha=BASE, head_sha=HEAD, merge_base_sha=BASE,
-        patch_sha256=hashlib.sha256(patch).hexdigest(), diff_key=hashlib.sha256(patch).hexdigest())
+        patch_sha256=hashlib.sha256(patch).hexdigest())
     assert (task / 'tests/comparison.json').read_bytes() == (task / 'environment/daydream-case/comparison.json').read_bytes()
     config = tomllib.loads((task / 'task.toml').read_text())
     assert config['agent']['timeout_sec'] >= 1800

@@ -1,0 +1,17 @@
+"""Stand-in Daydream builds, for tests of what the suite does with a build it did not make."""
+import hashlib
+import zipfile
+
+from benchmarks.daydream.build import WHEELS
+
+
+def stand_in_wheels(folder, version, summary=''):
+    """Stand-in ``daydream`` and ``daydream-atif`` wheels in ``folder``, as the build identity keys name them."""
+    identity = {}
+    for package, (name, digest) in WHEELS.items():
+        stem = package.replace('-', '_')
+        wheel = folder / f'{stem}-{version}-py3-none-any.whl'
+        with zipfile.ZipFile(wheel, 'w') as archive:
+            archive.writestr(f'{stem}-{version}.dist-info/METADATA', f'Name: {package}\nVersion: {version}\n{summary}')
+        identity.update({name: wheel.name, digest: hashlib.sha256(wheel.read_bytes()).hexdigest()})
+    return identity

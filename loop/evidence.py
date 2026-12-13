@@ -45,7 +45,7 @@ from benchmarks.reviewbench import report
 from loop import rounds, sets
 
 RUN_ID = re.compile(r'[A-Za-z0-9._-]+')
-RUN_SCHEMA = 'daydream.run.v5'
+RUN_SCHEMA = 'daydream.run.v6'
 # The trace-analysis skill refuses label text longer than this (cohort.py's MAX_LABEL_TEXT).
 MAX_LABEL_TEXT = 2000
 # A ruling in ReviewBench's scores.details.json, as the skill's labels name it.
@@ -94,8 +94,7 @@ def _record(trial: Path) -> tuple[Path, str, set[str]] | None:
     path, line = lines[0]
     record = json.loads(line)
     if record.get('schema_version') != RUN_SCHEMA:
-        raise ValueError(f'{trial}: its run record is not {RUN_SCHEMA}; the trace-analysis skill reads only '
-                         'records of Daydream 0.37.0 or later')
+        raise ValueError(f'{trial}: its run record is not {RUN_SCHEMA}, the format of Daydream 0.46.0 and later')
     run_id = record['run_id']
     # The run record is written inside the reviewer's sandbox: its run_id names one folder, never a path.
     if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id) or run_id in ('.', '..'):
@@ -138,10 +137,10 @@ def _trial(trial: Path, outcome: dict, number: int, golden: list[dict], source: 
         if not path.resolve().is_relative_to(trial.resolve()):
             raise ValueError(f'{trial}: refusing evidence from outside the trial: {path}')
     summary = _json(deep / 'review-summary.json') if found and (deep / 'review-summary.json').is_file() else None
-    terminal = execution.get('terminal_result') or {}
+    # Daydream's result file, as the entrypoint kept it: its state and why the review is incomplete.
+    result = execution.get('result') or {}
     entry = dict(round=number, run_id=run_id, status=outcome['status'], scored=outcome['reward'] is not None,
-                 analysis_state=terminal.get('analysis_state'), reason_codes=terminal.get('reason_codes'),
-                 cause=terminal.get('cause'), folder=f'trials/{outcome["task"]}/round-{number}' if found else None,
+                 analysis_state=result.get('state'), reason_codes=result.get('reason_codes'), folder=f'trials/{outcome["task"]}/round-{number}' if found else None,
                  review_summary={key: summary[key] for key in SUMMARY} if summary else None)
     entry['copies'] = [found[0]] + [deep / name for name in COPIES if (deep / name).is_file()] if found else []
     # A scored trial whose run record wasn't captured keeps its rulings; it just gets no labels.
@@ -191,7 +190,7 @@ def _case(case: str, trials: list[dict], golden: list[dict], rounds_count: int) 
                if _recurring({sent['round'] for sent in findings}, scored)],
         matched=[dict(**reference(index), rounds=sorted({sent['round'] for sent in findings}), findings=findings)
                  for index, findings in sorted(matched.items())],
-        incomplete=[{key: trial[key] for key in ('round', 'run_id', 'analysis_state', 'reason_codes', 'cause')}
+        incomplete=[{key: trial[key] for key in ('round', 'run_id', 'analysis_state', 'reason_codes')}
                     for trial in trials if trial['status'] == 'incomplete'],
         trials=[{key: trial[key] for key in ('round', 'run_id', 'status', 'scored', 'folder', 'review_summary')}
                 for trial in trials])

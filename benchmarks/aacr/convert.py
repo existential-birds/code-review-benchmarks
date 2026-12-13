@@ -15,7 +15,7 @@ from unittest import mock
 
 from benchmarks.aacr.upstream import repo_utils, schema
 from benchmarks.aacr.upstream.converters.aacr_bench import convert_record
-from benchmarks.daydream import build
+from benchmarks.daydream import build, entrypoint
 from benchmarks.daydream.verifier import HOST_RECEIPT
 from loop import settings, slots
 
@@ -149,23 +149,17 @@ def _slots(reviewer: dict | None = None, judge: dict | None = None) -> tuple[dic
 
 def configure_daydream_task(task: Path, build_file: Path | None = None, reviewer: dict | None = None) -> None:
     """Make a rendered task run the pinned Daydream reviewer, or a candidate build."""
-    from daydream import git_ops
-    from daydream.deep.artifacts import diff_key
-
     suffix, assets, identity = build.reviewer_image(build_file)
     verifier_suffix, verifier_assets, _ = build.reviewer_image(build_file, entrypoint=False)
     environment = task / 'environment'
     metadata = tomllib.loads((task / 'task.toml').read_text())['metadata']
     repo = environment / 'repo'
     base, head = metadata['base_commit'], metadata['head_commit']
-    if git_ops.head_sha(repo) != head or git_ops.status_porcelain(repo).strip():
-        raise ValueError('Daydream task requires a clean pinned head')
     # Host system attributes (Apple Git's `*.mm diff=objc`) change hunk headers.
     with mock.patch.dict(os.environ, GIT_ATTR_NOSYSTEM='1'):
-        patch = git_ops.diff(repo, base)
-    comparison = dict(base_sha=base, head_sha=head,
-        merge_base_sha=git_ops.merge_base(repo, base, head), diff_key=diff_key(patch),
-        patch_sha256=hashlib.sha256(patch.encode()).hexdigest())
+        comparison, patch = entrypoint.comparison(repo, base)
+        if comparison['head_sha'] != head or entrypoint.worktree_status(repo).strip():
+            raise ValueError('Daydream task requires a clean pinned head')
     case = environment / 'daydream-case'
     case.mkdir()
     reviewer = _slots()[0] if reviewer is None else reviewer
@@ -173,7 +167,7 @@ def configure_daydream_task(task: Path, build_file: Path | None = None, reviewer
         findings='/logs/artifacts/findings.json', reviewer=reviewer,
         reviewer_credential=slots.reviewer_access(reviewer)['key']), indent=2) + '\n')
     (case / 'comparison.json').write_text(json.dumps(comparison, indent=2) + '\n')
-    (case / 'diff.patch').write_text(patch)
+    (case / 'diff.patch').write_bytes(patch)
     (case / 'build.json').write_text(json.dumps(identity, indent=2) + '\n')
     shutil.copy2(case / 'comparison.json', task / 'tests/comparison.json')
     shutil.copy2(case / 'build.json', task / 'tests/build.json')
@@ -337,7 +331,7 @@ def main() -> None:
             parser.error('--oracle cannot be combined with --task, --build or --split')
         print(generate_task(arguments.upstream, arguments.output))
     else:
-        build.built_wheel(arguments.build_file)  # fail before converting anything
+        build.built_wheels(arguments.build_file)  # fail before converting anything
         generate_catalog(arguments.upstream, arguments.output, daydream=True, split=arguments.split,
                          task_names=arguments.task_names, build_file=arguments.build_file)
         print(arguments.output / 'catalog.json')

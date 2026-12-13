@@ -223,7 +223,7 @@ def aacr_workspace(workspace, monkeypatch):
     monkeypatch.setattr(aacr_convert, 'HOLDOUT', workspace / 'holdout.txt')
     monkeypatch.setattr(aacr_convert, 'load_records', lambda upstream: records)
     monkeypatch.setattr(aacr_convert, 'write_task', write_task)
-    monkeypatch.setattr(rounds.build, 'built_wheel', lambda build_file: None)
+    monkeypatch.setattr(rounds.build, 'built_wheels', lambda build_file: None)
     (workspace / 'aacr-cases.txt').write_text('owner-project-1\nowner-project-2\n')
     return workspace
 
@@ -349,7 +349,7 @@ def test_aacr_rounds_check_the_build_before_converting_any_case(aacr_workspace, 
     from benchmarks.aacr import convert as aacr_convert
     def missing(build_file):
         raise FileNotFoundError('Build Daydream first: make setup')
-    monkeypatch.setattr(rounds.build, 'built_wheel', missing)
+    monkeypatch.setattr(rounds.build, 'built_wheels', missing)
     monkeypatch.setattr(aacr_convert, 'write_task', lambda *arguments: pytest.fail('converted before the check'))
     with pytest.raises(FileNotFoundError, match='make setup'):
         rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'unbuilt', benchmark='aacr')

@@ -155,4 +155,4 @@ class DaydreamAgent(BaseInstalledAgent):
             'omitted_findings': execution.get('omitted_findings'),
             'build': execution.get('build'),
             'reviewer': execution.get('reviewer'),
-            'resolved_configuration': execution.get('resolved_configuration')}
+            'command': execution.get('command')}

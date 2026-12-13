@@ -11,13 +11,13 @@ from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
-import zipfile
 
 import pytest
 
 from benchmarks.daydream import build
 from loop import evidence, guard, iterate, ledger, propose, rounds, sets, settings, slots
 from real_git import commit
+from stand_in_build import stand_in_wheels
 from test_loop_decide import BASE, WIN
 from test_loop_rounds import workspace, write_job  # noqa: F401 (workspace is a fixture)
 from test_propose import proposal
@@ -33,15 +33,11 @@ def candidate_folder(root: Path, commit: str) -> Path:
     """A candidate build as ``build --candidate`` leaves it, beside its build.json."""
     folder = root / '.cache/daydream-candidates' / commit
     folder.mkdir(parents=True)
-    wheel = folder / 'daydream-0.38.0-py3-none-any.whl'
-    with zipfile.ZipFile(wheel, 'w') as archive:
-        archive.writestr('daydream-0.38.0.dist-info/METADATA', f'Name: daydream\nVersion: 0.38.0\nSummary: {commit}\n')
+    identity = stand_in_wheels(folder, '0.38.0', f'Summary: {commit}\n')
     (folder / build.LOCK_NAME).write_text('candidate-dependency==1.0 --hash=sha256:' + '1' * 64 + '\n')
     (folder / 'build.json').write_text(json.dumps({
-        'source_commit': commit, 'version': '0.38.0', 'wheel_name': wheel.name,
-        'wheel_sha256': hashlib.sha256(wheel.read_bytes()).hexdigest(), 'codex_cli': build.BUILD['codex_cli'],
-        'pi_cli': build.BUILD['pi_cli'],
-        'candidate': True}))
+        'source_commit': commit, 'version': '0.38.0', **identity, 'codex_cli': build.BUILD['codex_cli'],
+        'pi_cli': build.BUILD['pi_cli'], 'candidate': True}))
     return folder / 'build.json'
 
 

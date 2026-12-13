@@ -73,7 +73,7 @@ $(SETUP): benchmarks/daydream/build.json pyproject.toml benchmarks/pi/package-lo
 	$(PY) -m benchmarks.daydream.build $(SRC)/daydream
 	uv pip install --python $(PY) --require-hashes -r .cache/daydream/runtime-requirements.lock
 	uv pip install --python $(PY) "harbor @ git+https://github.com/harbor-framework/harbor@$(HARBOR_COMMIT)"
-	uv pip install --python $(PY) --no-deps .cache/daydream/daydream-*.whl
+	uv pip install --python $(PY) --no-deps .cache/daydream/daydream-*.whl .cache/daydream/daydream_atif-*.whl
 	uv pip install --python $(PY) -e '.[test]'
 	npm ci --omit=dev --prefix benchmarks/pi
 	touch $@

@@ -275,7 +275,7 @@ def _generate(bench, upstream: Path, catalog: Path, request: dict, split: str) -
     build_file = None if request['build'] in ('pinned', 'oracle') else Path(request['build'])
     if bench is BENCHMARKS['aacr']:
         # AACR prepares each case's repository before it bakes in the build: fail first, as its converter does.
-        build.built_wheel(build_file)
+        build.built_wheels(build_file)
     try:
         bench.generate(upstream, catalog, request['cases'], build_file, split)
     except Exception as error:

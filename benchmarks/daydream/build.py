@@ -1,8 +1,9 @@
 """Build the pinned Daydream reviewer that every benchmark runs, or a candidate.
 
 ``build.json`` is the only place the Daydream version is set. ``make setup`` runs
-this module to build that commit's wheel and dependency lock into ``.cache/daydream``;
-converters bake those exact bytes into each generated task.
+this module to build that commit's two wheels, ``daydream`` and ``daydream-atif`` (its
+Harbor ATIF export), and the dependency lock into ``.cache/daydream``; converters bake
+those exact bytes into each generated task.
 
 To score an unreleased commit without touching the pin, build it as a candidate from
 a Daydream clone. It goes to ``.cache/daydream-candidates/<commit>/`` beside its own
@@ -34,35 +35,44 @@ NODE_IMAGE = 'node:24.18.1-trixie-slim@sha256:ac39e4b5fcb2b1b34b20364fd58b2e898f
 UV_IMAGE = 'ghcr.io/astral-sh/uv:0.11.29@sha256:eb2843a1e56fd9e30c7276ce1a52cba86e64c7b385f5e3279a0e08e02dd058fc'
 PYTHON = '3.14.3'
 SITE_PACKAGES = '/opt/daydream/lib/python3.14/site-packages'
+# Each wheel a build names, as its file-name and SHA-256 keys; ``daydream-atif`` ships in Daydream's workspace.
+WHEELS = {'daydream': ('wheel_name', 'wheel_sha256'), 'daydream-atif': ('atif_wheel_name', 'atif_wheel_sha256')}
+# What a pin names about its build; the CLI versions are this repository's choice.
+PIN_KEYS = ('source_commit', 'version', *(key for keys in WHEELS.values() for key in keys))
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def built_wheel(build_file: Path | None = None) -> tuple[dict, Path, Path]:
-    """Return a build's identity, wheel and lock, refusing a wheel that differs from it.
+def built_wheels(build_file: Path | None = None) -> tuple[dict, list[Path], Path]:
+    """Return a build's identity, wheels and lock, refusing a wheel that differs from it.
 
-    The pin by default; a candidate's wheel and lock sit beside its ``build.json``.
+    The pin by default; a candidate's wheels and lock sit beside its ``build.json``.
     """
     identity = BUILD if build_file is None else json.loads(Path(build_file).read_text())
     folder = CACHE if build_file is None else Path(build_file).parent
-    wheel, lock = folder / identity['wheel_name'], folder / LOCK_NAME
-    if not wheel.is_file() or not lock.is_file():
+    wheels, lock = [folder / identity[name] for name, _ in WHEELS.values()], folder / LOCK_NAME
+    if not all(wheel.is_file() for wheel in wheels) or not lock.is_file():
         raise FileNotFoundError('Build Daydream first: make setup, or for a candidate '
                                 'python -m benchmarks.daydream.build <daydream-clone> --candidate <commit>')
-    if _sha256(wheel) != identity['wheel_sha256']:
-        raise ValueError(f'Daydream wheel SHA-256 differs from {build_file or "benchmarks/daydream/build.json"}')
-    return identity, wheel, lock
+    for wheel, (_, digest) in zip(wheels, WHEELS.values()):
+        if _sha256(wheel) != identity[digest]:
+            raise ValueError(f'{wheel.name} SHA-256 differs from {build_file or "benchmarks/daydream/build.json"}')
+    return identity, wheels, lock
 
 
 def _build_commit(source: Path, commit: str, staged: Path) -> Path:
-    """Build one commit's wheel and dependency lock into a fresh folder under ``staged``."""
+    """Build one commit's wheels and dependency lock into a fresh folder under ``staged``.
+
+    ``daydream-atif`` depends on nothing ``daydream`` doesn't, so the core lock serves both."""
     tree, output = staged / 'source', staged / 'build'
     tree.mkdir()
     archive = subprocess.run(['git', '-C', str(source), 'archive', commit], capture_output=True, check=True).stdout
     subprocess.run(['tar', '-x', '-C', str(tree)], input=archive, check=True)
-    subprocess.run(['uv', 'build', '--quiet', '--wheel', '--out-dir', str(output)], cwd=tree, check=True)
+    for package in WHEELS:
+        subprocess.run(['uv', 'build', '--quiet', '--wheel', '--package', package, '--out-dir', str(output)],
+                       cwd=tree, check=True)
     (output / LOCK_NAME).write_bytes(subprocess.run(
         ['uv', 'export', '--quiet', '--frozen', '--no-dev', '--no-emit-project',
          '--format', 'requirements-txt'], cwd=tree, capture_output=True, check=True).stdout)
@@ -75,9 +85,10 @@ def build(source: Path, cache: Path | None = None) -> Path:
     cache.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.daydream-build-', dir=cache.parent) as temporary:
         output = _build_commit(source, BUILD['source_commit'], Path(temporary))
-        wheel = output / BUILD['wheel_name']
-        if not wheel.is_file() or _sha256(wheel) != BUILD['wheel_sha256']:
-            raise ValueError('The built wheel differs from benchmarks/daydream/build.json')
+        for name, digest in WHEELS.values():
+            wheel = output / BUILD[name]
+            if not wheel.is_file() or _sha256(wheel) != BUILD[digest]:
+                raise ValueError(f'The built {BUILD[name]} differs from benchmarks/daydream/build.json')
         shutil.rmtree(cache, ignore_errors=True)
         output.rename(cache)
     return cache / BUILD['wheel_name']
@@ -95,13 +106,15 @@ def build_candidate(source: Path, commit: str, root: Path | None = None) -> Path
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.daydream-build-', dir=root) as temporary:
         output = _build_commit(source, commit, Path(temporary))
-        wheels = sorted(output.glob('daydream-*.whl'))
-        if len(wheels) != 1:
-            raise ValueError(f'Expected one Daydream wheel from {commit}')
-        wheel = wheels[0]
-        identity = {'source_commit': commit, 'version': wheel.name.split('-')[1], 'wheel_name': wheel.name,
-                    'wheel_sha256': _sha256(wheel), 'codex_cli': BUILD['codex_cli'], 'pi_cli': BUILD['pi_cli'],
-                    'candidate': True}
+        identity = {'source_commit': commit}
+        for package, (name, digest) in WHEELS.items():
+            wheels = sorted(output.glob(package.replace('-', '_') + '-*.whl'))
+            if len(wheels) != 1:
+                raise ValueError(f'Expected one {package} wheel from {commit}')
+            identity.update({name: wheels[0].name, digest: _sha256(wheels[0])})
+        identity = {'source_commit': commit, 'version': identity['wheel_name'].split('-')[1],
+                    **{key: identity[key] for key in PIN_KEYS[2:]}, 'codex_cli': BUILD['codex_cli'],
+                    'pi_cli': BUILD['pi_cli'], 'candidate': True}
         (output / 'build.json').write_text(json.dumps(identity, indent=2) + '\n')
         shutil.rmtree(root / commit, ignore_errors=True)
         output.rename(root / commit)
@@ -115,17 +128,18 @@ def reviewer_image(build_file: Path | None = None, *, entrypoint: bool = True) -
     assets, so Docker reuses one cached layer stack for every task. Without
     ``entrypoint`` they install Daydream alone, for a verifier that imports it.
     """
-    identity, wheel, lock = built_wheel(build_file)
-    assets = {wheel.name: wheel.read_bytes(), 'reviewer-runtime.lock': lock.read_bytes()}
+    identity, wheels, lock = built_wheels(build_file)
+    assets = {**{wheel.name: wheel.read_bytes() for wheel in wheels}, 'reviewer-runtime.lock': lock.read_bytes()}
+    installed = ' '.join(f'/opt/{wheel.name}' for wheel in wheels)
     lines = (
         f'COPY --from={UV_IMAGE} /uv /usr/local/bin/uv\n'
         'ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_LINK_MODE=copy UV_NO_CACHE=1\n'
         f'RUN uv python install {PYTHON} && uv venv --python {PYTHON} /opt/daydream\n'
         'COPY reviewer-runtime.lock /opt/reviewer-runtime.lock\n'
-        f'COPY {wheel.name} /opt/{wheel.name}\n'
+        + ''.join(f'COPY {wheel.name} /opt/{wheel.name}\n' for wheel in wheels) +
         'RUN uv pip install --no-cache --require-hashes --python /opt/daydream/bin/python '
         '-r /opt/reviewer-runtime.lock\n'
-        f'RUN uv pip install --no-cache --no-deps --python /opt/daydream/bin/python /opt/{wheel.name} '
+        f'RUN uv pip install --no-cache --no-deps --python /opt/daydream/bin/python {installed} '
         '&& uv pip check --python /opt/daydream/bin/python\n'
         # Pi's find and grep tools run fd (Debian's fdfind) and ripgrep and, offline, never download
         # them. Installed here, since AACR's verifier image takes these lines too and has neither.
@@ -136,7 +150,7 @@ def reviewer_image(build_file: Path | None = None, *, entrypoint: bool = True) -
         f'@earendil-works/pi-coding-agent@{identity["pi_cli"]}\n'
         'ENV PATH="/opt/daydream/bin:${PATH}"\n'
         'RUN python --version && codex --version && pi --version && fdfind --version && rg --version '
-        '&& python -c "import daydream"\n'
+        '&& python -c "import daydream, daydream_atif" && daydream-atif --help >/dev/null\n'
     )
     if entrypoint:
         for name in ('benchmarks/__init__.py', 'benchmarks/daydream/__init__.py', 'benchmarks/daydream/entrypoint.py'):
@@ -151,7 +165,8 @@ def reviewer_image(build_file: Path | None = None, *, entrypoint: bool = True) -
 def task_metadata(identity: dict, reviewer: dict) -> str:
     """The task.toml ``[metadata]`` lines naming the Daydream build a task runs and its reviewer slot."""
     lines = ''.join(f'daydream_{key} = {json.dumps(identity[key])}\n'
-                    for key in ('source_commit', 'wheel_sha256', 'codex_cli', 'pi_cli', 'reviewer_runtime_lock_sha256'))
+                    for key in ('source_commit', 'wheel_sha256', 'atif_wheel_sha256', 'codex_cli', 'pi_cli',
+                                'reviewer_runtime_lock_sha256'))
     lines += ''.join(f'reviewer_{key} = {json.dumps(value)}\n' for key, value in slots.reviewer(reviewer).items())
     return lines + ('daydream_candidate = true\n' if identity.get('candidate') else '')
 

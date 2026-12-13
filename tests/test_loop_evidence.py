@@ -104,16 +104,15 @@ def write_trial(job: Path, catalog: Path, case: str, number: int, findings) -> N
     write(trial / 'result.json', result.model_dump_json())
     reason_codes = ['review_budget_exhausted'] if incomplete else []
     write(trial / 'agent/execution.json', {
-        'schema_version': 1, 'status': 'incomplete' if incomplete else 'complete',
-        'runner_exit_code': 0, 'terminal_result': {
-            'analysis_state': 'partial' if incomplete else 'complete', 'pipeline_state': 'completed',
-            'reason_codes': reason_codes, 'cause': 'budget' if incomplete else None},
+        'schema_version': 3, 'status': 'incomplete' if incomplete else 'complete', 'exit_code': 0,
+        'result': {'schema_version': 'daydream.review-result.v1', 'state': 'incomplete' if incomplete else 'complete',
+                   'session_id': run, 'reason_codes': reason_codes},
         'usage': {'cost_usd': 1.0}, 'retained_findings': items, 'omitted_findings': len(items) - len(sent),
         'build': {'source_commit': 'p' * 40}, 'findings_sha256': None, 'diagnostics': [], 'elapsed_seconds': 60})
     write(trial / f'agent/dataset/runs/{"d" * 63}{number}.jsonl', json.dumps({
-        'schema_version': 'daydream.run.v5', 'run_id': run, 'captured_at': f'2026-11-0{number}T00:00:00Z',
+        'schema_version': 'daydream.run.v6', 'run_id': run, 'captured_at': f'2026-11-0{number}T00:00:00Z',
         'trace_id': None, 'outcome': 'success', 'completeness': {'trajectory': 'complete'},
-        'provenance': {'producer': {'version': '0.37.0'}},
+        'provenance': {'producer': {'version': '0.50.0'}},
         'original_task': {'status': 'unavailable', 'value': None},
         'final_state': {'status': 'unproduced', 'value': None},
         'recommended_patch': {'status': 'unproduced', 'value': None},
@@ -181,8 +180,8 @@ def test_only_what_recurs_in_half_the_scored_rounds_is_kept(pack):
     # Case B, two scored rounds (the third ended incomplete): missed once of two is half.
     assert b['scored_rounds'] == 2
     assert [(entry['reference'], entry['rounds']) for entry in b['missed']] == [(0, [1]), (1, [1, 2])]
-    assert b['incomplete'] == [{'round': 3, 'run_id': run_id(CASE_B, 3), 'analysis_state': 'partial',
-                                'reason_codes': ['review_budget_exhausted'], 'cause': 'budget'}]
+    assert b['incomplete'] == [{'round': 3, 'run_id': run_id(CASE_B, 3), 'analysis_state': 'incomplete',
+                                'reason_codes': ['review_budget_exhausted']}]
     third = b['trials'][2]
     assert (third['status'], third['scored'], third['folder']) == ('incomplete', False, f'trials/{CASE_B}/round-3')
     assert third['review_summary']['budget_stops'] == {'review_budget_exhausted': 1}

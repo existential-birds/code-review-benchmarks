@@ -1,14 +1,20 @@
-"""The sandbox reviewer, with a faked Git checkout and Daydream's terminal results."""
+"""The sandbox reviewer, with a faked Git checkout and a stand-in for Daydream's headless review.
+
+The stand-in writes what Daydream 0.50.0 writes (its docs/headless.md): the result file, the artifact bundle and
+the run's evidence in the checkout, here a recorded run's. ``daydream-atif`` is the real one.
+"""
 import asyncio
 import base64
 import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
+import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 import uuid
 
@@ -21,6 +27,8 @@ from fake_git import BASE, HEAD, FakeCheckout
 CODEX = dict(harness='daydream', backend='codex', provider='openai', model='default', effort='default')
 PI = dict(harness='daydream', backend='pi', provider='openrouter', model='deepseek/deepseek-v4.1-flash-1017',
           effort='default')
+RUN = Path(__file__).parent / 'fixtures/daydream-run'
+ITEM = {'file': 'file.php', 'line': None, 'description': 'A whole-file concern', 'rationale': 'Why it matters'}
 
 
 @pytest.fixture
@@ -31,7 +39,6 @@ def review_case(tmp_path, monkeypatch):
     checkout = FakeCheckout(repo).install(monkeypatch)
     patch = checkout.patch
     comparison = dict(base_sha=BASE, head_sha=HEAD, merge_base_sha=BASE,
-                      diff_key=hashlib.sha256(patch.encode()).hexdigest(),
                       patch_sha256=hashlib.sha256(patch.encode()).hexdigest())
     inputs = tmp_path / 'inputs'
     inputs.mkdir()
@@ -57,124 +64,106 @@ def review_case(tmp_path, monkeypatch):
         'refresh_token': 'synthetic-refresh', 'account_id': 'synthetic-account',
         'id_token': 'synthetic-id'}}))
     auth.chmod(0o600)
+    # As in the image, the reviewer's PATH reaches the installed ``daydream-atif``.
+    monkeypatch.setenv('PATH', f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}')
     return SimpleNamespace(repo=repo, inputs=inputs, artifacts=artifacts, logs=logs,
                            invocation=invocation, comparison=comparison, checkout=checkout)
 
 
-def finalized(case, items, *, complete=True):
-    from daydream.review_result import AnalyzedRevision, FinalizedReview, ReviewCoverage
-    coverage = ReviewCoverage(str(uuid.uuid4()), AnalyzedRevision(case.comparison['head_sha'],
-        case.comparison['merge_base_sha'], case.comparison['diff_key']), [], ['no_diff'])
-    coverage.record_phase('no_diff', 'complete', noop=True)
-    terminal = coverage.finalize(pipeline_state='completed', projection_valid=True)
-    if not complete:
-        terminal['pipeline_state'] = 'cancelled'
-        terminal['analysis_state'] = 'incomplete'
-        terminal['reason_codes'] = ['interruption']
-    return FinalizedReview(terminal, items,
-        {'prompt_tokens': 120, 'cached_tokens': 70, 'completion_tokens': 11})
+def fake_review(case, monkeypatch, *, items=(), state='complete', exit_code=0, evidence=True, act=None):
+    """Stand in for ``daydream review``; returns each (command, environment) it was started with."""
+    calls = []
+    def run(command, environment, children):
+        calls.append((command, environment))
+        result = json.loads((RUN / 'result.json').read_text())
+        session = result['session_id']
+        bundle = Path(command[command.index('--dump-artifacts') + 1])
+        (bundle / 'deep').mkdir(parents=True)
+        (bundle / 'deep/committed-review.json').write_text('{"findings": []}')
+        (case.repo / '.review-output.md').write_text('# Review\n')
+        if evidence:
+            (case.repo / '.daydream/runs' / session).mkdir(parents=True)
+            for folder in (bundle, case.repo / '.daydream/runs' / session):
+                shutil.copyfile(RUN / 'evidence.jsonl', folder / 'evidence.jsonl')
+        if state is not None:
+            result.update(state=state, exit_code=exit_code, findings=list(items),
+                          analyzed=dict(result['analyzed'], base_sha=BASE, head_sha=HEAD, merge_base_sha=BASE))
+            Path(command[command.index('--result-out') + 1]).write_text(json.dumps(result))
+        if act:
+            act()
+        return exit_code
+    monkeypatch.setattr(entrypoint, '_run', run)
+    return calls
 
 
-async def record_evidence(stage, *, forks=('reviewer-a', 'reviewer-b')):
-    """Record a real run's local evidence into a dump stage, one forked reviewer per descriptor."""
-    session = str(uuid.uuid4())
-    stage.mkdir(exist_ok=True)
-    from daydream.backends import MetricsEvent, ResultEvent, TextEvent
-    from daydream.trajectory import RUN_DOCUMENT_NAME, DaydreamPhase, DaydreamRunFlow, EvidenceRecorder
-    recorder = EvidenceRecorder(path=stage / RUN_DOCUMENT_NAME, run_flow=DaydreamRunFlow.DEEP, target_dir=stage,
-                                agent_model_name='codex', session_id=session, artifact_run_dir=stage)
-    async with recorder:
-        for index, descriptor in enumerate(forks):
-            async with recorder.fork(descriptor) as child:
-                async with child.invocation(phase=DaydreamPhase.REVIEW) as invocation:
-                    invocation.observe_user_step(f'Review assignment {index}')
-                    invocation.observe(TextEvent(f'reviewed {descriptor}'))
-                    invocation.observe(MetricsEvent(prompt_tokens=100, completion_tokens=10, cached_tokens=40,
-                                                    cost_usd=None, message_id=f'm{index}', model_name='gpt-test'))
-                    invocation.observe(ResultEvent(structured_output=None, continuation=None))
-    return session
+def never_runs(monkeypatch):
+    monkeypatch.setattr(entrypoint, '_run', lambda *args: pytest.fail('the review must not start'))
 
 
 def run_case(case, **kwargs):
-    return asyncio.run(entrypoint.review_once(case_dir=case.inputs, artifacts=case.artifacts, agent_logs=case.logs, invocation_id=case.invocation,
-        credential_home=case.inputs / 'credential-store', **kwargs))
+    return entrypoint.review_once(case_dir=case.inputs, artifacts=case.artifacts, agent_logs=case.logs,
+                                  invocation_id=case.invocation, credential_home=case.inputs / 'credential-store',
+                                  **kwargs)
 
 
-@pytest.mark.parametrize('items', [[], [{'file': 'file.php', 'line': None,
-    'description': 'A whole-file concern', 'rationale': 'Why it matters'}]])
+def proof(case):
+    return json.loads((case.artifacts / 'daydream/execution.json').read_text())
+
+
+def option(command, flag):
+    return command[command.index(flag) + 1] if flag in command else None
+
+
+def leaks(case, secret: bytes) -> list:
+    return [path for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]
+            if path.is_file() and secret in path.read_bytes()]
+
+
+@pytest.mark.parametrize('items', [[], [ITEM]])
 @pytest.mark.parametrize('capture_data', [False, True])
-def test_completed_review_exports_only_finalized_items_and_isolated_defaults(review_case, monkeypatch, items, capture_data):
-    from daydream import runner
+def test_completed_review_runs_the_headless_review_of_the_pinned_head(review_case, monkeypatch, items, capture_data):
     case = review_case
-    monkeypatch.setenv('DAYDREAM_REVIEW_PROFILE', '/missing/operator-profile')
-    monkeypatch.setenv('DAYDREAM_FANOUT_CONCURRENCY', '1')
-    monkeypatch.setenv('OPENAI_API_KEY', 'must-not-reach-codex')
-    monkeypatch.setenv('DAYDREAM_TRAJECTORY_HUB_REPO', 'must-not-publish/benchmark-data')
-    calls = []
-    async def inference(config, *, review_result_handler, execution):
-        calls.append(config)
-        # The default flow, which on this build is the committed review.
-        assert config.backend == 'codex' and config.flow_name is None and config.output_mode == 'review'
-        assert config.model is None and config.reasoning_effort is None
-        assert config.file_config.phases == {}
-        assert config.review_profile.source_kind == 'default'
-        assert config.dataset_capture is capture_data
-        assert config.dataset_capture_disabled is not capture_data
-        assert config.dataset_store_path == (case.logs / 'dataset' if capture_data else None)
-        assert config.trajectory_hub_repo is None
-        assert 'DAYDREAM_TRAJECTORY_HUB_REPO' not in os.environ
-        assert not config.run_eval
-        assert not config.discover_github_provenance
-        assert execution.backend.fanout_concurrency == 8
-        assert 'OPENAI_API_KEY' not in execution.backend.child_environment()
-        role_home = Path(execution.backend.child_environment()['CODEX_HOME'])
-        assert (role_home / 'auth.json').is_symlink()
-        assert (role_home / 'auth.json').resolve() == case.inputs / 'credential-store/auth.json'
-        assert 'cli_auth_credentials_store = "file"' in (role_home / 'config.toml').read_text()
-        stage = Path(config.dump_artifacts)
-        (stage / 'deep').mkdir(parents=True)
-        (stage / 'deep/committed-review.json').write_text('{"findings": []}')
-        await record_evidence(stage)
-        review_result_handler(finalized(case, items))
-        return 0
-    monkeypatch.setattr(runner, 'run', inference)
+    for name, value in (('DAYDREAM_REVIEW_PROFILE', '/missing/operator-profile'), ('DAYDREAM_FANOUT_CONCURRENCY', '1'),
+                        ('OPENAI_API_KEY', 'must-not-reach-codex'), ('DAYDREAM_TRAJECTORY_HUB_REPO', 'must-not-publish')):
+        monkeypatch.setenv(name, value)
+    calls = fake_review(case, monkeypatch, items=items)
     assert run_case(case, capture_data=capture_data) == 0
-    # The sealed result is kept as the trial's evidence.
-    assert [path.read_text() for path in (case.logs / 'daydream').rglob('deep/committed-review.json')] == [
-        '{"findings": []}']
-    assert len(calls) == 1
+    [(command, environment)] = calls
+    # The committed head, offline and untraced, with the slot's defaults and none of the operator's settings.
+    assert command[:3] == ['daydream', 'review', str(case.repo)]
+    assert {'--review', '--non-interactive', '--no-tracing'} <= set(command)
+    assert (option(command, '--base'), option(command, '--approved-head-sha')) == (BASE, HEAD)
+    assert option(command, '--backend') == 'codex' and '--model' not in command and '--reasoning-effort' not in command
+    assert '--author-description-file' not in command
+    assert option(command, '--dataset-store') == (str(case.logs / 'dataset') if capture_data else None)
+    assert ('--capture-data' in command, '--no-capture-data' in command) == (capture_data, not capture_data)
+    assert not {name for name in environment if name.startswith('DAYDREAM_') or name == 'OPENAI_API_KEY'}
+    role_home = Path(environment['CODEX_HOME'])
+    assert not role_home.exists()  # The review's private folder doesn't outlive it.
     findings = json.loads((case.artifacts / 'findings.json').read_text())['review_output']
     assert len(findings) == len(items)
     if items:
         assert findings[0]['file'] == 'file.php'
         assert findings[0]['start_line'] is None and findings[0]['end_line'] is None
         assert 'Why it matters' in findings[0]['description']
-    proof = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    assert proof['terminal_result']['analysis_state'] == 'complete'
-    assert proof['analyzed_comparison'] == proof['post_comparison'] == case.comparison
-    assert proof['usage']['prompt_tokens'] == 120
-    assert proof['cost_interpretation'] == 'API-equivalent estimate when available; subscription charges unknown'
-    assert proof['retained_findings'] == items
-    assert proof['resolved_configuration']['dataset_capture'] is capture_data
-    assert proof['resolved_configuration']['dataset_store_path'] == (str(case.logs / 'dataset') if capture_data else None)
-    assert proof['findings_sha256'] == hashlib.sha256((case.artifacts / 'findings.json').read_bytes()).hexdigest()
-    # Harbor's own readers accept the ATIF exported from local evidence: every file validates, the
-    # trace extraction finds one flat file per reviewer, and usage counts each reviewer once.
-    from harbor.utils.trajectory_utils import load_model_usage_from_trajectory
+    record = proof(case)
+    assert record['status'] == ('complete' if items else 'completed_empty') and record['exit_code'] == 0
+    assert record['result']['state'] == 'complete' and record['command'] == command
+    assert record['analyzed_comparison'] == record['post_comparison'] == case.comparison
+    assert record['usage']['prompt_tokens'] == 300 and record['retained_findings'] == items
+    assert record['findings_sha256'] == hashlib.sha256((case.artifacts / 'findings.json').read_bytes()).hexdigest()
+    # The run's bundle is kept, and Harbor's own validator accepts the ATIF derived from its evidence.
+    session = record['result']['session_id']
+    kept = case.logs / 'daydream/runs' / session
+    assert (kept / 'deep/committed-review.json').read_text() == '{"findings": []}'
+    assert (kept / 'evidence.jsonl').read_bytes() == (RUN / 'evidence.jsonl').read_bytes()
     from harbor.utils.trajectory_validator import TrajectoryValidator
-    exported = sorted(case.logs.glob('trajectory*.json'))
-    assert [path.name for path in exported] == [
-        'trajectory.json', 'trajectory.subagent-reviewer-a.json', 'trajectory.subagent-reviewer-b.json']
-    assert all(TrajectoryValidator().validate(json.loads(path.read_text())) for path in exported)
-    usage = load_model_usage_from_trajectory(case.logs / 'trajectory.json')
-    assert {model: (value.n_input_tokens, value.n_cache_tokens, value.n_output_tokens)
-            for model, value in usage.items()} == {'gpt-test': (200, 80, 20)}
-    assert sorted(path.name for path in (case.logs / 'daydream').glob('runs/*/*')) == ['deep', 'evidence.otlp.jsonl', 'forks']
+    validator = TrajectoryValidator()
+    assert validator.validate(case.logs / 'trajectory.json'), validator.get_errors()
 
 
 @pytest.mark.parametrize('invalid', ['api_key', 'missing_refresh', 'invalid_jwt'])
 def test_invalid_codex_login_stops_review_before_inference(review_case, monkeypatch, invalid):
-    from daydream import runner
     case = review_case
     auth_path = case.inputs / 'credential-store/auth.json'
     auth = json.loads(auth_path.read_text())
@@ -185,55 +174,198 @@ def test_invalid_codex_login_stops_review_before_inference(review_case, monkeypa
     else:
         auth['tokens']['access_token'] = 'malformed'
     auth_path.write_text(json.dumps(auth))
-    async def unexpected(*args, **kwargs):
-        pytest.fail('an invalid login must stop the review before inference')
-    monkeypatch.setattr(runner, 'run', unexpected)
+    never_runs(monkeypatch)
     assert run_case(case) != 0
-    proof = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    assert proof['status'] == 'failed'
-    assert any('subscription login' in message for message in proof['diagnostics'])
+    assert proof(case)['status'] == 'failed'
+    assert any('subscription login' in message for message in proof(case)['diagnostics'])
     assert not (case.artifacts / 'findings.json').exists()
 
 
-@pytest.mark.parametrize('failure', ['missing', 'nonzero', 'incomplete', 'exception', 'cancelled', 'changed', 'created',
-                                     'moved', 'other-revision', 'no-trajectory'])
-def test_unsuccessful_invocation_retains_evidence_without_findings(review_case, monkeypatch, failure):
-    from daydream import runner
+@pytest.mark.parametrize('failure,status,diagnostic', [
+    ('missing', 'failed', 'wrote no daydream.review-result.v1 result file'),
+    ('nonzero', 'failed', 'Daydream did not exit successfully'),
+    ('incomplete', 'incomplete', 'Review did not complete analysis'),
+    ('failed', 'failed', 'Review did not complete analysis'),
+    ('cancelled', 'cancelled', 'Review cancelled by a signal'),
+    ('changed', 'failed', 'Reviewer changed files outside its review artifacts'),
+    ('created', 'failed', 'Reviewer changed files outside its review artifacts'),
+    ('moved', 'failed', 'Reviewer changed the pinned comparison'),
+    ('other-revision', 'failed', 'Analyzed revision differs from the pinned comparison'),
+    ('no-evidence', 'failed', 'Trajectory unavailable'),
+])
+def test_unsuccessful_invocation_retains_evidence_without_findings(review_case, monkeypatch, failure, status,
+                                                                   diagnostic):
     case = review_case
-    async def inference(config, *, review_result_handler, execution):
-        stage = Path(config.dump_artifacts)
-        stage.mkdir(exist_ok=True)
-        if failure != 'no-trajectory':
-            await record_evidence(stage, forks=('reviewer-a',))
-        review = finalized(case, [], complete=failure != 'incomplete')
-        if failure == 'other-revision':
-            review.terminal_result['analyzed_revision']['diff_key'] = 'f' * 64
-        if failure != 'missing':
-            review_result_handler(review)
-        if failure == 'exception':
-            raise RuntimeError('provider failed after callback')
-        if failure == 'cancelled':
-            raise asyncio.CancelledError
-        if failure == 'changed':
-            (case.repo / 'file.php').write_text('changed during review\n')
-        if failure == 'created':
-            (case.repo / 'added.php').write_text('created during review\n')
-        if failure == 'moved':
-            case.checkout.head = BASE
-        return 1 if failure == 'nonzero' else 0
-    monkeypatch.setattr(runner, 'run', inference)
-    assert run_case(case) != 0
+    acts = {'changed': lambda: (case.repo / 'file.php').write_text('changed during review\n'),
+            'created': lambda: (case.repo / 'added.php').write_text('created during review\n'),
+            'moved': lambda: setattr(case.checkout, 'head', BASE)}
+    state = {'missing': None, 'incomplete': 'incomplete', 'failed': 'failed', 'cancelled': 'cancelled'}.get(
+        failure, 'complete')
+    exit_code = {'nonzero': 1, 'failed': 1, 'cancelled': 130}.get(failure, 0)
+    fake_review(case, monkeypatch, items=[ITEM], state=state, exit_code=exit_code,
+                evidence=failure != 'no-evidence', act=acts.get(failure))
+    if failure == 'other-revision':
+        # Daydream analysed some other head than the one it was given.
+        run = entrypoint._run
+        def other(command, environment, children):
+            code = run(command, environment, children)
+            path = Path(option(command, '--result-out'))
+            result = json.loads(path.read_text())
+            result['analyzed']['head_sha'] = 'e' * 40
+            path.write_text(json.dumps(result))
+            return code
+        monkeypatch.setattr(entrypoint, '_run', other)
+    assert run_case(case) == (130 if failure == 'cancelled' else 1)
     assert not (case.artifacts / 'findings.json').exists()
-    proof = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    assert proof['status'] not in {'complete', 'completed_empty'}
-    assert proof['diagnostics']
-    assert proof['usage'].get('prompt_tokens') == (None if failure == 'missing' else 120)
-    # The run's trajectory is kept whenever the review left one, also when it raised afterwards.
-    assert (case.logs / 'trajectory.json').is_file() is (failure != 'no-trajectory')
-    diagnostic = {'moved': 'Reviewer changed the pinned comparison',
-                  'other-revision': 'Analyzed revision differs from the pinned comparison',
-                  'no-trajectory': 'Trajectory unavailable'}.get(failure)
-    assert diagnostic is None or diagnostic in ' '.join(proof['diagnostics'])
+    record = proof(case)
+    assert record['status'] == status
+    assert diagnostic in ' '.join(record['diagnostics'])
+    assert record['usage'].get('prompt_tokens') == (None if failure == 'missing' else 300)
+    # The run's trajectory is kept whenever the review left evidence, however it ended.
+    assert (case.logs / 'trajectory.json').is_file() is (failure != 'no-evidence')
+
+
+def test_a_pi_review_runs_daydreams_pi_backend_with_the_slots_model_and_only_its_key(review_case, monkeypatch):
+    case = review_case
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
+        'findings': str(case.artifacts / 'findings.json'), 'reviewer': dict(PI, effort='high'),
+        'reviewer_credential': 'OPENROUTER_API_KEY'}))
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
+    monkeypatch.setenv('OPENAI_API_KEY', 'must-not-reach-pi')
+    monkeypatch.setenv('PI_PROVIDER', 'nous')
+    agent_dirs = []
+    calls = fake_review(case, monkeypatch, act=lambda: agent_dirs.append(
+        sorted(Path(calls[0][1]['PI_CODING_AGENT_DIR']).iterdir())))
+    assert run_case(case) == 0
+    [(command, environment)] = calls
+    assert (option(command, '--backend'), option(command, '--model'), option(command, '--reasoning-effort')) == (
+        'pi', 'deepseek/deepseek-v4.1-flash-1017', 'high')
+    # The slot, not the operator's PI_PROVIDER, picks the provider; Pi's agent folder starts empty.
+    assert environment['PI_PROVIDER'] == 'openrouter' and agent_dirs == [[]]
+    assert environment['OPENROUTER_API_KEY'] == 'synthetic-openrouter-key'
+    assert 'OPENAI_API_KEY' not in environment and 'CODEX_HOME' not in environment
+    assert {name: environment[name] for name in entrypoint.PI_QUIET} == entrypoint.PI_QUIET
+    record = proof(case)
+    assert record['reviewer'] == dict(PI, effort='high', system1='off') and record['status'] == 'completed_empty'
+    # The key reaches Pi alone: no artifact or log holds it.
+    assert leaks(case, b'synthetic-openrouter-key') == []
+
+
+@pytest.mark.parametrize('system1', ['off', 'base', 'all'])
+def test_the_reviewer_slots_system1_flags_reach_daydream_with_its_openrouter_key(review_case, monkeypatch, system1):
+    case = review_case
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
+        'findings': str(case.artifacts / 'findings.json'), 'reviewer': dict(PI, system1=system1),
+        'reviewer_credential': 'OPENROUTER_API_KEY'}))
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
+    # An operator's own System 1 flags never reach the review.
+    monkeypatch.setenv('DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS', '1')
+    calls = fake_review(case, monkeypatch)
+    assert run_case(case) == 0
+    [(_, environment)] = calls
+    assert {name: value for name, value in environment.items() if name.startswith('DAYDREAM_')} == (
+        entrypoint.SYSTEM1[system1])
+    assert environment['OPENROUTER_API_KEY'] == 'synthetic-openrouter-key'
+    # The trial's own record says which System 1 setting it ran.
+    assert proof(case)['reviewer']['system1'] == system1
+    assert leaks(case, b'synthetic-openrouter-key') == []
+
+
+def test_a_pi_review_without_its_key_never_starts(review_case, monkeypatch):
+    case = review_case
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
+        'findings': str(case.artifacts / 'findings.json'), 'reviewer': PI, 'reviewer_credential': 'OPENROUTER_API_KEY'}))
+    monkeypatch.delenv('OPENROUTER_API_KEY', raising=False)
+    never_runs(monkeypatch)
+    assert run_case(case) == 1
+    assert any('needs OPENROUTER_API_KEY' in line for line in proof(case)['diagnostics'])
+    (case.artifacts / 'daydream/execution.json').unlink()
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
+        'findings': str(case.artifacts / 'findings.json'), 'reviewer': PI, 'reviewer_credential': None}))
+    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
+    assert run_case(case) == 1
+    assert any('names no key variable for the Pi reviewer' in line for line in proof(case)['diagnostics'])
+
+
+@pytest.mark.parametrize('mismatch', ['stale', 'head', 'patch', 'request', 'daydream-toml', 'pyproject'])
+def test_stale_mismatched_or_self_configured_inputs_never_invoke_reviewer(review_case, monkeypatch, mismatch):
+    case = review_case
+    if mismatch == 'stale':
+        (case.artifacts / 'findings.json').write_text('{"review_output": []}')
+    elif mismatch == 'head':
+        case.checkout.head = case.comparison['base_sha']
+    elif mismatch == 'patch':
+        (case.inputs / 'diff.patch').write_text('a different patch')
+    elif mismatch == 'request':
+        (case.artifacts / 'daydream/request.json').write_text(json.dumps({'invocation_id': str(uuid.uuid4())}))
+    else:
+        # A committed file of the reviewed repository's own that would change the reviewer's settings.
+        name, text = {'daydream-toml': ('.daydream.toml', '[phases]\n'),
+                      'pyproject': ('pyproject.toml', '[tool.daydream]\nmodel = "x"\n')}[mismatch]
+        (case.repo / name).write_text(text)
+        FakeCheckout(case.repo).install(monkeypatch)
+    never_runs(monkeypatch)
+    assert run_case(case) == 1
+    if mismatch in ('daydream-toml', 'pyproject'):
+        assert 'carries Daydream settings' in ' '.join(proof(case)['diagnostics'])
+
+
+def test_a_signal_reaches_the_running_review_which_seals_its_evidence():
+    script = ('import signal, sys, time\n'
+              'signal.signal(signal.SIGTERM, lambda *_: sys.exit(130))\n'
+              'print("ready", flush=True)\n'
+              'time.sleep(30)\n')
+    children = []
+    def interrupt():
+        while not children:
+            time.sleep(0.01)
+        time.sleep(1)  # Time for the child to install its handler.
+        os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=interrupt, daemon=True).start()
+    with entrypoint._forwarded_signals(children):
+        assert entrypoint._run([sys.executable, '-c', script], dict(os.environ), children) == 130
+    assert not children
+
+
+def test_a_signal_before_the_review_starts_cancels_it(review_case, monkeypatch):
+    case = review_case
+    before = signal.getsignal(signal.SIGTERM)
+    reviewer_environment = entrypoint._reviewer_environment
+    def interrupted(*args):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return reviewer_environment(*args)
+    monkeypatch.setattr(entrypoint, '_reviewer_environment', interrupted)
+    never_runs(monkeypatch)
+    assert run_case(case) == 130
+    assert proof(case)['status'] == 'cancelled'
+    # The handler is the process's own again.
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_reviewbench_format_sends_line_findings_and_counts_file_level_ones(review_case, monkeypatch):
+    case = review_case
+    pr = {'repo': 'https://github.com/owner/project', 'pr_number': 17, 'base': BASE, 'head': HEAD}
+    output = case.artifacts / 'out/findings.json'
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'reviewbench', 'repository': str(case.repo),
+        'findings': str(output), 'base': BASE, 'pr': pr, 'description': 'Title\n\nBody',
+        'reviewer': CODEX, 'reviewer_credential': None}))
+    # Daydream's items: the title, the claim with its labelled parts, and a head line, or none
+    # for a whole-file finding or one whose only location is on the old side of the change.
+    items = [{'file': 'file.php', 'line': 3, 'description': 'Off by one',
+              'rationale': 'Skips the last row\n\n**Trigger:** Trigger'},
+             {'file': 'file.php', 'line': None, 'description': 'Removed guard', 'rationale': 'Only the old side has it'}]
+    descriptions = []
+    calls = fake_review(case, monkeypatch, items=items, act=lambda: descriptions.append(
+        Path(option(calls[0][0], '--author-description-file')).read_text()))
+    assert run_case(case) == 0
+    assert descriptions == ['Title\n\nBody']
+    assert json.loads(output.read_text()) == {'pr': pr, 'agent': 'daydream', 'findings': [
+        {'producer': 'daydream', 'file': 'file.php', 'start_line': 3, 'end_line': 3,
+         'message': 'Off by one\n\nSkips the last row\n\n**Trigger:** Trigger'}]}
+    record = proof(case)
+    # A finding without a line in the head is left out and counted.
+    assert record['status'] == 'complete'
+    assert (record['omitted_findings'], len(record['retained_findings'])) == (1, 2)
 
 
 @pytest.mark.parametrize('outcome,capture_data', [(0, False), (0, True), (7, False), ('cancelled', False),
@@ -398,180 +530,8 @@ def test_a_pi_reviewer_needs_its_key_from_the_agent_env_and_no_codex_login(tmp_p
         installer(logs, CODEX, BUILD, login=lambda command: 0)))
 
 
-def test_a_pi_review_runs_daydreams_pi_backend_with_the_slots_model_and_only_its_key(review_case, monkeypatch):
-    from daydream import runner
-    case = review_case
-    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
-        'findings': str(case.artifacts / 'findings.json'), 'reviewer': dict(PI, effort='high'),
-        'reviewer_credential': 'OPENROUTER_API_KEY'}))
-    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
-    monkeypatch.setenv('OPENAI_API_KEY', 'must-not-reach-pi')
-    monkeypatch.setenv('PI_PROVIDER', 'nous')
-    seen = {}
-    async def inference(config, *, review_result_handler, execution):
-        child = execution.backend.child_environment()
-        seen.update(backend=config.backend, model=config.model, effort=config.reasoning_effort,
-                    backends=sorted(execution.backends), provider=execution.backend.pi_provider,
-                    key=child.get('OPENROUTER_API_KEY'), openai='OPENAI_API_KEY' in child, codex='CODEX_HOME' in child,
-                    agent_dir=sorted(Path(child['PI_CODING_AGENT_DIR']).iterdir()),
-                    quiet={name: child.get(name) for name in entrypoint.PI_QUIET})
-        stage = Path(config.dump_artifacts)
-        await record_evidence(stage)
-        review_result_handler(finalized(case, []))
-        return 0
-    monkeypatch.setattr(runner, 'run', inference)
-    assert run_case(case) == 0
-    # Every phase gets the slot's model, since Daydream has no per-phase table on Pi; the slot, not
-    # the operator's PI_PROVIDER, picks the provider, and Pi's agent folder starts empty.
-    assert seen == dict(backend='pi', model='deepseek/deepseek-v4.1-flash-1017', effort='high', backends=['pi'],
-                        provider='openrouter', key='synthetic-openrouter-key', openai=False, codex=False,
-                        agent_dir=[], quiet=entrypoint.PI_QUIET)
-    proof = (case.artifacts / 'daydream/execution.json').read_text()
-    record = json.loads(proof)
-    assert record['reviewer'] == dict(PI, effort='high', system1='off') and record['status'] == 'completed_empty'
-    assert record['resolved_configuration']['backend'] == 'pi'
-    assert record['resolved_configuration']['pi_provider'] == 'openrouter'
-    # The key reaches Pi alone: no artifact or log holds it.
-    for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]:
-        assert not path.is_file() or b'synthetic-openrouter-key' not in path.read_bytes(), path
-
-
-@pytest.mark.parametrize('system1, flags', [
-    ('off', dict(enabled=False, skip_non_behavioral=False, fast_reject_claims=False, gate_cross_assignment=False)),
-    ('base', dict(enabled=True, skip_non_behavioral=False, fast_reject_claims=False, gate_cross_assignment=False)),
-    ('all', dict(enabled=True, skip_non_behavioral=True, fast_reject_claims=True, gate_cross_assignment=True))])
-def test_the_reviewer_slots_system1_is_what_daydream_reads_with_its_openrouter_key(review_case, monkeypatch,
-                                                                                    system1, flags):
-    from daydream import runner
-    from daydream.system1 import System1Config
-    case = review_case
-    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
-        'findings': str(case.artifacts / 'findings.json'), 'reviewer': dict(PI, system1=system1),
-        'reviewer_credential': 'OPENROUTER_API_KEY'}))
-    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
-    # An operator's own System 1 flags never reach the review, and the slot's leave with it.
-    monkeypatch.setenv('DAYDREAM_SYSTEM1_FAST_REJECT_CLAIMS', '1')
-    monkeypatch.delenv('DAYDREAM_SYSTEM1_ENABLED', raising=False)
-    seen = {}
-    async def inference(config, *, review_result_handler, execution):
-        # Outside a hosted review Daydream builds System 1 from the process environment.
-        read = System1Config.from_environment()
-        seen.update({name: getattr(read, name) for name in flags}, key=read.api_key)
-        await record_evidence(Path(config.dump_artifacts))
-        review_result_handler(finalized(case, []))
-        return 0
-    monkeypatch.setattr(runner, 'run', inference)
-    assert run_case(case) == 0
-    assert seen == dict(flags, key='synthetic-openrouter-key' if system1 != 'off' else None)
-    # The trial's own record says which System 1 setting it ran.
-    assert json.loads((case.artifacts / 'daydream/execution.json').read_text())['reviewer']['system1'] == system1
-    assert 'DAYDREAM_SYSTEM1_ENABLED' not in os.environ
-    for path in [*case.artifacts.rglob('*'), *case.logs.rglob('*')]:
-        assert not path.is_file() or b'synthetic-openrouter-key' not in path.read_bytes(), path
-
-
-def test_a_pi_review_without_its_key_never_starts(review_case, monkeypatch):
-    from daydream import runner
-    case = review_case
-    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
-        'findings': str(case.artifacts / 'findings.json'), 'reviewer': PI, 'reviewer_credential': 'OPENROUTER_API_KEY'}))
-    monkeypatch.delenv('OPENROUTER_API_KEY', raising=False)
-    monkeypatch.setattr(runner, 'run', lambda *args, **kwargs: pytest.fail('must not start'))
-    assert run_case(case) == 1
-    record = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    assert any('needs OPENROUTER_API_KEY' in line for line in record['diagnostics'])
-    (case.artifacts / 'daydream/execution.json').unlink()
-    (case.inputs / 'case.json').write_text(json.dumps({'format': 'aacr', 'repository': str(case.repo),
-        'findings': str(case.artifacts / 'findings.json'), 'reviewer': PI, 'reviewer_credential': None}))
-    monkeypatch.setenv('OPENROUTER_API_KEY', 'synthetic-openrouter-key')
-    assert run_case(case) == 1
-    record = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    assert any('names no key variable for the Pi reviewer' in line for line in record['diagnostics'])
-
-
-@pytest.mark.parametrize('mismatch', ['stale', 'head', 'patch', 'request'])
-def test_stale_or_mismatched_inputs_never_invoke_reviewer(review_case, monkeypatch, mismatch):
-    from daydream import runner
-    case = review_case
-    if mismatch == 'stale':
-        (case.artifacts / 'findings.json').write_text('{"review_output": []}')
-    elif mismatch == 'head':
-        case.checkout.head = case.comparison['base_sha']
-    elif mismatch == 'patch':
-        (case.inputs / 'diff.patch').write_text('a different patch')
-    else:
-        (case.artifacts / 'daydream/request.json').write_text(json.dumps({'invocation_id': str(uuid.uuid4())}))
-    async def unexpected(*args, **kwargs):
-        pytest.fail('reviewer must not run for an invalid invocation')
-    monkeypatch.setattr(runner, 'run', unexpected)
-    assert run_case(case) != 0
-
-
-def test_sigterm_waits_for_finalization_and_flushes_partial_recorders(monkeypatch):
-    import anyio
-    from daydream import trajectory
-    observed, options = [], {}
-    async def review(**kwargs):
-        options.update(kwargs)
-        try:
-            await anyio.sleep_forever()
-        finally:
-            observed.append('finalized')
-    monkeypatch.setattr(entrypoint, 'review_once', review)
-    monkeypatch.setattr(trajectory, 'flush_active_signal_recorders', lambda: observed.append('flushed'))
-    async def run():
-        asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
-        return await entrypoint._main(str(uuid.uuid4()), True)
-    assert asyncio.run(run()) == 130
-    assert observed == ['flushed', 'finalized']
-    # The reviewer's options reach that review, and reach it from the module's command line.
-    assert options['capture_data'] is True
-    monkeypatch.setattr(sys, 'argv', ['entrypoint', '--invocation', 'issued', '--capture-data'])
-    monkeypatch.setattr(asyncio, 'run', lambda main: (dict(main.cr_frame.f_locals), main.close())[0])
-    with pytest.raises(SystemExit) as exited:
-        runpy.run_path(entrypoint.__file__, run_name='__main__')
-    assert exited.value.code == {'invocation': 'issued', 'capture_data': True}
-
-
-def test_reviewbench_format_sends_line_findings_and_counts_file_level_ones(review_case, monkeypatch):
-    from daydream import runner
-    case = review_case
-    codex_home = os.environ.get('CODEX_HOME')
-    pr = {'repo': 'https://github.com/owner/project', 'pr_number': 17, 'base': BASE, 'head': HEAD}
-    output = case.artifacts / 'out/findings.json'
-    (case.inputs / 'case.json').write_text(json.dumps({'format': 'reviewbench', 'repository': str(case.repo),
-        'findings': str(output), 'base': BASE, 'pr': pr, 'description': 'Title\n\nBody',
-        'reviewer': CODEX, 'reviewer_credential': None}))
-    # Daydream's items: the title, the claim with its labelled parts, and a head line, or none
-    # for a whole-file finding or one whose only location is on the old side of the change.
-    items = [{'file': 'file.php', 'line': 3, 'description': 'Off by one',
-              'rationale': 'Skips the last row\n\n**Trigger:** Trigger'},
-             {'file': 'file.php', 'line': None, 'description': 'Removed guard', 'rationale': 'Only the old side has it'}]
-    async def inference(config, *, review_result_handler, execution):
-        assert config.frozen_author_description.head_sha == HEAD
-        assert config.frozen_author_description.description == 'Title\n\nBody'
-        await record_evidence(Path(config.dump_artifacts))
-        review_result_handler(finalized(case, items))
-        return 0
-    monkeypatch.setenv('OPENAI_API_KEY', 'must-not-reach-codex')
-    monkeypatch.setattr(runner, 'run', inference)
-    assert run_case(case) == 0
-    assert json.loads(output.read_text()) == {'pr': pr, 'agent': 'daydream', 'findings': [
-        {'producer': 'daydream', 'file': 'file.php', 'start_line': 3, 'end_line': 3,
-         'message': 'Off by one\n\nSkips the last row\n\n**Trigger:** Trigger'}]}
-    proof = json.loads((case.artifacts / 'daydream/execution.json').read_text())
-    # A finding without a line in the head is left out and counted.
-    assert proof['status'] == 'complete'
-    assert (proof['omitted_findings'], len(proof['retained_findings'])) == (1, 2)
-    # The review's own CODEX_HOME doesn't outlive it.
-    assert os.environ.get('CODEX_HOME') == codex_home
-    assert len(proof['resolved_configuration']['review_profile']['digest']) == 64
-
-
 def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch, real_git):
-    from daydream.git_ops.captured_source import capture_source
-    # Daydream refuses inherited Git configuration variables, so its reads shut out only the
-    # operator's attributes and global configuration; the fixture's own Git sees neither config.
+    # The fixture's own Git sees neither the operator's attributes nor their configuration.
     for name in [name for name in os.environ if name.startswith('GIT_')]:
         monkeypatch.delenv(name)
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -603,13 +563,14 @@ def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch
     comparison = entrypoint.freeze_comparison(inputs)
     assert json.loads((inputs / 'comparison.json').read_text()) == comparison
     assert (comparison['head_sha'], comparison['merge_base_sha']) == (head, base)
-    # Daydream reviews the checkout's bytes, which now hold only the pull request's change.
-    captured = capture_source(repo, tmp_path / 'capture', base_sha=base, head_sha=head, local=True)
-    assert captured.files == ('file.cs',)
-    assert captured.diff == (inputs / 'diff.patch').read_text()
-    # Rewriting the line endings still changes the pinned comparison.
+    # The checkout's bytes are its commit's, so it is clean and its patch holds only the pull request's change.
+    assert git(repo, 'status', '--porcelain') == ''
+    assert git(repo, 'diff', '--name-only', base, head) == 'file.cs'
+    assert (inputs / 'diff.patch').read_bytes() == subprocess.run(
+        ['git', '-C', str(repo), 'diff', base, head], check=True, capture_output=True).stdout
+    # Rewriting the line endings leaves a checkout the review refuses as unclean.
     (repo / 'App.sln').write_bytes(b'Project\r\nEndProject\r\n')
-    assert entrypoint._comparison(repo, base)[0] != comparison
+    assert entrypoint.worktree_status(repo).strip() == 'M App.sln'
 
 
 @pytest.mark.parametrize('status,outside', [
