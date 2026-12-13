@@ -21,6 +21,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Pin Daydream [`0.50.1`](https://github.com/existential-birds/daydream/releases/tag/v0.50.1) (`04a7877`)
+  in `benchmarks/daydream/build.json`, from `0.43.0` at `b4b803a`, with the Pi CLI it requires
+  (`1.10.0`, from `1.6.0`) and the same Codex CLI (`0.171.0`). The reviewer image also installs the
+  `daydream-atif` wheel built from the same commit, pinned by its own hash. Catalogs and loop runs
+  built for `b4b803a` must be regenerated.
+- The reviewer runs Daydream's supported headless review
+  ([existential-birds/daydream#2122](https://github.com/existential-birds/daydream/issues/2122)):
+  `daydream review --non-interactive` of the pinned head, read through its
+  `daydream.review-result.v1` result file, whose findings Daydream redacts as it does evidence
+  ([existential-birds/daydream#2127](https://github.com/existential-birds/daydream/pull/2127)), with the trajectory from `daydream-atif export`
+  ([existential-birds/daydream#2123](https://github.com/existential-birds/daydream/issues/2123)).
+  The suite imports no Daydream module. `execution.json` is schema 3: `result`, `command` and
+  `exit_code` replace `terminal_result`, `resolved_configuration` and `runner_exit_code`, and the
+  pinned comparison no longer carries Daydream's `diff_key`. The loop's evidence reads
+  `daydream.run.v6` records, and an incomplete round no longer has a `cause`. A review case whose
+  repository carries its own Daydream settings (`.daydream.toml` or `[tool.daydream]`) fails
+  instead of running under them.
 - Pin Daydream [`0.43.0`](https://github.com/existential-birds/daydream/releases/tag/v0.43.0) (`b4b803a`)
   in `benchmarks/daydream/build.json`, from `0.40.0` at `86da319`, keeping the pinned Codex CLI
   (`0.171.0`) and Pi CLI (`1.6.0`). Catalogs and loop runs built for `86da319` must be regenerated

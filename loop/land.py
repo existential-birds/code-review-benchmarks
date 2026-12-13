@@ -436,7 +436,7 @@ def bump(tag: str, root: Path = ROOT) -> dict:
     guard.git(clone, 'fetch', '--quiet', '--tags', 'origin')
     identity = json.loads(build.build_candidate(clone, tag, root / '.cache/daydream-candidates').read_text())
     current = json.loads((root / PIN).read_text())
-    pin = {key: identity[key] for key in ('source_commit', 'version', 'wheel_name', 'wheel_sha256')}
+    pin = {key: identity[key] for key in build.PIN_KEYS}
     pin['codex_cli'] = current['codex_cli']
     pin['pi_cli'] = current['pi_cli']
     version = identity['version']

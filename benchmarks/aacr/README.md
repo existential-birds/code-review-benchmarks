@@ -247,8 +247,9 @@ The viewer shows jobs, trials, scores, trajectories and artifacts. On disk, unde
 
 - `result.json` holds completion counts, errors and the pooled metric.
 - `<trial>/result.json` and `<trial>/exception.txt` hold the trial's outcome.
-- `<trial>/agent/execution.json` holds Daydream's terminal state, usage and retained
-  findings. `daydream.stdout.log` shows why a review ended incomplete.
+- `<trial>/agent/execution.json` holds Daydream's result file (its state, reason codes and
+  analysed revision), the command it ran, usage and retained findings.
+  `daydream.stdout.log` shows why a review ended incomplete.
 - `<trial>/agent/daydream/runs/<run>/deep/committed-review.json` is the sealed review:
   every claim, its source references and the settings it ran under.
 - `<trial>/agent/dataset/runs/*.jsonl` holds Daydream's captured run record.

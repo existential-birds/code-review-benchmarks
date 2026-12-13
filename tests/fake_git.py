@@ -87,9 +87,9 @@ class FakeGitCli:
 
 
 class FakeCheckout:
-    """Daydream's ``git_ops`` view of one checkout.
+    """Git's view of one checkout, as the entrypoint's ``_git`` asks it.
 
-    The revisions and patch are fixed. ``status_porcelain`` reports real changes
+    The revisions and patch are fixed. ``status --porcelain`` reports real changes
     to the files on disk, so a reviewer that edits the checkout is still caught.
     """
 
@@ -99,33 +99,24 @@ class FakeCheckout:
         self.diff_environments = []
 
     def install(self, monkeypatch):
-        from daydream import git_ops
-        monkeypatch.setattr(git_ops, 'head_sha', self.head_sha)
-        monkeypatch.setattr(git_ops, 'diff', self.diff)
-        monkeypatch.setattr(git_ops, 'merge_base', self.merge_base)
-        monkeypatch.setattr(git_ops, 'resolve_diff_merge_base', self.merge_base)
-        monkeypatch.setattr(git_ops, 'status_porcelain', self.status_porcelain)
+        from benchmarks.daydream import entrypoint
+        monkeypatch.setattr(entrypoint, '_git', self.git)
         return self
 
-    def _check(self, repo):
-        assert Path(repo) == self.repo, repo
-
-    def head_sha(self, repo):
-        self._check(repo)
-        return self.head
-
-    def diff(self, repo, base, head='HEAD', **_):
+    def git(self, repo, *arguments):
         import os
-        self._check(repo)
-        self.diff_environments.append(dict(os.environ))
-        return self.patch if (base, head) in ((self.base, 'HEAD'), (self.base, self.head)) else ''
+        assert Path(repo) == self.repo, repo
+        if arguments == ('rev-parse', 'HEAD'):
+            return f'{self.head}\n'.encode()
+        if arguments[0] == 'merge-base':
+            return f'{self.base}\n'.encode()
+        if arguments[0] == 'diff':
+            self.diff_environments.append(dict(os.environ))
+            return self.patch.encode() if arguments[-2:] == (self.base, self.head) else b''
+        assert arguments == ('status', '--porcelain'), arguments
+        return self.status().encode()
 
-    def merge_base(self, repo, base, head='HEAD'):
-        self._check(repo)
-        return self.base
-
-    def status_porcelain(self, repo):
-        self._check(repo)
+    def status(self):
         lines = []
         current = {path for path in self.repo.rglob('*') if path.is_file()}
         for path in sorted(current | set(self.snapshot)):

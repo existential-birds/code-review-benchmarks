@@ -173,34 +173,23 @@ def test_transport_sticky_failure_is_checked_even_with_valid_verdict(tmp_path):
     assert not (paths[2] / 'reward.json').exists()
 
 
-def daydream_artifacts(tmp_path, findings, *, schema_version=2):
-    """Daydream's completion evidence for one review: terminal result, execution record and receipts."""
+def daydream_artifacts(tmp_path, findings):
+    """Daydream's completion evidence for one review: its result file, execution record and receipts."""
     paths = fixture(tmp_path, findings)
     proof = tmp_path / 'daydream'
     proof.mkdir()
     invocation = str(uuid.uuid4())
-    comparison = {'base_sha': 'a' * 40, 'head_sha': 'b' * 40,
-                  'merge_base_sha': 'a' * 40, 'diff_key': 'd' * 64,
-                  'patch_sha256': 'c' * 64}
-    scope = {'scope_id': 'php', 'stack': 'php', 'files': ['src/file.php'],
-             'shard': None, 'scope_ref': None}
-    terminal = {
-        'schema_version': 1, 'run_id': str(uuid.uuid4()),
-        'analysis_state': 'complete', 'pipeline_state': 'completed',
-        'analyzed_revision': {key: comparison[key] for key in ('head_sha', 'merge_base_sha', 'diff_key')},
-        'reason_codes': [], 'planned_scopes': [scope], 'required_phases': ['findings'],
-        'stack_outcomes': [dict(scope, status='complete', reason_codes=[], partial_evidence=False)],
-        'phase_outcomes': [{'phase': 'findings', 'status': 'complete', 'reason_codes': [],
-                            'noop': False, 'usable_evidence': True}],
-        'completed_stacks': ['php'], 'failed_stacks': [], 'uncovered_stacks': [],
-        'projection_valid': True, 'cause': None,
-    }
+    comparison = {'base_sha': 'a' * 40, 'head_sha': 'b' * 40, 'merge_base_sha': 'a' * 40, 'patch_sha256': 'c' * 64}
+    result = {'schema_version': 'daydream.review-result.v1', 'state': 'complete', 'exit_code': 0,
+              'daydream_version': '0.50.1', 'session_id': str(uuid.uuid4()), 'evidence': 'complete',
+              'analyzed': {**{key: comparison[key] for key in ('base_sha', 'head_sha', 'merge_base_sha')},
+                           'diff_key': 'd' * 64, 'source_id': None},
+              'reason_codes': []}
     execution = {
-        'schema_version': schema_version, 'invocation_id': invocation,
-        'status': 'complete' if findings else 'completed_empty', 'runner_exit_code': 0,
-        'terminal_result': terminal, 'analyzed_comparison': comparison,
-        'post_comparison': comparison, 'usage': {}, 'retained_findings': findings,
-        'resolved_configuration': {}, 'build': {}, 'diagnostics': [], 'elapsed_seconds': 1,
+        'schema_version': 3, 'invocation_id': invocation,
+        'status': 'complete' if findings else 'completed_empty', 'exit_code': 0, 'result': result,
+        'analyzed_comparison': comparison, 'post_comparison': comparison, 'usage': {}, 'retained_findings': findings,
+        'command': ['daydream', 'review'], 'build': {}, 'diagnostics': [], 'elapsed_seconds': 1,
         'findings_sha256': hashlib.sha256(paths[1].read_bytes()).hexdigest(),
     }
     for name, value in {
@@ -216,11 +205,9 @@ def daydream_artifacts(tmp_path, findings, *, schema_version=2):
     return paths, proof, expected, host_receipt
 
 
-@pytest.mark.parametrize('schema_version', [1, 2])
 @pytest.mark.parametrize('findings,responses', [([], []), ([finding()], ['One agreement\n[1]'])])
-def test_daydream_completed_review_requires_terminal_result_and_process_proof(tmp_path, findings, responses,
-                                                                            schema_version):
-    paths, proof, expected, host_receipt = daydream_artifacts(tmp_path, findings, schema_version=schema_version)
+def test_daydream_completed_review_requires_its_result_file_and_process_proof(tmp_path, findings, responses):
+    paths, proof, expected, host_receipt = daydream_artifacts(tmp_path, findings)
     client = JudgeTransport(*responses)
     result = asyncio.run(score.score_case(*paths, client=client,
                         daydream_proof=proof, comparison_path=expected, host_receipt_path=host_receipt))
@@ -239,13 +226,13 @@ def test_daydream_completed_review_requires_terminal_result_and_process_proof(tm
     ('host-receipt.json', 'invocation_id', str(uuid.UUID(int=1))),
     ('request.json', 'invocation_id', 'not-an-invocation'),
     ('execution.json', 'invocation_id', str(uuid.UUID(int=1))),
-    ('execution.json', 'schema_version', 3),
+    ('execution.json', 'schema_version', 2),
     ('execution.json', 'schema_version', True),
-    ('execution.json', 'runner_exit_code', 1),
+    ('execution.json', 'exit_code', 1),
     ('execution.json', 'status', 'incomplete'),
     ('execution.json', 'status', 'failed'),
     ('execution.json', 'status', 'cancelled'),
-    ('execution.json', 'terminal_result', None),
+    ('execution.json', 'result', None),
     ('execution.json', 'findings_sha256', '0' * 64),
 ])
 def test_daydream_partial_stale_or_nonzero_output_cannot_be_empty_success(tmp_path, artifact, field, value):
@@ -299,16 +286,16 @@ def test_daydream_missing_proof_fails_before_judging(tmp_path, missing):
     ('expected', 'base_sha', 'e' * 40), ('expected', 'head_sha', 'e' * 40),
     ('analyzed_comparison', 'merge_base_sha', 'mismatched'),
     ('analyzed_comparison', 'patch_sha256', 'mismatched'),
-    ('post_comparison', 'head_sha', 'mismatched'), ('post_comparison', 'diff_key', 'mismatched'),
-    ('terminal_result', 'head_sha', 'mismatched'), ('terminal_result', 'merge_base_sha', 'mismatched'),
-    ('terminal_result', 'diff_key', 'mismatched'),
+    ('post_comparison', 'head_sha', 'mismatched'), ('post_comparison', 'patch_sha256', 'mismatched'),
+    ('result', 'base_sha', 'mismatched'), ('result', 'head_sha', 'mismatched'),
+    ('result', 'merge_base_sha', 'mismatched'),
 ])
 def test_daydream_comparison_mismatch_fails_before_judging(tmp_path, location, key, value):
     paths, proof, expected, host_receipt = daydream_artifacts(tmp_path, [finding()])
     path = expected if location == 'expected' else proof / 'execution.json'
     document = json.loads(path.read_text())
-    target = (document if location == 'expected' else document['terminal_result']['analyzed_revision']
-              if location == 'terminal_result' else document[location])
+    target = (document if location == 'expected' else document['result']['analyzed']
+              if location == 'result' else document[location])
     target[key] = value
     path.write_text(json.dumps(document))
     client = JudgeTransport('[1]')
@@ -321,35 +308,16 @@ def test_daydream_comparison_mismatch_fails_before_judging(tmp_path, location, k
     assert not (paths[2] / 'reward.json').exists()
 
 
-def test_daydream_contradictory_complete_terminal_is_rejected_by_daydream_validator(tmp_path):
+@pytest.mark.parametrize('state,schema', [
+    ('incomplete', 'daydream.review-result.v1'), ('failed', 'daydream.review-result.v1'),
+    ('cancelled', 'daydream.review-result.v1'),
+    # A complete result of another schema version is refused as surely as an unfinished one.
+    ('complete', 'daydream.review-result.v2')])
+def test_daydream_only_a_complete_result_of_the_read_schema_can_publish(tmp_path, state, schema):
     paths, proof, expected, host_receipt = daydream_artifacts(tmp_path, [])
     path = proof / 'execution.json'
     document = json.loads(path.read_text())
-    document['terminal_result']['stack_outcomes'][0]['status'] = 'uncovered'
-    document['terminal_result']['stack_outcomes'][0]['reason_codes'] = ['coverage_unknown']
-    path.write_text(json.dumps(document))
-    with pytest.raises(score.VerificationError) as error:
-        asyncio.run(score.score_case(*paths, client=JudgeTransport(),
-                    daydream_proof=proof, comparison_path=expected, host_receipt_path=host_receipt))
-    assert isinstance(error.value.__cause__, ValueError)
-    assert 'completed_stacks disagrees' in str(error.value.__cause__)
-    assert not (paths[2] / 'reward.json').exists()
-
-
-@pytest.mark.parametrize('pipeline', ['completed', 'cancelled'])
-def test_daydream_valid_unfinished_terminal_cannot_publish_a_callback_output(tmp_path, pipeline):
-    from daydream.review_result import validate_terminal_result
-
-    paths, proof, expected, host_receipt = daydream_artifacts(tmp_path, [])
-    path = proof / 'execution.json'
-    document = json.loads(path.read_text())
-    terminal = document['terminal_result']
-    terminal['pipeline_state'] = pipeline
-    terminal['analysis_state'] = 'incomplete'
-    terminal['phase_outcomes'][0].update(status='incomplete', reason_codes=['backend_failure'])
-    terminal['reason_codes'] = ['backend_failure'] + (['interruption'] if pipeline == 'cancelled' else [])
-    # Valid partial coverage from Daydream, not a malformed artifact.
-    validate_terminal_result(terminal)
+    document['result'].update(state=state, schema_version=schema)
     path.write_text(json.dumps(document))
     client = JudgeTransport()
     with pytest.raises(score.VerificationError):

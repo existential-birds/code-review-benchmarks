@@ -1,0 +1,37 @@
+{
+  "schema_version": "daydream.review-result.v1",
+  "state": "complete",
+  "exit_code": 0,
+  "daydream_version": "0.50.0",
+  "session_id": "6d750373-b40a-404b-a1b8-29a7fb51dd1e",
+  "evidence": "complete",
+  "analyzed": {
+    "base_sha": "4d3d70be8f1f298600571ee5f6575ccf0b914f4b",
+    "head_sha": "2de89c8457dfeb88f2491749d7e0c021b3082407",
+    "merge_base_sha": "4d3d70be8f1f298600571ee5f6575ccf0b914f4b",
+    "diff_key": "ff5fe0d6f55c59f75c74287bb5f0d1926baba8dd2ebe2548ec6377147f72ef7e",
+    "source_id": null
+  },
+  "reason_codes": [],
+  "findings": [
+    {
+      "id": 1,
+      "uid": "6d750373-b40a-404b-a1b8-29a7fb51dd1e:claim:1",
+      "item_uid": "6d750373-b40a-404b-a1b8-29a7fb51dd1e:item:1",
+      "source_uids": [
+        "6d750373-b40a-404b-a1b8-29a7fb51dd1e:claim:1"
+      ],
+      "file": "App.tsx",
+      "line": 1,
+      "description": "Sample issue",
+      "rationale": "The changed behavior is incorrect (Sample issue).\n\n**Trigger:** The changed path is exercised.\n\n**Consequence:** Callers observe the defect.\n\n**Supporting grounds:** App.tsx changes this behavior.",
+      "severity": "medium"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 300,
+    "completion_tokens": 21,
+    "cached_tokens": 120,
+    "total_tokens": 321
+  }
+}
