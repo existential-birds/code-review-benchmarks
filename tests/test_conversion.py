@@ -119,6 +119,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in repo.parent.iterdir()), ['repo'])
         commands = self.git.commands
         self.assertLess(commands.index(('lfs', 'install', '--local', '--skip-repo')), commands.index(self.git.fetches()[0]))
+        self.assertLess(commands.index(('config', 'maintenance.auto', 'false')), commands.index(self.git.fetches()[0]))
         self.assertIn(('remote', 'add', 'origin', 'https://example.invalid/owner/name'), commands)
         self.assertEqual(self.git.fetches(), [('fetch', '--no-tags', '--depth=32', 'origin', BASE, HEAD)])
         self.assertIn(('checkout', '--detach', HEAD), commands)

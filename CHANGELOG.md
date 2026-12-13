@@ -55,6 +55,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded `resolved_configuration`: Daydream 0.40.0's dump is the run bundle's only destination
   ([existential-birds/daydream#1988](https://github.com/existential-birds/daydream/issues/1988)).
 
+### Fixed
+
+- AACR conversion turns off Git's auto-maintenance in each case's fresh repository. Its background
+  gc pruned `.git/shallow` while the next `--deepen` fetch read it, so 15 cases that needed deeper
+  history failed with "shallow file has changed since we read it".
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
