@@ -109,6 +109,9 @@ def prepare_context(instance: schema.ReviewInstance, task: Path) -> Path:
             return result
         prepared.mkdir()
         git('init', '-q')
+        # Fetch's background auto-maintenance prunes .git/shallow while the next
+        # --deepen fetch reads it, which fails that fetch.
+        git('config', 'maintenance.auto', 'false')
         # Configure LFS for this repository only, not from host configuration.
         git('lfs', 'install', '--local', '--skip-repo')
         git('remote', 'add', 'origin', instance.resolved_clone_url)
