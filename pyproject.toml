@@ -14,13 +14,14 @@ dependencies = ["typing-extensions==4.16.0"]
 test = ["pytest==9.0.3", "jsonschema==4.26.0", "mypy==2.4.1"]
 
 [tool.setuptools.packages.find]
-include = ["benchmarks*", "loop*"]
+include = ["benchmarks*", "loop*", "loop_spec*"]
 
 [tool.setuptools.package-data]
 "benchmarks.aacr" = ["holdout.txt", "templates/**/*"]
 "benchmarks.daydream" = ["build.json"]
 "benchmarks.pi" = ["*.mjs", "package*.json"]
 "loop" = ["*.toml", "*.txt", "schemas/*.json"]
+"loop_spec" = ["*.json", "schemas/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

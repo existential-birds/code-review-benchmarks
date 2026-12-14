@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.graph-spec.v1.json",
+  "title": "GraphSpec",
+  "description": "Typed harness role/topology graph specification validated statically in linear time.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "sources",
+    "channels",
+    "tool_registry",
+    "nodes",
+    "edges"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "loop.graph-spec.v1"
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "channels": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "tool_registry": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "prompt_templates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "nodes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "prompt_template", "model", "tools"],
+        "properties": {
+          "role": {
+            "type": "string",
+            "minLength": 1
+          },
+          "prompt_template": {
+            "type": "string",
+            "minLength": 1
+          },
+          "template": {
+            "type": ["string", "null"]
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1
+          },
+          "tools": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "output": {
+            "type": ["string", "null"],
+            "minLength": 1
+          },
+          "status_only": {
+            "type": "boolean"
+          },
+          "fan_out": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["k"],
+            "properties": {
+              "k": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "target", "kind"],
+        "properties": {
+          "source": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "type": "string",
+            "enum": ["data", "guarded"]
+          },
+          "guard": {
+            "type": ["string", "null"],
+            "enum": ["ok", "fail", null]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "kind": { "const": "guarded" }
+              }
+            },
+            "then": {
+              "required": ["guard"],
+              "properties": {
+                "guard": {
+                  "type": "string",
+                  "enum": ["ok", "fail"]
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "kind": { "const": "data" }
+              }
+            },
+            "then": {
+              "properties": {
+                "guard": { "const": null }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

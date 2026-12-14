@@ -56,6 +56,7 @@ reviewbench-source: $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT)
 test: $(SETUP) $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT)
 	uvx ruff@0.14.0 check
 	$(PY) -m mypy --strict loop/contract.py
+	$(PY) -m mypy --strict loop_spec
 	$(PY) -m pytest tests -q
 	node --test tests/pi_judge.test.mjs
 
