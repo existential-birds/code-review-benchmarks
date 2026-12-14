@@ -165,8 +165,8 @@ def derive(reviewer: dict, oracle: dict, loaded: settings.Settings) -> dict:
                   for case in canary for entry in oracle_cases[case] if entry is not None for key in CANARY_COUNTS]
     return dict(
         build=reviewer['side'], catalog=reviewer['catalog_identity'], cases=len(climb),
-        # The slots these figures measured, as loop/settings.toml's [derived] records them (#81).
-        measured=dict(reviewer=slots.recorded_reviewer(reviewer['catalog_identity']),
+        # The slots these figures measured, as [derived] records them (#81).
+        measured=dict(reviewer=slots.recorded_slot(reviewer['catalog_identity'], 'reviewer'),
                       judge=reviewer['catalog_identity']['judge']),
         reviewer=dict(rounds=rounds, blocks=blocks),
         judge=dict(rounds=[{key: entry[key] for key in (*METRICS, 'evaluated', 'expected')} for entry in oracle['rounds']],
@@ -192,9 +192,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--reviewer', required=True, type=Path)
     parser.add_argument('--oracle', required=True, type=Path)
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args()
+    loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
     result = derive(json.loads(arguments.reviewer.read_text()), json.loads(arguments.oracle.read_text()),
-                    settings.load())
+                    loaded)
     print(json.dumps(result, indent=2, allow_nan=False))
 
 

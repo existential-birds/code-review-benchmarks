@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from adapters.review import slots as review_slots
 from loop import decide, settings, slots
 from test_loop_rounds import counts
 
@@ -151,16 +152,17 @@ def test_summaries_that_cannot_be_compared_are_refused():
     other['catalog_identity']['reviewer'] = dict(LIMITS['reviewer'], model='deepseek/deepseek-v4-flash-0731')
     with pytest.raises(ValueError, match='Refusing to compare summaries of different reviewer'):
         decide.decide(baseline, other, 'climb', LIMITS)
-    # Two summaries from before slots ran Codex alike, but not the configured reviewer, nor its noise.
+    # Two summaries from before slots lack a recorded reviewer, so they cannot compare to the configured reviewer.
     legacy = [summary(per_case) for per_case in ([BASE] * 10, [WIN] * 10)]
     for side in legacy:
         del side['catalog_identity']['reviewer']
-    with pytest.raises(ValueError, match=r"The baseline was made under the reviewer slot .*'codex'"):
+    with pytest.raises(ValueError, match=r"The baseline was made under the reviewer slot None"):
         decide.decide(*legacy, 'climb', LIMITS)
     for side in legacy:
+        side['catalog_identity']['reviewer'] = dict(review_slots.LEGACY_REVIEWER)
         side['catalog_identity']['judge'] = 'openai/gpt-6.1-sol'
     with pytest.raises(ValueError, match=r'The baseline was judged by .* not the configured'):
-        decide.decide(*legacy, 'climb', settings.load(reviewer=dict(slots.LEGACY_REVIEWER), judge=dict(
+        decide.decide(*legacy, 'climb', settings.load(reviewer=dict(review_slots.LEGACY_REVIEWER), judge=dict(
             LIMITS['judge'], model='gpt-7'), sigma=.02, rounds=3, precision_margin=.03, wrong_findings_margin=.2,
             incomplete_margin=.5))
     with pytest.raises(ValueError, match='different review cases'):

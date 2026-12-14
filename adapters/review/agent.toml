@@ -1,0 +1,320 @@
+# Agent settings for Daydream code review, migrated from loop/settings.toml (#768).
+# Pass to the loop via --agent adapters/review/agent.toml (the default).
+
+name = "review"
+records_dataset = "existentialbirds/loop-runs-review"
+noise_record_path = "loop/noise.json"
+judge_slot = "judge"
+# A winner opens a draft pull request for human review; nothing merges without a person.
+auto_open_pr = true
+# A proposer that repeats itself three times has nothing new.
+max_proposal_attempts = 3
+# Declared harness stages for per-stage evidence signals and four-field diagnosis checks.
+stage_names = ["explore", "verify", "synthesize"]
+
+# Review-specific adapter settings kept here until #772 / #774.
+# Not worse than baseline beyond noise, and a gain on ReviewBench's test set: 25 and 54 cases can't prove a 0.02 gain alone.
+holdout_rule = "no-worse-and-reviewbench-test-gain"
+# Tests of the pinned build that fail on macOS before any change, so no candidate could pass the gate
+# there. Daydream's CI runs on Linux only, where they pass. Checked at f18f4f0 for #53: this one counts one
+# "could not be cleaned" warning of the two it expects on macOS and passes on Linux. Deselected on macOS only.
+gate_deselect_macos = [
+    "tests/test_artifact_visibility.py::test_closing_session_bounds_finished_runs_and_drops_finalized_live_copies",
+]
+
+# Rests on matches with reference findings, not on the judge's opinion of unmatched ones.
+# target_gain is about the recall gain accepted for committed review in existential-birds/daydream#1686.
+[primary_metric]
+name = "grounded_f1"
+direction = "maximize"
+target_gain = 0.02
+
+# Non-regression guards. Cost and wall time have separate ratios (1.25 each).
+[[guards]]
+name = "grounded_precision"
+metric = "grounded_precision"
+direction = "maximize"
+margin_kind = "noise_derived"
+noise_key = "precision_margin"
+
+[[guards]]
+name = "augmented_precision"
+metric = "augmented_precision"
+direction = "maximize"
+margin_kind = "noise_derived"
+noise_key = "precision_margin"
+
+[[guards]]
+name = "wrong_findings_per_case"
+metric = "wrong_findings_per_case"
+direction = "minimize"
+margin_kind = "noise_derived"
+noise_key = "wrong_findings_margin"
+
+[[guards]]
+name = "findings_per_case"
+metric = "findings_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+# A tripwire for flooding; the precision guards do the real work.
+margin_value = 2.0
+
+[[guards]]
+name = "unfinished"
+metric = "unfinished"
+direction = "minimize"
+margin_kind = "noise_derived"
+noise_key = "incomplete_margin"
+
+[[guards]]
+name = "cost_per_case"
+metric = "cost_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+# Committed review was accepted at +14% cost and +19% time; more than that needs a person.
+margin_value = 1.25
+
+[[guards]]
+name = "seconds_per_case"
+metric = "seconds_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+margin_value = 1.25
+
+# Model roles (#81). Comparable slots (reviewer, judge) gate baseline and noise reuse;
+# the proposer slot may change freely, even on resume.
+# effort = "default" sends none, so the provider's or harness's own applies.
+
+# Who reviews: Daydream's Pi backend through OpenRouter, with DeepSeek V4.1 Flash on every phase.
+[slots.reviewer]
+comparable = true
+
+[slots.reviewer.config]
+harness = "daydream"
+backend = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+effort = "default"
+# Daydream's System 1 (Jev): "off", "base" or "all". Needs backend "pi" and provider "openrouter".
+system1 = "off"
+
+# Who judges: Pi on the ChatGPT subscription login. Changing it restarts every baseline.
+[slots.judge]
+comparable = true
+
+[slots.judge.config]
+harness = "pi"
+provider = "openai"
+model = "gpt-6.1-sol"
+effort = "default"
+
+# Who proposes, in loop.propose's isolated container.
+[slots.proposer]
+comparable = false
+
+[slots.proposer.config]
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+
+[budgets]
+# Caps an iteration at 250 climb trials.
+rounds_max = 5
+# A full iteration: five climb and five check rounds of 50, at the 2 to 4 hours and about $126 a round
+# that #45 measured, with room for the proposer, gate and canary.
+iteration_max_wall_hours = 48
+iteration_max_cost_usd_equiv = 1500
+# One run is a few days, short enough to review.
+run_max_iterations = 10
+# About ten climb-only iterations of five rounds; at 10 to 20 hours each, run_max_wall_hours
+# usually ends a run first.
+run_max_cost_usd_equiv = 6500
+# Five days.
+run_max_wall_hours = 120
+# Half a run without a kept change.
+plateau_iterations = 5
+# Three iterations lost to builds, jobs or logins means something is broken.
+invalid_streak_stop = 3
+# One wait for a subscription limit to clear, then stop.
+limit_backoff_minutes = 60
+# No stacking on an unreviewed change.
+max_unmerged_winners = 1
+# The documented -n; recorded runs used 2 or 3.
+concurrency = 2
+# Harbor's -r for every round.
+trial_retries = 1
+# Per-trial wall-time cap handed to the adapter (experiments/reviewbench.yaml override_timeout_sec).
+trial_max_wall_seconds = 5400
+
+[splits]
+corpus_version = "reviewbench-4f04392"
+# Below this the two builds were scored on too few common cases to compare.
+min_matched_fraction = 0.8
+# The convention of existential-birds/daydream#1672.
+holdout_rounds = 3
+# Keeps what the loop learns about held-out to a few bits.
+holdout_max_uses = 10
+# Limits drift between baseline and candidate rounds.
+baseline_max_age_days = 14
+# Enough to debug a recent rejection.
+keep_rejected_jobs = 3
+# A rejected change usually shows it in the first round.
+futility_stop = true
+# An unchanged build passes one comparison about 1 time in 40; the check set and confirmation catch most of those.
+accept_z = 2.0
+# Judge-only trials are cheap.
+canary_cases = 10
+canary_every = 5
+# #82 measured noise on these 50 climb cases (matching loop/climb.txt).
+climb_cases = [
+    "semitexa_semitexa-core_38-bc76e026",
+    "VeyronSakai_UniCortex_162-e74a1d69",
+    "mareklesko_ProxmoxMCP-Plus_1-b44013c3",
+    "chrisdevchroma_gsd-ng_16-3a6681c0",
+    "dotnet_efcore_38115-009f4190",
+    "laser-base_laser-core_393-345c5421",
+    "taskless_skills_16-d7b6f3f5",
+    "hughdidit_DAISy-Agency_274-1c88a238",
+    "thomHayner_bicycle-repair-stations_6-567f44d4",
+    "Gibbs-Morris_mississippi_471-fdc4ff8d",
+    "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+    "CLJunge_REFW.Umbra_88-600fa7cb",
+    "charmbracelet_catwalk_268-69124a43",
+    "shaypal5_pr-agent-context_75-7c51cc54",
+    "s205109_AHKFlowApp_35-9ec13217",
+    "namehash_ensnode_1938-73085b32",
+    "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+    "everruns_bashkit_1314-9afc1db1",
+    "stuckj_mkvdup_180-4177c9e4",
+    "Waferguard_waferguard-ml_17-62d4f66f",
+    "shartma2_TTP_v2_33-e249f90f",
+    "Imageomics_catalog_75-a8a7cdc7",
+    "agent-sh_agentsys_298-a5224fae",
+    "blamechris_chroxy_2266-7febfc48",
+    "jeduden_mdsmith_112-ac0127ef",
+    "dotnet_sdk_53906-a2a01660",
+    "NIAEFEUP_enei_194-0442935c",
+    "dotnet_sdk_53693-e993b64d",
+    "nipoppy_nipoppy_964-9421a714",
+    "iTwin_presentation_1288-31c0f13a",
+    "capawesome-team_cli_127-5c1cc1c9",
+    "control-theory_gonzo_129-0b9dd56f",
+    "NightHawkATL_ntp-dashboard_96-23782271",
+    "rulecom_rule-io-sdk_40-550f7bc0",
+    "navikt_k9-brukerdialog-prosessering_480-f828e2d8",
+    "scorbo2_ext-sn-statistics_20-12fad831",
+    "konturio_disaster-ninja-fe_1234-2271e590",
+    "gtronset_tablo-legacy-m3u_30-051c9cf3",
+    "playcanvas_editor_1955-f3fdcf8a",
+    "LittleAndi_FileHorizon_19-958f48b3",
+    "melroyanthony_healthstream-rag_34-a1d2b3e0",
+    "basecamp_omarchy_5203-617eca58",
+    "burglekitt_worktree_17-276940da",
+    "SpanPanel_span_207-212c534d",
+    "konturio_disaster-ninja-fe_1208-04c27fe9",
+    "konturio_disaster-ninja-fe_1237-09807d0d",
+    "cybershoe_PingBar_4-e40744b3",
+    "Nixbug_entebus-web-executive_120-630b29d5",
+    "Pushedskydiver_chief-clancy_216-6baec2ab",
+    "EdV4H_usketch_534-719aa834",
+]
+# The same size as the climb set, so the same noise figures apply (matching loop/check.txt).
+check_cases = [
+    "cardstack_boxel_4369-e9a6ef34",
+    "tile-ai_TileOPs_864-574d04dc",
+    "konturio_disaster-ninja-fe_1081-d2c0c636",
+    "github_copilot-sdk_1049-4f18d31b",
+    "Asjas_course-platform_946-ef3adc91",
+    "NightHawkATL_ntp-dashboard_84-2f4b8699",
+    "vndee_memex_6-e392a168",
+    "rcrsr_rill_53-2ed44caf",
+    "auspatious_ldn-lulc_44-bc5877c7",
+    "LegionIO_legion-interlink_16-c3dafce0",
+    "motif-ui_motifreact_34-cb636a17",
+    "davidortinau_SentenceStudio_68-ac86e5c3",
+    "sirosfoundation_go-wallet-backend_76-28ffb41a",
+    "haoling_diary-notebook-blog-transformer_24-876934a6",
+    "supa-magic_spm_19-c60d2e03",
+    "mamu7211_feirb-mailclient_215-d15c6ca6",
+    "shaypal5_pr-agent-context_51-a2fa89b7",
+    "Martian-Engineering_lossless-claw_307-9b9a04b6",
+    "SiaFoundation_indexd_939-933dc46d",
+    "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+    "psxsplash_splashedit_22-431d5728",
+    "hughdidit_DAISy-Agency_294-690f26b6",
+    "cjolivier01_hm-cupano_14-03aa0246",
+    "swt-labs_vibe-better-with-claude-code-vbw_358-c6082353",
+    "Tzeusy_butlers_997-6890b2bc",
+    "fentas_b_136-6423e610",
+    "ls1intum_Artemis_12479-237b3656",
+    "obot-platform_obot_6355-1414ee32",
+    "confluentinc_mcp-confluent_143-abcb5d9f",
+    "basecamp_basecamp-cli_415-f78f6fb8",
+    "NestDevLab_nestjs-yalc_123-3ce6ba57",
+    "tallclub_matimo_77-7e783139",
+    "semitexa_semitexa-demo_17-2449142d",
+    "ROCm_TransferBench_256-1cfd8bd9",
+    "brendanjerwin_simple_wiki_766-dc1bd9ae",
+    "dougborg_katana-openapi-client_309-dfc5d17b",
+    "davidortinau_SentenceStudio_72-8941b5da",
+    "jeduden_mdsmith_125-06f9d050",
+    "wspulse_client-ts_20-2c7574bc",
+    "wiyco_review-insights_31-e9c5280f",
+    "rulecom_rule-io-sdk_36-778a137b",
+    "bndF1_wavely_133-70f0d898",
+    "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+    "tableau_server-client-python_1760-c2c05c5f",
+    "kutanti_litmusai_67-48e73983",
+    "whispr-messenger_mobile-app_64-9e7742e5",
+    "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+    "joshjohanning_npm-version-check-action_92-a9fce756",
+    "joshjohanning_bulk-github-repo-settings-sync-action_120-7d62e090",
+    "jenkinsci_gitea-plugin_141-2e021e56",
+]
+
+[harness]
+layout = "external_repo"
+location = "https://github.com/existential-birds/daydream"
+baseline_commit = "529850353a1aed11af39fc3052340c511f62ca3a"
+editable_paths = ["daydream/", "tests/"]
+protected_paths = [
+    "Makefile",
+    "GNUmakefile",
+    "makefile",
+    "uv.lock",
+    ".python-version",
+    "scripts/hooks/*",
+    "scripts/ci_*",
+    "scripts/check-naming.sh",
+    "scripts/check-packaged-runtimes.sh",
+    ".github/*",
+    "docs/coverage.md",
+    "daydream/benchmarks/*",
+    ".agents/*",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+]
+# Above these Daydream requires a simplification sweep, and a small diff is easier to attribute.
+max_diff_files = 5
+max_diff_lines = 500
+# Daydream's gate budget is 2 minutes on a cloud container; 300 seconds leaves headroom for a slower machine.
+gate_timeout_seconds = 300
+smoke_case = "semitexa_semitexa-core_38-bc76e026"
+
+# Derived by the noise measurement of #82 (docs/loop-noise.md, loop/noise.json).
+# Stays here until #779 reads acceptance values directly from the noise record.
+[derived]
+sigma = 0.041192679604331296
+rounds = 5
+precision_margin = 0.0491416137315116
+wrong_findings_margin = 0.17401214759988276
+incomplete_margin = 1.2649110640673518
+judge = "openai/gpt-6.1-sol"
+
+[derived.reviewer]
+harness = "daydream"
+backend = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+effort = "default"
+system1 = "off"

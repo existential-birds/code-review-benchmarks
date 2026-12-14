@@ -127,12 +127,13 @@ def _aacr_identity(catalog: Path, listing: dict, expected: dict) -> dict:
         raise ValueError(f'{catalog} holds tasks for {len(built)} Daydream builds, not one')
     # Catalogs made before slots (#81) record neither; they ran the judge every catalog used then.
     return {**{key: listing[key] for key in ('aacr_revision', 'dataset_sha256', 'split')},
-            'judge': listing.get('judge', 'openai/gpt-6.1-sol'), 'reviewer': slots.recorded_reviewer(listing),
+            'judge': listing.get('judge', 'openai/gpt-6.1-sol'),
+            'reviewer': slots.recorded_slot(listing, 'reviewer'),
             'daydream': json.loads(built.pop())}
 
 
 def _reviewbench_identity(catalog: Path, listing: dict, expected: dict) -> dict:
-    return {**{key: listing[key] for key in CATALOG}, 'reviewer': slots.recorded_reviewer(listing)}
+    return {**{key: listing[key] for key in CATALOG}, 'reviewer': slots.recorded_slot(listing, 'reviewer')}
 
 
 # What differs between the benchmarks; the rounds, resumption and summary are the same.
@@ -201,35 +202,36 @@ def _write(path: Path, state: dict) -> None:
     os.replace(temporary, path)
 
 
-def check_logins(reviewer: dict | None = None, oracle: bool = False) -> None:
+def check_logins(reviewer: dict, oracle: bool = False) -> None:
     """Refuse to start without the judge's login folder and the reviewer slot's login or key.
 
     A Codex reviewer's tasks mount its login folder, the oracle's too; the oracle runs no
     reviewer, so it needs no key. Only a key's presence is checked; it is never read into a
-    file or printed. The reviewer is the configured slot unless given."""
-    reviewer = settings.load()['reviewer'] if reviewer is None else reviewer
-    folders = [JUDGE_LOGIN] + ([CODEX_LOGIN] if reviewer['backend'] == 'codex' else [])
+    file or printed."""
+    folders = [JUDGE_LOGIN] + ([CODEX_LOGIN] if reviewer.get('backend') == 'codex' else [])
     missing = [name for name in folders if not os.environ.get(name) or not Path(os.environ[name]).is_dir()]
     if missing:
         raise ValueError(f'Set {" and ".join(missing)} to the login folders, as the Makefile does')
-    key = slots.reviewer_access(reviewer)['key']
+    key = 'OPENROUTER_API_KEY' if reviewer.get('backend') == 'pi' and reviewer.get('provider') == 'openrouter' else None
     if key and not oracle and not os.environ.get(key):
         raise ValueError(f'Set {key} for the {reviewer["backend"]} reviewer; harbor run passes it to the agent phase')
 
 
-def run(build: str, cases_file: Path, rounds: int, name: str, *, benchmark: str = 'reviewbench',
-        limit: int | None = None, concurrency: int | None = None, upstream: Path | None = None) -> dict:
+def run(build: str, cases_file: Path, rounds: int, name: str, *, loaded: settings.Settings,
+        benchmark: str = 'reviewbench', limit: int | None = None, concurrency: int | None = None,
+        upstream: Path | None = None) -> dict:
     """Score ``build`` over ``rounds`` rounds of the benchmark's dev cases in ``cases_file``."""
     if not NAME.fullmatch(name):
         raise ValueError(f'A name is a plain folder name under {ARTIFACTS}/: {name!r}')
     if limit is not None and limit < 1:
         raise ValueError('Rounds, --limit-cases and --concurrency must be positive')
     return score(build, sets.read(cases_file)[:limit], rounds, ARTIFACTS / name, name, benchmark=benchmark,
-                 split='dev', jobs_dir=JOBS, concurrency=concurrency, upstream=upstream)
+                 split='dev', jobs_dir=JOBS, loaded=loaded, concurrency=concurrency, upstream=upstream)
 
 
 def score(build: str, cases: list[str] | None, rounds: int, folder: Path, name: str, *, benchmark: str,
-          split: str, jobs_dir: Path, concurrency: int | None = None, upstream: Path | None = None) -> dict:
+          split: str, jobs_dir: Path, loaded: settings.Settings, concurrency: int | None = None,
+          upstream: Path | None = None) -> dict:
     """Score ``build`` over ``rounds`` rounds of ``cases`` from one split, or of the whole split when None.
 
     The catalog and summary go in ``folder``, the jobs in ``jobs_dir``. ``run`` passes the dev
@@ -240,7 +242,6 @@ def score(build: str, cases: list[str] | None, rounds: int, folder: Path, name: 
     bench = BENCHMARKS[benchmark]
     if rounds < 1 or (concurrency is not None and concurrency < 1):
         raise ValueError('Rounds, --limit-cases and --concurrency must be positive')
-    loaded = settings.load()
     check_logins(loaded['reviewer'], oracle=build == 'oracle')
     concurrency = concurrency or loaded['concurrency']
     path, catalog = folder / 'summary.json', folder / 'catalog'
@@ -260,7 +261,7 @@ def score(build: str, cases: list[str] | None, rounds: int, folder: Path, name: 
         except BlockingIOError:
             raise RuntimeError(f'Another loop.rounds is scoring {name}') from None
         return _rounds(benchmark, request, rounds, name, path, catalog, concurrency, upstream or bench.upstream,
-                       split, jobs_dir)
+                       split, jobs_dir, loaded)
 
 
 def _generate(bench, upstream: Path, catalog: Path, request: dict, split: str) -> None:
@@ -317,7 +318,8 @@ def _fails_again(bench, upstream: Path, catalog: Path, failed: dict, build_file:
         shutil.rmtree(retry, ignore_errors=True)
 
 
-def _rounds(benchmark, request, rounds, name, path, catalog, concurrency, upstream, split, jobs_dir) -> dict:
+def _rounds(benchmark, request, rounds, name, path, catalog, concurrency, upstream, split, jobs_dir,
+            loaded: settings.Settings) -> dict:
     bench = BENCHMARKS[benchmark]
 
     def save():
@@ -333,8 +335,8 @@ def _rounds(benchmark, request, rounds, name, path, catalog, concurrency, upstre
         if state['request'] != request:
             raise ValueError(f'{name} already scored {state["request"]}; choose a new name')
         # Its catalog keeps the reviewer slot it was made with; the logins checked are the configured slot's.
-        made = slots.recorded_reviewer(json.loads((catalog / 'catalog.json').read_text()))
-        if request['build'] != 'oracle' and made != settings.load()['reviewer']:
+        made = slots.recorded_slot(json.loads((catalog / 'catalog.json').read_text()), 'reviewer')
+        if request['build'] != 'oracle' and made != loaded['reviewer']:
             raise ValueError(f'{name} was scored under the reviewer slot {made}, not the configured one; '
                              'choose a new name')
     else:
@@ -356,7 +358,7 @@ def _rounds(benchmark, request, rounds, name, path, catalog, concurrency, upstre
         save()
         config = ORACLE_CONFIG if request['build'] == 'oracle' else bench.config
         subprocess.run([str(HARBOR), 'run', '-c', str(config), '-p', str(catalog), '-o', str(jobs_dir),
-                        '-k', '1', '-r', str(settings.load()['trial_retries']), '-n', str(concurrency),
+                        '-k', '1', '-r', str(loaded['trial_retries']), '-n', str(concurrency),
                         '--job-name', job], check=False)
         entry['state'] = outcome(job, catalog, benchmark, jobs_dir)
         save()
@@ -377,9 +379,11 @@ def main() -> None:
     parser.add_argument('--name', required=True, help='A folder name under artifacts/loop/, and the prefix of its job names')
     parser.add_argument('--limit-cases', type=int, help='Score only the first N cases, for a pilot')
     parser.add_argument('--concurrency', type=int, help="Harbor's -n; defaults to the loop setting")
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args()
-    state = run(arguments.build, arguments.cases, arguments.rounds, arguments.name, benchmark=arguments.benchmark,
-                limit=arguments.limit_cases, concurrency=arguments.concurrency)
+    loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+    state = run(arguments.build, arguments.cases, arguments.rounds, arguments.name, loaded=loaded,
+                benchmark=arguments.benchmark, limit=arguments.limit_cases, concurrency=arguments.concurrency)
     print(json.dumps({key: state.get(key) for key in ('side', 'scores')}, indent=2))
 
 

@@ -14,8 +14,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from adapters.review import slots as review_slots
 from benchmarks.daydream import build
-from loop import evidence, guard, iterate, ledger, propose, rounds, sets, settings, slots
+from loop import evidence, guard, iterate, ledger, propose, rounds, sets, settings
 from real_git import commit
 from stand_in_build import stand_in_wheels
 from test_loop_decide import BASE, WIN
@@ -64,7 +65,7 @@ def loop(workspace, git, monkeypatch):  # noqa: F811
             raise KeyboardInterrupt
         write_job(Path('jobs') / job, catalog, {case: REWARDS[outcome] for case in listing['tasks']}, build=side)
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=harbor))
-    rounds.run('pinned', sets.CLIMB, LIMITS['rounds'], 'base')
+    rounds.run('pinned', sets.CLIMB, LIMITS['rounds'], 'base', loaded=settings.load(**LIMITS))
     summary = root / 'artifacts/loop/base/summary.json'
     ledger.append(root / 'loop-runs/run-a', 'run-start', dict(
         settings={}, suite_commit='a' * 40, judge='pi', baseline_commit=PIN,
@@ -86,7 +87,7 @@ def loop(workspace, git, monkeypatch):  # noqa: F811
         return result | dict(proposal=proposal(), commit=head, patch_id=propose.patch_id(worktree, base, head),
                              diff=dict(files=1, lines=2), attempts=1)
     monkeypatch.setattr(propose, 'propose', stand_in_proposer)
-    monkeypatch.setattr(guard, 'benchmark_names', lambda: {'owner/project'})
+    monkeypatch.setattr(guard, 'benchmark_names', lambda *_, **__: {'owner/project'})
     monkeypatch.setattr(guard, 'check', lambda worktree, base, head, loaded, names: dict(
         accepted=not done.refusals, base=base, commit=head, files=1, lines=2, refusals=done.refusals,
         gate=None if done.refusals else dict(command='make check', returncode=0, timed_out=False, seconds=80.0)))
@@ -211,7 +212,7 @@ def test_an_iteration_that_cannot_start_records_nothing(loop, tmp_path, monkeypa
 
 
 def test_a_baseline_or_run_from_other_reviewer_or_judge_slots_is_refused(loop):
-    codex = dict(slots.LEGACY_REVIEWER)
+    codex = dict(review_slots.LEGACY_REVIEWER)
     # The baseline's rounds were scored under the configured Pi reviewer.
     with pytest.raises(ValueError, match=r"The baseline .* was made under the reviewer slot .*'pi'"):
         loop.run(reviewer=codex)

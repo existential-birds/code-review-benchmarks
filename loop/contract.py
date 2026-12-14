@@ -137,6 +137,7 @@ class BudgetsSpec:
     max_unmerged_winners: int
     concurrency: int
     trial_retries: int
+    trial_max_wall_seconds: float | None = None
 
 
 @dataclass(frozen=True)

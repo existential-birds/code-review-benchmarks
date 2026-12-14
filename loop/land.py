@@ -349,7 +349,7 @@ def body(template: str, run: str, n: int, start: dict, entry: dict, line_sha256:
     return fill(template, sections, dict(gate=bool(gate.get('accepted')), tests=tests, notable=landed['notable']))
 
 
-def land(run: str, n: int, *, dry_run: bool = False, root: Path = ROOT) -> dict:
+def land(run: str, n: int, *, loaded: settings.Settings, dry_run: bool = False, root: Path = ROOT) -> dict:
     """Land iteration n of the run: its branch, body and, unless a dry run, its draft pull request."""
     folder = root / 'loop-runs' / run
     entries, lines = ledger._verified(folder)
@@ -357,7 +357,6 @@ def land(run: str, n: int, *, dry_run: bool = False, root: Path = ROOT) -> dict:
         raise ValueError(f'No ledger at {folder / "ledger.jsonl"}')
     entry = winner(entries, n)
     line_sha256 = hashlib.sha256(lines[entries.index(entry)]).hexdigest()
-    loaded = settings.load(**entries[0]['settings'])
     clone = root / CLONE
     if not (clone / '.git').exists():
         raise ValueError(f'No loop clone at {clone}, where the iteration\'s commit is')
@@ -370,7 +369,7 @@ def land(run: str, n: int, *, dry_run: bool = False, root: Path = ROOT) -> dict:
     moved = main != candidate['baseline']
     names, gate = None, entry.get('gate') or {}
     if moved:
-        names = guard.benchmark_names()
+        names = guard.benchmark_names(loaded=loaded)
         gate = guard.check(worktree, main, commit, loaded, names)
         if not gate['accepted']:
             raise Stop('After the rebase onto origin/main the guard refused it: ' + '; '.join(
@@ -381,7 +380,7 @@ def land(run: str, n: int, *, dry_run: bool = False, root: Path = ROOT) -> dict:
     line = ''
     if notable:
         line = '- ' + ' '.join(proposal.get('change', {}).get('description', proposal['hypothesis']).split())
-        pattern = guard.name_pattern(names if names is not None else guard.benchmark_names())
+        pattern = guard.name_pattern(names if names is not None else guard.benchmark_names(loaded=loaded))
         if guard.KEYWORDS.search(line) or pattern.search(line):
             raise Stop(f'The changelog line would name a benchmark or a review case; write it by hand in {worktree} '
                        f'under [Unreleased], then sign: git commit --amend -S. The line: {line}')
@@ -533,12 +532,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--run', type=ledger._run_name, help='The run, a folder name under loop-runs/')
     parser.add_argument('--dry-run', action='store_true',
                         help='Write the branch and the body locally and push nothing')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     if (arguments.iteration is None) != (arguments.run is None):
         parser.error('--iteration and --run go together')
     try:
         if arguments.iteration is not None:
-            result = land(arguments.run, arguments.iteration, dry_run=arguments.dry_run, root=ROOT)
+            entries = ledger.read(ROOT / 'loop-runs' / arguments.run)
+            recorded = entries[0].get('settings', {}) if entries else {}
+            loaded = (
+                settings.load(allow_holdout_overrides=True, **recorded)
+                if arguments.agent is None
+                else settings.load(arguments.agent, allow_holdout_overrides=True, **recorded)
+            )
+            result = land(arguments.run, arguments.iteration, loaded=loaded, dry_run=arguments.dry_run, root=ROOT)
         elif arguments.merged:
             result = merged(arguments.merged, root=ROOT)
         else:

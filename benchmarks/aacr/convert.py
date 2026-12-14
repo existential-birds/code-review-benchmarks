@@ -13,11 +13,11 @@ import tempfile
 import tomllib
 from unittest import mock
 
+from adapters.review import default_slots, slots
 from benchmarks.aacr.upstream import repo_utils, schema
 from benchmarks.aacr.upstream.converters.aacr_bench import convert_record
 from benchmarks.daydream import build, entrypoint
 from benchmarks.daydream.verifier import HOST_RECEIPT
-from loop import settings, slots
 
 AACR_REVISION = 'ee9d7fef70ef31acea2ff7ae316ce0a9575fe4df'
 DATASET_SHA256 = '02c8561f1c3994a26f427d479b2a3f6e6c8e6858161fbc903b45248fa2cb2097'
@@ -144,10 +144,10 @@ def prepare_context(instance: schema.ReviewInstance, task: Path) -> Path:
 
 
 def _slots(reviewer: dict | None = None, judge: dict | None = None) -> tuple[dict, dict]:
-    """The reviewer and judge slots, by default those in loop/settings.toml."""
-    loaded = settings.load() if reviewer is None or judge is None else None
-    return (slots.reviewer(reviewer if reviewer is not None else loaded['reviewer']),
-            slots.judge(judge if judge is not None else loaded['judge']))
+    """The reviewer and judge slots, by default those in adapters/review/agent.toml."""
+    default_reviewer, default_judge = default_slots() if reviewer is None or judge is None else (None, None)
+    return (slots.reviewer(reviewer if reviewer is not None else default_reviewer),
+            slots.judge(judge if judge is not None else default_judge))
 
 
 def configure_daydream_task(task: Path, build_file: Path | None = None, reviewer: dict | None = None) -> None:
@@ -266,7 +266,7 @@ def generate_catalog(upstream: Path, output: Path, *, daydream: bool = False, sp
                      task_names: list[str] | None = None, build_file: Path | None = None,
                      reviewer: dict | None = None, judge: dict | None = None) -> list[Path]:
     """Generate every selected case and retain explicit revision/conversion failures, under the
-    reviewer and judge slots, by default those in loop/settings.toml."""
+    reviewer and judge slots, by default those in adapters/review/agent.toml."""
     reviewer, judge = _slots(reviewer, judge)
     records = load_records(upstream)
     total = len(records)

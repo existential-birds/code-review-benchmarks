@@ -177,7 +177,7 @@ def test_a_failed_round_gives_no_verdict_and_the_rerun_resumes_against_the_same_
     # Started against the pinned build, it keeps that baseline.
     another_build(OTHER)
     with pytest.raises(ValueError, match='a confirmation keeps its baseline'):
-        confirm.confirm(OTHER, CANDIDATE)
+        confirm.confirm(OTHER, CANDIDATE, limits=settings.load())
     finished = len(jobs)
     assert confirm.main(arguments) == 0 and capfd.readouterr().out == 'confirmed\n'
     # Only the failed round ran again, as a fresh job.
@@ -189,7 +189,7 @@ def test_one_verdict_per_candidate_and_none_once_a_set_is_used_up(held_out, monk
     jobs = harbor(monkeypatch, BASELINE)
     (held_out / 'confirmations').mkdir()
     (held_out / 'confirmations/uses.json').write_text(json.dumps({'reviewbench-test': 9, 'aacr-holdout': 8}))
-    assert confirm.confirm('pinned', CANDIDATE) == 'not-confirmed'
+    assert confirm.confirm('pinned', CANDIDATE, limits=settings.load()) == 'not-confirmed'
     assert json.loads((held_out / 'confirmations/uses.json').read_text()) == {'reviewbench-test': 10,
                                                                              'aacr-holdout': 9}
     # No retry after not-confirmed, whatever the baseline.
@@ -233,14 +233,14 @@ def test_a_pilot_scores_the_pinned_build_against_itself_on_the_first_cases_and_s
 ])
 def test_a_pilot_is_only_a_build_against_itself_on_a_few_cases(held_out, baseline, candidate, limit, message):
     with pytest.raises(ValueError, match=message):
-        confirm.confirm(baseline, candidate, limit=limit)
+        confirm.confirm(baseline, candidate, limits=settings.load(), limit=limit)
     assert not (held_out / 'confirmations/uses.json').exists()
 
 
 def test_a_comparison_the_rule_cannot_make_is_counted_as_not_confirmed(held_out, monkeypatch):
     # The candidate sends no findings at all: its grounded F1 is undefined in every round.
     harbor(monkeypatch, dict(reviewbench=[counts(0, 0, 0, 0, 4, 0)] * 3, aacr=BASELINE['aacr']))
-    assert confirm.confirm('pinned', CANDIDATE) == 'not-confirmed'
+    assert confirm.confirm('pinned', CANDIDATE, limits=settings.load()) == 'not-confirmed'
     result = json.loads((held_out / f'confirmations/{CANDIDATE}/result.json').read_text())
     assert 'undefined' in result['benchmarks']['reviewbench']['unusable']
     assert confirm.uses(held_out / 'confirmations') == {'reviewbench-test': 2, 'aacr-holdout': 1}
@@ -255,29 +255,31 @@ def test_a_held_out_case_that_fails_to_convert_once_is_not_left_out(held_out, mo
         return real(record, output, daydream, build_file, *slots)
     monkeypatch.setattr(aacr_convert, 'write_task', flaky)
     harbor(monkeypatch, dict(reviewbench=GAIN, aacr=BASELINE['aacr']))
+    limits = settings.load()
     with pytest.raises(ValueError, match="These cases failed to convert: .*owner-project-3"):
-        confirm.confirm('pinned', CANDIDATE)
+        confirm.confirm('pinned', CANDIDATE, limits=limits)
     # Nothing was counted and no partial catalog stays: the next run converts every case.
     assert not (held_out / 'confirmations/uses.json').exists()
     assert not (held_out / f'confirmations/baselines/{PINNED}/aacr/catalog').exists()
-    assert confirm.confirm('pinned', CANDIDATE) == 'confirmed'
+    assert confirm.confirm('pinned', CANDIDATE, limits=limits) == 'confirmed'
 
 
 def test_the_loop_cannot_be_pointed_at_confirmations_or_a_held_out_catalog(held_out, monkeypatch, capsys):
     harbor(monkeypatch, dict(reviewbench=GAIN, aacr=BASELINE['aacr']))
-    assert confirm.confirm('pinned', CANDIDATE) == 'confirmed'
+    loaded = settings.load()
+    assert confirm.confirm('pinned', CANDIDATE, limits=loaded) == 'confirmed'
     summaries = [held_out / f'confirmations/baselines/{PINNED}/reviewbench/summary.json',
                  held_out / f'confirmations/{CANDIDATE}/reviewbench/summary.json']
 
     # loop.rounds: no split to ask for, a held-out case is refused, and a name can't leave artifacts/loop/.
     with pytest.raises(TypeError):
-        rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out', split='test')
+        rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out', loaded=loaded, split='test')
     (held_out / 'cases.txt').write_text('case-a\ncase-t\n')
     with pytest.raises(ValueError, match=r"Unknown ReviewBench task names in the dev set: \['case-t'\]"):
-        rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out')
+        rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out', loaded=loaded)
     for name in ('../../confirmations', f'../../confirmations/{CANDIDATE}/reviewbench', '/tmp/x'):
         with pytest.raises(ValueError, match='plain folder name'):
-            rounds.run('pinned', held_out / 'cases.txt', 1, name)
+            rounds.run('pinned', held_out / 'cases.txt', 1, name, loaded=loaded)
     # loop.decide: a held-out summary is refused, even with every setting it needs.
     limits = settings.load(sigma=.02, rounds=3, precision_margin=.03, wrong_findings_margin=.2, incomplete_margin=.5)
     monkeypatch.setattr(settings, 'load', lambda: limits)

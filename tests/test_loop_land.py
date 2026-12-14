@@ -114,7 +114,7 @@ def daydream(git, tmp_path, monkeypatch, request):
     (root / 'confirmations' / scored / 'result.json').write_text(json.dumps(HELD_OUT))
 
     checked, opened = [], []
-    monkeypatch.setattr(guard, 'benchmark_names', lambda: {'held-out-case-7', 'owner/repo'})
+    monkeypatch.setattr(guard, 'benchmark_names', lambda *_, **__: {'held-out-case-7', 'owner/repo'})
 
     def check(worktree, base, commit, loaded, names):
         checked.append((base, commit))
@@ -141,7 +141,7 @@ def upstream(daydream, files):
 
 def test_a_dry_run_writes_an_unsigned_branch_and_a_body_with_the_dev_numbers_and_no_held_out_one(daydream):
     before = (daydream.folder / 'ledger.jsonl').read_bytes()
-    result = land.land('run-a', 2, dry_run=True, root=daydream.root)
+    result = land.land('run-a', 2, loaded=LOADED, dry_run=True, root=daydream.root)
     git, clone = daydream.git, daydream.clone
     assert result['branch'] == 'loop/restate-open-questions' and result['dry_run'] and result['url'] is None
     assert git(clone, 'rev-parse', result['branch']) == result['commit']
@@ -183,12 +183,12 @@ def test_a_dry_run_writes_an_unsigned_branch_and_a_body_with_the_dev_numbers_and
     assert '- [x] Notable changes recorded' in text and f'added under `[Unreleased]` → `Changed`: {DESCRIPTION}' in text
 
     # A second dry run starts the branch again.
-    assert land.land('run-a', 2, dry_run=True, root=daydream.root)['branch'] == result['branch']
+    assert land.land('run-a', 2, loaded=LOADED, dry_run=True, root=daydream.root)['branch'] == result['branch']
 
 
 def test_main_moved_runs_the_guard_and_gate_again_and_the_body_says_so(daydream):
     main = upstream(daydream, {'README.md': 'Daydream, moved on\n'})
-    result = land.land('run-a', 2, dry_run=True, root=daydream.root)
+    result = land.land('run-a', 2, loaded=LOADED, dry_run=True, root=daydream.root)
     assert daydream.git(daydream.clone, 'rev-parse', f'{result["commit"]}^') == main
     rebased = daydream.checked[0][1]
     assert daydream.checked == [(main, rebased)] and rebased != daydream.scored
@@ -226,15 +226,15 @@ def test_an_iteration_not_confirmed_is_never_landed(daydream, n, why, capsys):
         ledger.append(daydream.folder, 'iteration', dict(iteration=3, verdict=dict(verdict='accepted-on-dev',
                                                                                    reasons=[])))
     with pytest.raises(ValueError, match=why):
-        land.land('run-a', n, dry_run=True, root=daydream.root)
+        land.land('run-a', n, loaded=LOADED, dry_run=True, root=daydream.root)
     assert land.main(['--run', 'run-a', '--iteration', str(n)]) == 2
     assert not (daydream.root / land.WORKTREES).exists()
 
 
 def test_a_changelog_line_naming_a_review_case_stops_for_a_person(daydream, monkeypatch):
-    monkeypatch.setattr(guard, 'benchmark_names', lambda: {'open'})
+    monkeypatch.setattr(guard, 'benchmark_names', lambda *_, **__: {'open'})
     with pytest.raises(land.Stop, match='would name a benchmark or a review case'):
-        land.land('run-a', 2, dry_run=True, root=daydream.root)
+        land.land('run-a', 2, loaded=LOADED, dry_run=True, root=daydream.root)
 
 
 def test_landing_pushes_with_hooks_opens_a_draft_and_records_its_url(daydream, monkeypatch):
@@ -242,7 +242,7 @@ def test_landing_pushes_with_hooks_opens_a_draft_and_records_its_url(daydream, m
     monkeypatch.setattr(land, 'push', PUSH)
     monkeypatch.setattr(land, 'open_pr', lambda worktree, branch, title, body: daydream.opened.append(
         (branch, title, Path(body).read_text())) or url)
-    result = land.land('run-a', 2, root=daydream.root)
+    result = land.land('run-a', 2, loaded=LOADED, root=daydream.root)
     assert result['url'] == url and not result['dry_run']
     assert daydream.git(daydream.origin, 'rev-parse', result['branch']) == result['commit']
     assert daydream.opened == [(result['branch'], 'Change', Path(result['body']).read_text())]
@@ -250,7 +250,7 @@ def test_landing_pushes_with_hooks_opens_a_draft_and_records_its_url(daydream, m
         schema_version=1, run='run-a', time=None, prev_sha256=None, kind='landing', iteration=2, url=url,
         branch=result['branch'], commit=result['commit'])
     with pytest.raises(ValueError, match='already landed'):
-        land.land('run-a', 2, dry_run=True, root=daydream.root)
+        land.land('run-a', 2, loaded=LOADED, dry_run=True, root=daydream.root)
 
 
 @pytest.mark.parametrize('daydream', [False], indirect=True)

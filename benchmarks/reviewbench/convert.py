@@ -14,9 +14,9 @@ import shutil
 import subprocess
 import tempfile
 
+from adapters.review import default_slots, slots
 from benchmarks.daydream import build
 from benchmarks.pi.verifier import JUDGE_AUTH_DIR
-from loop import settings, slots
 
 PACKAGE = Path(__file__).resolve().parent
 REVIEWBENCH_REVISION = '4f04392d6bf4941ab6f8a3ea0c15b449f4458864'
@@ -126,10 +126,10 @@ def generate_catalog(upstream: Path, output: Path, *, split: str = 'full',
                      task_names: list[str] | None = None, build_file: Path | None = None,
                      reviewer: dict | None = None, judge: dict | None = None) -> list[Path]:
     """Every task of the split, or the named ones, under the reviewer and judge slots, by default
-    those in ``loop/settings.toml``."""
-    loaded = settings.load() if reviewer is None or judge is None else None
-    reviewer = slots.reviewer(reviewer if reviewer is not None else loaded['reviewer'])
-    judge = slots.judge(judge if judge is not None else loaded['judge'])
+    those in ``adapters/review/agent.toml``."""
+    default_reviewer, default_judge = default_slots() if reviewer is None or judge is None else (None, None)
+    reviewer = slots.reviewer(reviewer if reviewer is not None else default_reviewer)
+    judge = slots.judge(judge if judge is not None else default_judge)
     if judge['effort'] != slots.DEFAULT:
         raise ValueError("ReviewBench's pinned judge takes no reasoning effort; set the judge's effort to 'default'")
     upstream, output = Path(upstream).resolve(), Path(output).resolve()
