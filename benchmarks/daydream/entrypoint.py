@@ -244,7 +244,7 @@ def _codex_home(login: Path, private: Path) -> Path:
 def _review_command(repository: Path, expected: dict, reviewer: dict, private: Path, description: str | None,
                     dataset: Path | None) -> list[str]:
     """The headless review of the pinned head, with the slot's model and nothing from the operator."""
-    command = ['daydream', 'review', str(repository), '--review', '--non-interactive', '--no-tracing',
+    command = ['daydream', 'review', str(repository), '--non-interactive', '--no-tracing',
                '--base', expected['base_sha'], '--approved-head-sha', expected['head_sha'],
                '--result-out', str(private / 'result.json'), '--dump-artifacts', str(private / 'bundle'),
                '--backend', reviewer['backend']]
@@ -254,7 +254,7 @@ def _review_command(repository: Path, expected: dict, reviewer: dict, private: P
     if description:
         (private / 'author-description.txt').write_text(description)
         command += ['--author-description-file', str(private / 'author-description.txt')]
-    return command + (['--capture-data', '--dataset-store', str(dataset)] if dataset else ['--no-capture-data'])
+    return command + (['--capture-data', str(dataset)] if dataset else [])
 
 
 @contextmanager

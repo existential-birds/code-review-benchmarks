@@ -21,11 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Pin Daydream [`0.50.1`](https://github.com/existential-birds/daydream/releases/tag/v0.50.1) (`04a7877`)
+- Pin Daydream [`0.52.0`](https://github.com/existential-birds/daydream/releases/tag/v0.52.0) (`5298503`)
   in `benchmarks/daydream/build.json`, from `0.43.0` at `b4b803a`, with the Pi CLI it requires
   (`1.10.0`, from `1.6.0`) and the same Codex CLI (`0.171.0`). The reviewer image also installs the
   `daydream-atif` wheel built from the same commit, pinned by its own hash. Catalogs and loop runs
-  built for `b4b803a` must be regenerated.
+  built for an earlier pin must be regenerated. The reviewer command uses the `0.52.0` spellings:
+  `--capture-data DIR` for capture, and no `--review` or `--no-capture-data`.
 - The reviewer runs Daydream's supported headless review
   ([existential-birds/daydream#2122](https://github.com/existential-birds/daydream/issues/2122)):
   `daydream review --non-interactive` of the pinned head, read through its

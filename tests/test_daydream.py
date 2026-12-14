@@ -131,12 +131,11 @@ def test_completed_review_runs_the_headless_review_of_the_pinned_head(review_cas
     [(command, environment)] = calls
     # The committed head, offline and untraced, with the slot's defaults and none of the operator's settings.
     assert command[:3] == ['daydream', 'review', str(case.repo)]
-    assert {'--review', '--non-interactive', '--no-tracing'} <= set(command)
+    assert {'--non-interactive', '--no-tracing'} <= set(command)
     assert (option(command, '--base'), option(command, '--approved-head-sha')) == (BASE, HEAD)
     assert option(command, '--backend') == 'codex' and '--model' not in command and '--reasoning-effort' not in command
     assert '--author-description-file' not in command
-    assert option(command, '--dataset-store') == (str(case.logs / 'dataset') if capture_data else None)
-    assert ('--capture-data' in command, '--no-capture-data' in command) == (capture_data, not capture_data)
+    assert option(command, '--capture-data') == (str(case.logs / 'dataset') if capture_data else None)
     assert not {name for name in environment if name.startswith('DAYDREAM_') or name == 'OPENAI_API_KEY'}
     role_home = Path(environment['CODEX_HOME'])
     assert not role_home.exists()  # The review's private folder doesn't outlive it.
