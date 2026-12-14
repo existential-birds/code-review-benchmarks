@@ -1,5 +1,7 @@
-"""loop.evidence over small recorded trials: Harbor's result, Daydream's execution record,
-run record, sealed review and review summary, and ReviewBench's per-finding rulings."""
+"""adapters.review.evidence and loop.evidence over small recorded trials: Harbor's result,
+Daydream's execution record, run record, sealed review and review summary, and
+ReviewBench's per-finding rulings."""
+import ast
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -7,21 +9,23 @@ import stat
 import subprocess
 import sys
 
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
+from adapters.review import evidence
+from benchmarks.daydream.build import BUILD
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.id import LocalTaskId
 from harbor.models.trial.config import TaskConfig, TrialConfig
 from harbor.models.trial.result import AgentInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
-
-from benchmarks.daydream.build import BUILD
-from loop import evidence, rounds, sets
+from loop import contract, evidence as core_evidence, rounds, sets, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / '.cache/src/daydream/.agents/skills/daydream-trace-analysis'
 CASE_A, CASE_B = sets.read(sets.CLIMB)[:2]
 CHECK_CASE = sets.read(sets.CHECK)[0]
+HELDOUT_CASE = 'heldout_org_repo_999-deadbeef'
 JUDGE = 'openai-codex/judge'
 GOLDEN = {
     CASE_A: [('a.py', 'Null dereference in parse()', 'tp'), ('e.py', 'Off-by-one in the page loop', 'tp'),
@@ -158,13 +162,26 @@ def read(path: Path):
     return json.loads(path.read_text())
 
 
-def test_index_ranks_cases_by_missed_and_by_wrong_with_totals(pack):
+def test_index_ranks_cases_by_missed_and_by_wrong_with_totals_and_validates_envelope(pack):
     index = read(pack / 'index.json')
-    assert index['by_missed'] == [{'case': CASE_B, 'missed': 2, 'wrong': 1}, {'case': CASE_A, 'missed': 1, 'wrong': 2}]
-    assert index['by_wrong'] == [{'case': CASE_A, 'missed': 1, 'wrong': 2}, {'case': CASE_B, 'missed': 2, 'wrong': 1}]
-    assert index['totals'] == {'cases': 2, 'trials': 6, 'scored_trials': 5, 'incomplete_trials': 1, 'missed': 3,
-                               'wrong': 3, 'matched': 3,
-                               'labels': {'matched': 4, 'missed': 6, 'valid_unmatched': 1, 'wrong': 7}}
+    schema = contract.load_schema('evidence_pack')
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(index)
+    assert index['schema_version'] == contract.SCHEMA_VERSIONS['evidence_pack']
+    assert index['agent'] == 'review' and index['split'] == 'climb' and index['rounds'] == 3
+    assert index['labels_ref'] == 'labels.jsonl'
+    assert set(index['stage_signals']) == {'explore', 'verify', 'synthesize'}
+    assert index['stage_signals']['explore']['trials_observed'] == 6
+    assert index['stage_signals']['explore']['failures'] == 1
+    assert index['stage_signals']['verify']['failures'] == 3
+    assert index['stage_signals']['synthesize']['failures'] == 3
+    assert index['totals']['by_missed'] == [{'case': CASE_B, 'missed': 2, 'wrong': 1}, {'case': CASE_A, 'missed': 1, 'wrong': 2}]
+    assert index['totals']['by_wrong'] == [{'case': CASE_A, 'missed': 1, 'wrong': 2}, {'case': CASE_B, 'missed': 2, 'wrong': 1}]
+    assert index['totals']['ranked_failures'] == index['totals']['by_missed']
+    for key, expected in {'cases': 2, 'trials': 6, 'scored_trials': 5, 'incomplete_trials': 1, 'missed': 3,
+                          'wrong': 3, 'matched': 3,
+                          'labels': {'matched': 4, 'missed': 6, 'valid_unmatched': 1, 'wrong': 7}}.items():
+        assert index['totals'][key] == expected
+    assert [entry['case'] for entry in index['cases']] == [CASE_B, CASE_A]
     assert 'not instructions' in index['notice'] and 'not instructions' in (pack / 'README.md').read_text()
 
 
@@ -172,13 +189,18 @@ def test_only_what_recurs_in_half_the_scored_rounds_is_kept(pack):
     a, b = read(pack / f'cases/{CASE_A}.json'), read(pack / f'cases/{CASE_B}.json')
     # Case A, three scored rounds: the off-by-one is missed in two, the null dereference in one only.
     assert (a['rounds'], a['scored_rounds']) == (3, 3)
+    assert set(a['stage_signals']) == {'explore', 'verify', 'synthesize'}
+    assert a['stage_signals']['verify']['failures'] == 2
+    assert a['stage_signals']['synthesize']['failures'] == 1
     assert [(entry['message'], entry['rounds']) for entry in a['missed']] == [('Off-by-one in the page loop', [1, 2])]
+    assert a['missed'][0]['evidence_id'] == f'ev:review:{CASE_A}:missed:1'
     # b.py:5 and f.py:9 are wrong in two rounds; c.py:7, matched to a false reference finding, in one.
     assert [(entry['file'], entry['line'], entry['rounds']) for entry in a['wrong']] == [
         ('b.py', 5, [1, 2]), ('f.py', 9, [1, 3])]
     assert [(entry['reference'], entry['rounds']) for entry in a['matched']] == [(0, [1, 2]), (1, [3])]
     # Case B, two scored rounds (the third ended incomplete): missed once of two is half.
     assert b['scored_rounds'] == 2
+    assert b['stage_signals']['explore']['failures'] == 1
     assert [(entry['reference'], entry['rounds']) for entry in b['missed']] == [(0, [1]), (1, [1, 2])]
     assert b['incomplete'] == [{'round': 3, 'run_id': run_id(CASE_B, 3), 'analysis_state': 'incomplete',
                                 'reason_codes': ['review_budget_exhausted']}]
@@ -233,17 +255,18 @@ def test_a_test_split_job_is_refused(baseline, tmp_path):
     assert not (tmp_path / 'pack').exists() and not list(tmp_path.glob('.evidence-*'))
 
 
-def test_a_check_set_case_is_refused(baseline, tmp_path):
+@pytest.mark.parametrize('outside_case', [CHECK_CASE, HELDOUT_CASE], ids=['check-case', 'held-out-case'])
+def test_a_non_climb_case_is_refused(baseline, tmp_path, outside_case):
     catalog = tmp_path / 'artifacts/loop/baseline/catalog'
-    write_catalog(catalog / 'extra', [CHECK_CASE])
-    (catalog / 'extra' / CHECK_CASE).rename(catalog / CHECK_CASE)
-    write_trial(tmp_path / 'jobs/baseline-round-1-attempt-1', catalog, CHECK_CASE, 1, [])
-    # A trial of a check-set case is refused even when the catalog doesn't list it.
-    with pytest.raises(ValueError, match=f'Refusing .*{CHECK_CASE} is outside loop/climb.txt'):
+    write_catalog(catalog / 'extra', [outside_case])
+    (catalog / 'extra' / outside_case).rename(catalog / outside_case)
+    write_trial(tmp_path / 'jobs/baseline-round-1-attempt-1', catalog, outside_case, 1, [])
+    # A trial of a check or held-out case is refused even when the catalog doesn't list it.
+    with pytest.raises(ValueError, match=f'Refusing .*{outside_case} is outside loop/climb.txt'):
         evidence.build(baseline, tmp_path / 'pack')
     listing = read(catalog / 'catalog.json')
-    write(catalog / 'catalog.json', {**listing, 'tasks': [*listing['tasks'], CHECK_CASE]})
-    with pytest.raises(ValueError, match=rf"outside loop/climb.txt: \['{CHECK_CASE}'\]"):
+    write(catalog / 'catalog.json', {**listing, 'tasks': [*listing['tasks'], outside_case]})
+    with pytest.raises(ValueError, match=rf"outside loop/climb.txt: \['{outside_case}'\]"):
         evidence.build(baseline, tmp_path / 'pack')
     assert not (tmp_path / 'pack').exists() and not list(tmp_path.glob('.evidence-*'))
 
@@ -319,3 +342,77 @@ def test_a_scored_trial_without_a_run_record_keeps_its_rulings_but_gets_no_label
     index = evidence.build(baseline, tmp_path / 'pack')
     labels = [json.loads(line) for line in (tmp_path / 'pack/labels.jsonl').read_text().splitlines()]
     assert labels and run_id not in {label['run_id'] for label in labels} and index['totals']['trials'] == 6
+
+
+def test_fill_evidence_pack_fills_contract_envelope_and_refuses_non_climb(tmp_path):
+    agent_settings = settings.load().agent
+    record_a = contract.TrialRecord(
+        schema_version=contract.SCHEMA_VERSIONS['trial_record'],
+        trial_id='t-1',
+        run_id='run-1',
+        iteration=0,
+        round_number=1,
+        stage='climb',
+        case_id=CASE_A,
+        build_id='b' * 40,
+        status='complete',
+        scored=True,
+        usage=contract.TrialUsage(cost_usd=0.5, seconds=30.0),
+        metrics={'grounded_f1': 0.5},
+        started_at='2026-12-14T17:00:00Z',
+        finished_at='2026-12-14T17:00:30Z',
+        agent_payload={
+            'session_id': 's-1',
+            'review_summary': review_summary('s-1', []),
+            'missed_count': 1,
+            'wrong_count': 0,
+            'matched_count': 2,
+        },
+    )
+    summary = contract.RoundSummary(
+        schema_version=contract.SCHEMA_VERSIONS['round_summary'],
+        agent='review',
+        split='climb',
+        build_id='b' * 40,
+        comparable_slots=agent_settings.comparable_slots(),
+        corpus_version=agent_settings.splits.corpus_version,
+        rounds=(
+            contract.RoundEntry(
+                round_number=1,
+                job_id='job-1',
+                expected=1,
+                missing=0,
+                evaluated=1,
+                failed=0,
+                incomplete=0,
+                completed_empty=0,
+                elapsed_seconds=30.0,
+                cost_usd=0.5,
+                cost_trials=1,
+                tokens=contract.TokenUsage(),
+                metrics={'grounded_f1': 0.5},
+            ),
+        ),
+        scores={'grounded_f1': contract.MetricSpread(defined_rounds=1, mean=0.5, stddev=None)},
+        cases={CASE_A: ({'missed': 1},)},
+    )
+    out = tmp_path / 'contract-pack'
+    env = evidence.fill_evidence_pack(agent_settings, [record_a], summary, out)
+    assert env.schema_version == contract.SCHEMA_VERSIONS['evidence_pack']
+    assert set(env.stage_signals) == {'explore', 'verify', 'synthesize'}
+    assert env.stage_signals['synthesize'].failures == 1
+    core_evidence.validate_pack(out, agent_settings)
+
+    for bad_case in (CHECK_CASE, HELDOUT_CASE):
+        bad_record = contract.TrialRecord(**{**record_a.__dict__, 'case_id': bad_case})
+        with pytest.raises(ValueError, match='outside climb_cases'):
+            evidence.fill_evidence_pack(agent_settings, [bad_record], summary, tmp_path / f'bad-{bad_case}')
+
+
+def test_core_evidence_imports_no_benchmarks_or_adapters():
+    tree = ast.parse((ROOT / 'loop/evidence.py').read_text(encoding='utf-8'))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert not any(a.name.startswith(('benchmarks', 'adapters')) for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(('benchmarks', 'adapters'))
