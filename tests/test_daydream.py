@@ -643,8 +643,16 @@ def test_verify_build_checks_core_and_atif_wheels_for_both_distributions(
         entrypoint.verify_build(build_path, opt=opt)
 
 
-@pytest.mark.parametrize('bad_name', ['daydream.whl', '../daydream_review-0.54.0.whl', 'daydream_review-0.54.0.tar.gz',
-                                      '..-0.54.0-py3-none-any.whl'])
+@pytest.mark.parametrize('bad_name', [
+    'daydream.whl',
+    'daydream-review-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0.whl',
+    '../daydream_review-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0-py3-none-any.tar.gz',
+    'daydream_review-0.54.0-badtag-py3-none-any.whl',
+    '..-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0-py3-none-any.whl\n',
+])
 def test_verify_build_rejects_invalid_wheel_filenames(tmp_path, bad_name):
     build_path = tmp_path / 'build.json'
     build_path.write_text(json.dumps({'wheel_name': bad_name, 'wheel_sha256': '0' * 64,

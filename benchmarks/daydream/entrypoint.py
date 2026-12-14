@@ -60,15 +60,21 @@ def _write_json(path: Path, value) -> None:
     temporary.replace(path)
 
 
+# PEP 427 wheel filename: {distribution}-{version}(-{build tag})?-{py}-{abi}-{platform}.whl
+WHEEL_FILENAME = re.compile(
+    r'^(?P<distribution>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)'
+    r'-(?P<version>[0-9][A-Za-z0-9.+!_]*)'
+    r'(?:-(?P<build>[0-9][A-Za-z0-9_]*))?'
+    r'-(?P<py>[A-Za-z0-9_.]+)-(?P<abi>[A-Za-z0-9_.]+)-(?P<plat>[A-Za-z0-9_.]+)\.whl\Z'
+)
+
+
 def _wheel_distribution(wheel_name: str) -> str:
-    """The canonical PEP 503 distribution name encoded in a wheel filename."""
-    if (not isinstance(wheel_name, str) or '/' in wheel_name or '\\' in wheel_name
-            or not wheel_name.endswith('.whl')):
+    """The canonical PEP 503 distribution name encoded in a PEP 427 wheel filename."""
+    match = WHEEL_FILENAME.match(wheel_name) if isinstance(wheel_name, str) else None
+    if match is None:
         raise ValueError(f'Invalid wheel filename: {wheel_name!r}')
-    distribution, separator, _ = wheel_name.partition('-')
-    if not separator or not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?', distribution):
-        raise ValueError(f'Invalid wheel filename: {wheel_name!r}')
-    return re.sub(r'[-_.]+', '-', distribution).lower()
+    return re.sub(r'[_.]+', '-', match.group('distribution')).lower()
 
 
 def verify_build(path: Path, *, opt: Path = Path('/opt')) -> dict:
