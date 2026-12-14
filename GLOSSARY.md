@@ -99,3 +99,21 @@ Scoring a kept change on the held-out split, outside the loop.
 
 **Winner**:
 A change confirmed on the held-out split, waiting for a person to merge it.
+
+**Adapter**:
+The plug-in implementation an agent supplies behind the general loop's typed contract (`loop/contract.py`): prerequisite checks, candidate build, static validation and one-case smoke test, round execution, offline trial-record scoring, climb-only evidence-pack generation, isolated held-out confirmation, optional judge strength checking, winner landing, and provider usage-limit patterns.
+
+**Agent settings**:
+The single TOML configuration file loaded once at run start via `--agent <path>` that declares an agent's name, primary metric and direction, non-regression guards, comparable and non-comparable model slots (with the judge slot optional), budgets, splits, declared stage names, harness layout and editable/protected paths, and records dataset.
+
+**Trial record**:
+One case scored once in a round (`loop.trial-record.v1`), carrying a core envelope (identifiers, round, stage, build, core status, scored flag, usage in cost, tokens and seconds, and scalar metrics) and an opaque agent payload the core persists verbatim without reading.
+
+**Strength check**:
+The pre-run check (`check_judge_strength`, `loop.strength-report.v1`) that verifies a configured judge against the agent's canary or mutation fixture before unattended iterations run; agents without a judge slot skip it.
+
+**Forced run**:
+A loop run started with `--force-weak-judge` after a judge failed its strength check, recorded in the ledger (`forced-run`) and flagging every winner from that run as unverified until audited by hand.
+
+**Records dataset**:
+The private Hugging Face dataset (`existentialbirds/loop-runs-<agent>`) that stores an agent's non-held-out run records (`loop.records-manifest.v1`) for offline replay and auditing across machines.

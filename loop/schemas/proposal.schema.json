@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.proposal.v1.json",
+  "title": "Proposal",
+  "description": "Proposer output with mandatory four-field failure diagnosis citing the climb evidence pack.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "hypothesis",
+    "category",
+    "diagnosis",
+    "change",
+    "prediction",
+    "quality_guardrails",
+    "rejection_criterion",
+    "evidence",
+    "files",
+    "message"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.proposal.v1" },
+    "hypothesis": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "category": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "diagnosis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bottleneck_stage", "intended_behaviour", "observed_signal", "corrective_edit"],
+      "properties": {
+        "bottleneck_stage": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "intended_behaviour": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "observed_signal": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "corrective_edit": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      }
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pattern", "description"],
+      "properties": {
+        "pattern": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*$", "maxLength": 80 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 2000 }
+      }
+    },
+    "prediction": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "quality_guardrails": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    },
+    "rejection_criterion": { "type": "string", "minLength": 1, "maxLength": 2000 },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "pattern": "^(build|chore|docs|feat|fix|perf|refactor|style|test)(\\([a-z0-9._/-]+\\))?!?: \\S"
+    },
+    "differs_from": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run", "iteration", "how"],
+        "properties": {
+          "run": { "type": "string", "minLength": 1 },
+          "iteration": { "type": "integer", "minimum": 1 },
+          "how": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

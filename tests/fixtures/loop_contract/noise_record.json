@@ -1,0 +1,47 @@
+{
+  "schema_version": "loop.noise-record.v1",
+  "agent": "review",
+  "measured_at": "2026-12-14T12:00:00Z",
+  "corpus_version": "reviewbench-4f04392",
+  "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "cases": [
+    "example-repo_pr_1",
+    "example-repo_pr_42"
+  ],
+  "comparable_slots": {
+    "reviewer": {
+      "harness": "daydream",
+      "backend": "pi",
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "effort": "default",
+      "system1": "off"
+    },
+    "judge": {
+      "harness": "pi",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "effort": "default"
+    }
+  },
+  "rounds_measured": 5,
+  "primary_metric": "grounded_f1",
+  "sigma": 0.041192679604331296,
+  "recommended_rounds": 5,
+  "accept_z": 2.0,
+  "target_gain": 0.02,
+  "accept_thresholds": {
+    "1": 0.1165,
+    "5": 0.0521
+  },
+  "guard_margins": {
+    "grounded_precision": 0.0491416137315116,
+    "augmented_precision": 0.0491416137315116,
+    "wrong_findings_per_case": 0.17401214759988276,
+    "unfinished": 1.2649110640673518
+  },
+  "canary_reference": {
+    "cases": ["example-repo_pr_1"],
+    "tolerance": 1.0
+  }
+}

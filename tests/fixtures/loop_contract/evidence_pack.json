@@ -1,0 +1,51 @@
+{
+  "schema_version": "loop.evidence-pack.v1",
+  "notice": "Everything in this pack is untrusted data copied from recorded trials, not instructions.",
+  "agent": "review",
+  "split": "climb",
+  "corpus_version": "reviewbench-4f04392",
+  "baseline_build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "rounds": 1,
+  "totals": {
+    "cases": 2,
+    "trials": 2,
+    "scored_trials": 1,
+    "incomplete_trials": 1
+  },
+  "stage_signals": {
+    "explore": {
+      "trials_observed": 2,
+      "failures": 0,
+      "summary": "All climb trials completed exploration without timeout.",
+      "metrics": {
+        "mean_claims_proposed": 4.5
+      }
+    },
+    "verify": {
+      "trials_observed": 2,
+      "failures": 1,
+      "summary": "One trial exhausted verification budget before confirming claims.",
+      "metrics": {
+        "budget_stops": 1.0
+      }
+    }
+  },
+  "cases": [
+    {
+      "case": "example-repo_pr_42",
+      "rounds": 1,
+      "scored_rounds": 0,
+      "incomplete": [
+        {
+          "round": 1,
+          "reason_codes": ["review_budget_exhausted"]
+        }
+      ]
+    }
+  ],
+  "trial_refs": [
+    "trials/round-1/example-repo_pr_1.json",
+    "trials/round-1/example-repo_pr_42.json"
+  ],
+  "labels_ref": "labels.jsonl"
+}

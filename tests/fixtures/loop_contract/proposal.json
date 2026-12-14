@@ -1,0 +1,29 @@
+{
+  "schema_version": "loop.proposal.v1",
+  "hypothesis": "Preserve file-level context across the verification handoff so valid findings are not dropped before synthesis.",
+  "category": "handoff_loss",
+  "diagnosis": {
+    "bottleneck_stage": "verify",
+    "intended_behaviour": "Every candidate claim from exploration reaches verification with its supporting diff hunks intact.",
+    "observed_signal": "Climb cases in cases/example-repo_pr_42.json show 3 of 5 missed reference findings were proposed as claims and dropped during verification due to truncated context.",
+    "corrective_edit": "Pass the referenced hunk lines alongside each claim in the verification handoff payload."
+  },
+  "change": {
+    "pattern": "preserve-verify-hunk-context",
+    "description": "Attach referenced diff hunks to verification handoff payloads."
+  },
+  "prediction": "grounded_f1 increases by roughly 0.03 without lowering grounded_precision.",
+  "quality_guardrails": [
+    "Keep grounded_precision within precision_margin of baseline.",
+    "Preserve truthful incomplete coverage reporting."
+  ],
+  "rejection_criterion": "Reject if grounded_f1 gain fails to exceed accept_threshold or any guard regresses.",
+  "evidence": [
+    "cases/example-repo_pr_42.json#/missed/0",
+    "index.json#/totals"
+  ],
+  "files": [
+    "daydream/verify.py"
+  ],
+  "message": "fix(verify): preserve referenced diff hunks across verification handoff"
+}

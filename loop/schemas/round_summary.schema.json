@@ -1,0 +1,109 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.round-summary.v1.json",
+  "title": "RoundSummary",
+  "description": "Versioned round summary produced offline from trial records.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "agent",
+    "split",
+    "build_id",
+    "comparable_slots",
+    "corpus_version",
+    "rounds",
+    "scores",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.round-summary.v1" },
+    "agent": { "type": "string", "minLength": 1 },
+    "split": { "type": "string", "enum": ["climb", "check", "holdout", "smoke"] },
+    "build_id": { "type": "string", "minLength": 1 },
+    "comparable_slots": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": { "type": "string" }
+      }
+    },
+    "corpus_version": { "type": "string", "minLength": 1 },
+    "rounds": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "round_number",
+          "job_id",
+          "expected",
+          "missing",
+          "evaluated",
+          "failed",
+          "incomplete",
+          "completed_empty",
+          "elapsed_seconds",
+          "cost_usd",
+          "cost_trials",
+          "tokens",
+          "metrics",
+          "trial_record_refs"
+        ],
+        "properties": {
+          "round_number": { "type": "integer", "minimum": 1 },
+          "job_id": { "type": "string", "minLength": 1 },
+          "expected": { "type": "integer", "minimum": 0 },
+          "missing": { "type": "integer", "minimum": 0 },
+          "evaluated": { "type": "integer", "minimum": 0 },
+          "failed": { "type": "integer", "minimum": 0 },
+          "incomplete": { "type": "integer", "minimum": 0 },
+          "completed_empty": { "type": "integer", "minimum": 0 },
+          "elapsed_seconds": { "type": "number", "minimum": 0 },
+          "cost_usd": { "type": ["number", "null"], "minimum": 0 },
+          "cost_trials": { "type": "integer", "minimum": 0 },
+          "tokens": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["input_tokens", "cache_tokens", "output_tokens", "total_tokens"],
+            "properties": {
+              "input_tokens": { "type": "integer", "minimum": 0 },
+              "cache_tokens": { "type": "integer", "minimum": 0 },
+              "output_tokens": { "type": "integer", "minimum": 0 },
+              "total_tokens": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "metrics": {
+            "type": "object",
+            "additionalProperties": { "type": ["number", "null"] }
+          },
+          "trial_record_refs": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "scores": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["defined_rounds", "mean", "stddev"],
+        "properties": {
+          "defined_rounds": { "type": "integer", "minimum": 0 },
+          "mean": { "type": ["number", "null"] },
+          "stddev": { "type": ["number", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "cases": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": { "type": ["object", "null"] }
+      }
+    }
+  }
+}

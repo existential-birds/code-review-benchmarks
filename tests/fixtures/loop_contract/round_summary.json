@@ -1,0 +1,70 @@
+{
+  "schema_version": "loop.round-summary.v1",
+  "agent": "review",
+  "split": "climb",
+  "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "comparable_slots": {
+    "reviewer": {
+      "harness": "daydream",
+      "backend": "pi",
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "effort": "default",
+      "system1": "off"
+    },
+    "judge": {
+      "harness": "pi",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "effort": "default"
+    }
+  },
+  "corpus_version": "reviewbench-4f04392",
+  "rounds": [
+    {
+      "round_number": 1,
+      "job_id": "review-run-01-baseline-round-1-attempt-1",
+      "expected": 2,
+      "missing": 0,
+      "evaluated": 1,
+      "failed": 0,
+      "incomplete": 1,
+      "completed_empty": 0,
+      "elapsed_seconds": 212.5,
+      "cost_usd": 0.31,
+      "cost_trials": 2,
+      "tokens": {
+        "input_tokens": 12300,
+        "cache_tokens": 8520,
+        "output_tokens": 971,
+        "total_tokens": 21791
+      },
+      "metrics": {
+        "grounded_f1": 0.5,
+        "grounded_precision": 1.0,
+        "grounded_recall": 0.3333
+      },
+      "trial_record_refs": [
+        "trials/round-1/example-repo_pr_1.json",
+        "trials/round-1/example-repo_pr_42.json"
+      ]
+    }
+  ],
+  "scores": {
+    "grounded_f1": {
+      "defined_rounds": 1,
+      "mean": 0.5,
+      "stddev": null
+    }
+  },
+  "cases": {
+    "example-repo_pr_1": [
+      {
+        "candidate_count": 1,
+        "matched_tp_count": 1,
+        "golden_tp_count": 3
+      }
+    ],
+    "example-repo_pr_42": [null]
+  }
+}

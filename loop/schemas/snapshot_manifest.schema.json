@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.snapshot-manifest.v1.json",
+  "title": "SnapshotManifest",
+  "description": "Content-addressed manifest of exact baseline or winner artifacts stored for recoverability.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "agent",
+    "role",
+    "build_id",
+    "commit",
+    "harness_layout",
+    "created_at",
+    "artifacts",
+    "manifest_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.snapshot-manifest.v1" },
+    "agent": { "type": "string", "minLength": 1 },
+    "role": { "type": "string", "enum": ["baseline", "winner", "candidate"] },
+    "build_id": { "type": "string", "minLength": 1 },
+    "commit": { "type": "string", "minLength": 1 },
+    "harness_layout": { "type": "string", "enum": ["external_repo", "in_repo_dir"] },
+    "created_at": { "type": "string", "format": "date-time" },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "size_bytes", "kind"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "kind": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- General improvement loop plug-in contract ([`docs/loop-contract.md`](docs/loop-contract.md)), typed `Protocol` interfaces and frozen dataclasses ([`loop/contract.py`](loop/contract.py)), versioned JSON Schemas under [`loop/schemas/`](loop/schemas/), `mypy --strict` checking in `make test` with pinned `mypy` in `pyproject.toml`, schema validation fixtures and tests in [`tests/test_loop_contract.py`](tests/test_loop_contract.py), and general loop terms in [`GLOSSARY.md`](GLOSSARY.md) ([existential-birds/daydream-cloud#767](https://github.com/existential-birds/daydream-cloud/issues/767)).
 - `loop.prune --expired`, run by `loop.run` at every start and resume: removes the catalogs,
   Harbor jobs, left-over images and evidence packs of loop rounds older than
   `baseline_max_age_days` that no unfinished run or pending confirmation needs, keeping

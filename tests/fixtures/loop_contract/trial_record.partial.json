@@ -1,0 +1,34 @@
+{
+  "schema_version": "loop.trial-record.v1",
+  "trial_id": "review-run-01-iter-0-r1-case-partial",
+  "run_id": "review-run-01",
+  "iteration": 0,
+  "round_number": 1,
+  "stage": "climb",
+  "case_id": "example-repo_pr_42",
+  "build_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "status": "incomplete",
+  "scored": false,
+  "usage": {
+    "cost_usd": 0.14,
+    "seconds": 182.5,
+    "tokens": {
+      "input_tokens": 12000,
+      "cache_tokens": 8400,
+      "output_tokens": 950,
+      "total_tokens": 21350
+    }
+  },
+  "metrics": {
+    "grounded_f1": null,
+    "grounded_precision": null,
+    "grounded_recall": null
+  },
+  "started_at": "2026-12-14T18:00:00Z",
+  "finished_at": "2026-12-14T18:03:02Z",
+  "agent_payload": {
+    "reason_codes": ["review_budget_exhausted"],
+    "omitted_findings": 0,
+    "retained_findings": []
+  }
+}
