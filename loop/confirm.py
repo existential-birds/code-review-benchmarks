@@ -1,101 +1,73 @@
-"""Confirm a change kept on dev on the held-out split, outside the loop (#54).
+"""Isolated held-out confirmation runner and use-cap enforcement (#54, #774).
 
-    .venv/bin/python -m loop.confirm --baseline <commit | pinned> --candidate <commit>
+    .venv/bin/python -m loop.confirm --baseline <build> --candidate <build> [--agent <path>]
 
-This is the only loop code that generates held-out catalogs: ReviewBench's test split
-(``--split test``) and AACR's held-out cases (``--split holdout``, from
-``benchmarks/aacr/holdout.txt``). ``loop.rounds`` and ``loop.decide`` refuse them. Each
-side, on each benchmark, is scored over ``holdout_rounds`` rounds with ``loop.rounds``'
-machinery: every round a fresh ``harbor run`` job with ``-k 1 -r 0``. A candidate is a
-Daydream commit built with ``python -m benchmarks.daydream.build <clone> --candidate
-<commit>``; the baseline is ``pinned`` or another such commit.
+Only confirmation loads held-out case lists, through ``ConfirmContext``. The
+command runs in its own process, redirects adapter output to
+``confirmations/<candidate>/confirm.log``, prints only one word (``confirmed``,
+``not-confirmed``, or ``regressed``) to stdout, writes only ``{"verdict": "<word>"}``
+to ``verdict.json``, and never writes held-out scores to the ledger, run
+records, or any proposer-readable log.
 
-The two are compared on the review cases every round of both sides scored, each round
-pooled again over those cases alone with the benchmark's own metric (``loop.decide``'s
-arithmetic for ReviewBench, AACR's ``metric.py`` for AACR). Each margin is ``accept_z``
-standard deviations of a difference of two means, from these rounds' own spread:
-``accept_z * sqrt(sd_baseline**2 / R_baseline + sd_candidate**2 / R_candidate)``, with
-each side's sample standard deviation (n-1) over its R rounds. The verdict
-(``holdout_rule``) is one word:
+Use counting: ``uses.json`` tracks verdicts per declared held-out set. Once any
+set reaches ``holdout_max_uses``, confirmation refuses with ``held-out-worn``.
+Each candidate gets one verdict; re-confirming via ``confirm_isolated`` returns
+the stored word without running.
 
-- ``regressed``: the candidate's ReviewBench grounded F1 or AACR balanced score is below
-  the baseline's by more than its margin;
-- ``confirmed``: not regressed, ReviewBench grounded F1 is above the baseline's, and
-  neither ReviewBench augmented precision nor AACR match rate is below the baseline's by
-  more than its margin;
-- ``not-confirmed``: anything else.
-
-The command prints the word alone and exits 0. Everything else, Harbor and the
-converters included, goes to ``confirmations/<candidate>/confirm.log``; follow progress
-there. A run that can't give a verdict says why on stderr and exits 2.
-
-Storage, all under ``confirmations/`` (ignored by Git), for people:
-``baselines/<commit>/<benchmark>/`` holds a baseline's catalog, ``summary.json`` and
-Harbor jobs, reused by every candidate confirmed against it; ``<candidate>/<benchmark>/``
-the candidate's; ``<candidate>/result.json`` every score and margin. The loop reads only
-``<candidate>/verdict.json``, through ``verdict``: ``{"verdict": "<word>"}`` and nothing
-else. No held-out score goes to the ledger, a pull request or the proposer.
-
-Counting: ``uses.json`` counts the verdicts given on each held-out set. ReviewBench's
-test set starts at 1, since it was scored once before the loop. Once a set reaches
-``holdout_max_uses`` the command refuses: fresh held-out cases are needed (#58).
-
-A candidate is confirmed once, against one baseline, with no retry after any verdict.
-A run that stops for infrastructure reasons, a failed or abandoned round, gives no
-verdict and isn't counted: run the same command again and it resumes, scoring that
-round as a fresh job and reusing the finished ones.
-
-``--limit-cases N`` is for checking the command only: a pilot of a build against itself
-on the first N cases of each held-out set, N at most ``PILOT_MAX_CASES``, written under
-``confirmations/pilots/<N>/`` in the same layout and kept out of the use count. A build
-against itself says nothing about a change, so a pilot can't stand in for a counted
-confirmation. The loop never reads a pilot's verdict.
-
-A comparison the rule can't make once every round has run, too few cases scored in
-every round of both sides or a figure undefined, is ``not-confirmed`` and counted: the
-rounds finished, so it isn't an infrastructure failure, and running again would only
-read the held-out set once more.
+``--limit-cases N`` runs a pilot of a build against itself on up to
+``PILOT_MAX_CASES`` cases under ``confirmations/pilots/<N>/`` and stays out of
+the use count.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
+from dataclasses import dataclass
 import fcntl
+import importlib
+import inspect
 import json
-import math
 import os
 from pathlib import Path
 import re
-import statistics
+import subprocess
 import sys
-import tempfile
+from typing import Any, cast
 
-from benchmarks.aacr import convert as aacr_convert
-from benchmarks.daydream import build
-from benchmarks.reviewbench import convert
-from loop import decide, rounds, settings
+from loop import contract, rounds, settings
 from loop.ledger import CONFIRMATIONS as WORDS
 
 CONFIRMATIONS = Path('confirmations')
-RULE = 'no-worse-and-reviewbench-test-gain'
-# Each benchmark's held-out split, as its converter names it.
-HELD_OUT = {'reviewbench': 'test', 'aacr': 'holdout'}
-# What the rule reads on each benchmark: the score that must not regress, then the guard.
-READS = {'reviewbench': ('grounded_f1', 'augmented_precision'), 'aacr': ('balanced_score', 'file_semantic_match_rate')}
-# ReviewBench's test set was scored once before the loop existed.
-FIRST_USES = {'reviewbench-test': 1, 'aacr-holdout': 0}
 FRESH_CASES_ISSUE = 'https://github.com/existential-birds/code-review-benchmarks/issues/58'
-COMMIT = re.compile(r'[0-9a-f]{40}')
-
-
-# A pilot checks the command; more cases would be held-out scores read without being counted.
 PILOT_MAX_CASES = 2
+CANDIDATE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+
+_ACTIVE_CONTEXT: ContextVar[ConfirmContext | None] = ContextVar('_ACTIVE_CONFIRM_CONTEXT', default=None)
+
+
+class HeldOutWornError(ValueError):
+    """Raised when one or more held-out sets have reached ``holdout_max_uses``."""
+
+
+@dataclass(frozen=True)
+class HeldOutSet:
+    """Declaration of one held-out set and its initial verdict count."""
+
+    name: str
+    first_uses: int = 0
+
+
+def _validate_candidate_id(candidate: str) -> str:
+    if not isinstance(candidate, str) or candidate in ('.', '..') or not CANDIDATE_ID.fullmatch(candidate):
+        raise ValueError(f'A candidate identifier must be a plain folder name: {candidate!r}')
+    return candidate
 
 
 def home(candidate: str, limit: int | None = None, root: Path = CONFIRMATIONS) -> Path:
     """The candidate's folder: ``confirmations/<candidate>``, or a pilot's under ``pilots/<N>``."""
-    if not COMMIT.fullmatch(candidate):
-        raise ValueError(f'A candidate is a full Daydream commit, 40 lowercase hex digits: {candidate!r}')
+    _validate_candidate_id(candidate)
     if limit is not None and not 1 <= limit <= PILOT_MAX_CASES:
         raise ValueError(f'--limit-cases must be from 1 to {PILOT_MAX_CASES}')
     return (root if limit is None else root / 'pilots' / str(limit)) / candidate
@@ -106,155 +78,295 @@ def verdict(candidate: str, root: Path = CONFIRMATIONS) -> str | None:
     path = home(candidate, root=root) / 'verdict.json'
     if not path.exists():
         return None
-    written = json.loads(path.read_text())
+    written = json.loads(path.read_text(encoding='utf-8'))
     if not isinstance(written, dict) or set(written) != {'verdict'} or written['verdict'] not in WORDS:
         raise ValueError(f'{path} must hold {{"verdict": one of {WORDS}}} and nothing else')
-    return written['verdict']
+    return str(written['verdict'])
 
 
-def uses(root: Path = CONFIRMATIONS) -> dict[str, int]:
+def uses(root: Path = CONFIRMATIONS, initial_uses: Mapping[str, int] | None = None) -> dict[str, int]:
     """The verdicts given on each held-out set so far."""
     path = root / 'uses.json'
-    return json.loads(path.read_text()) if path.exists() else dict(FIRST_USES)
+    if path.exists():
+        loaded = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(loaded, dict):
+            raise ValueError(f'{path} must hold a JSON object')
+        return {str(key): int(val) for key, val in loaded.items()}
+    return dict(initial_uses or {})
 
 
-def _build(commit: str) -> tuple[str, str]:
-    """A side's commit and its ``loop.rounds`` build: ``pinned``, or the candidate's build.json."""
-    if commit in ('pinned', build.BUILD['source_commit']):
-        return build.BUILD['source_commit'], 'pinned'
-    if not COMMIT.fullmatch(commit):
-        raise ValueError(f"A build is 'pinned' or a full Daydream commit, 40 lowercase hex digits: {commit!r}")
-    path = build.CANDIDATES / commit / 'build.json'
-    if not path.is_file():
-        raise FileNotFoundError(f'No build of {commit}: run python -m benchmarks.daydream.build <daydream-clone> '
-                                f'--candidate {commit}')
-    if json.loads(path.read_text()).get('source_commit') != commit:
-        raise ValueError(f'{path} is not a build of {commit}')
-    return commit, str(path)
+class ConfirmContext:
+    """Isolated held-out access context; the only way an adapter may load a held-out list."""
+
+    def __init__(
+        self,
+        *,
+        settings: contract.AgentSettings | settings.Settings,
+        baseline: str,
+        candidate: str,
+        out_dir: Path,
+        baselines_dir: Path,
+        root: Path,
+        held_out_sets: Sequence[HeldOutSet] = (),
+        uses_snapshot: Mapping[str, int] | None = None,
+        limit_cases: int | None = None,
+        concurrency: int | None = None,
+        upstreams: Mapping[str, Path] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.agent_settings: contract.AgentSettings = cast(
+            contract.AgentSettings,
+            settings.agent if hasattr(settings, 'agent') else settings,
+        )
+        self.baseline = baseline
+        self.candidate = candidate
+        self.out_dir = Path(out_dir)
+        self.baselines_dir = Path(baselines_dir)
+        self.root = Path(root)
+        self.held_out_sets = tuple(held_out_sets)
+        self._declared_names = {item.name for item in self.held_out_sets}
+        self._uses = dict(uses_snapshot or {})
+        self.limit_cases = limit_cases
+        self.concurrency = concurrency
+        self.upstreams = dict(upstreams) if upstreams is not None else None
+        self.accessed_sets: list[str] = []
+        self._token: Any = None
+
+    @property
+    def is_pilot(self) -> bool:
+        return self.limit_cases is not None
+
+    @property
+    def max_uses(self) -> int:
+        return int(self.agent_settings.splits.holdout_max_uses)
+
+    @classmethod
+    def current(cls) -> ConfirmContext | None:
+        return _ACTIVE_CONTEXT.get()
+
+    @classmethod
+    def require(cls) -> ConfirmContext:
+        ctx = _ACTIVE_CONTEXT.get()
+        if ctx is None:
+            raise RuntimeError('Held-out lists may only be loaded inside an active ConfirmContext')
+        return ctx
+
+    def __enter__(self) -> ConfirmContext:
+        if self._token is not None:
+            raise RuntimeError('ConfirmContext is already active')
+        self._token = _ACTIVE_CONTEXT.set(self)
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._token is not None:
+            _ACTIVE_CONTEXT.reset(self._token)
+            self._token = None
+
+    def load_holdout_list(
+        self,
+        set_name: str,
+        source: Path | str | Callable[[], Sequence[str]],
+        *,
+        limit: int | None = None,
+        sort: bool = False,
+    ) -> tuple[str, ...]:
+        """Load a held-out case list inside the active confirmation context and enforce use caps."""
+        if _ACTIVE_CONTEXT.get() is not self:
+            raise RuntimeError('Held-out lists may only be loaded inside an active ConfirmContext')
+        if self._declared_names and set_name not in self._declared_names:
+            raise ValueError(f'Unknown held-out set {set_name!r}; declared: {sorted(self._declared_names)}')
+        if not self.is_pilot and self._uses.get(set_name, 0) >= self.max_uses:
+            raise HeldOutWornError(
+                f'held-out-worn: {set_name} gave {self.max_uses} verdicts, holdout_max_uses: '
+                f'fresh held-out cases are needed ({FRESH_CASES_ISSUE})'
+            )
+        if set_name not in self.accessed_sets:
+            self.accessed_sets.append(set_name)
+        if callable(source):
+            names = [str(item).strip() for item in source() if str(item).strip()]
+        else:
+            raw_lines = Path(source).read_text(encoding='utf-8').splitlines()
+            names = [line.strip() for line in raw_lines if line.strip() and not line.strip().startswith('#')]
+        if sort:
+            names = sorted(names)
+        effective_limit = self.limit_cases if limit is None else limit
+        if effective_limit is not None:
+            names = names[:effective_limit]
+        return tuple(names)
 
 
-def _first_cases(benchmark: str, limit: int, upstream: Path, loaded: settings.Settings) -> list[str]:
-    """A pilot's cases: the first ``limit`` names of the held-out set, in name order."""
-    if benchmark == 'aacr':
-        names = [line for line in aacr_convert.HOLDOUT.read_text().splitlines() if line and not line.startswith('#')]
+def _resolve_adapter(adapter_spec: str | None, agent_name: str | None) -> Any:
+    if adapter_spec:
+        module_name, sep, attr_name = adapter_spec.partition(':')
+        module = importlib.import_module(module_name)
+        if not sep:
+            return module
+        target = getattr(module, attr_name)
+        if isinstance(target, type):
+            return target()
+        if callable(target) and not hasattr(target, 'confirm') and not hasattr(target, 'run_confirm'):
+            return target()
+        return target
+    if not agent_name:
+        raise ValueError('Cannot resolve confirmation adapter without an agent name or --adapter')
+    module_slug = agent_name.replace('-', '_')
+    if not module_slug.isidentifier():
+        raise ValueError(f'Invalid agent name for adapter resolution: {agent_name!r}')
+    module_name = f'adapters.{module_slug}.confirm'
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as error:
+        if error.name in ('adapters', f'adapters.{module_slug}', module_name):
+            raise LookupError(f'No confirmation adapter module {module_name!r} for agent {agent_name!r}') from None
+        raise
+
+
+def _held_out_sets(
+    adapter: Any,
+    loaded: contract.AgentSettings | settings.Settings,
+) -> tuple[HeldOutSet, ...]:
+    if hasattr(adapter, 'held_out_sets'):
+        raw = adapter.held_out_sets(loaded) if callable(adapter.held_out_sets) else adapter.held_out_sets
+    elif hasattr(adapter, 'HELD_OUT_SETS'):
+        raw = adapter.HELD_OUT_SETS
+    elif hasattr(adapter, 'FIRST_USES'):
+        raw = [HeldOutSet(name=str(name), first_uses=int(count)) for name, count in adapter.FIRST_USES.items()]
     else:
-        upstream = Path(upstream).resolve()
-        convert.check_source(upstream)
-        # The names don't depend on the slots; the exporter needs some to write its tasks.
-        with tempfile.TemporaryDirectory(prefix='loop-confirm-') as temporary:
-            convert.export(upstream, Path(temporary) / 'test', 'test', loaded['reviewer'], loaded['judge'])
-            names = [path.name for path in (Path(temporary) / 'test').iterdir() if path.is_dir()]
-    return sorted(names)[:limit]
+        agent_name = loaded.agent.name if hasattr(loaded, 'agent') else loaded.name
+        return (HeldOutSet(name=f'{agent_name}-holdout', first_uses=0),)
+    result: list[HeldOutSet] = []
+    for item in raw:
+        if isinstance(item, HeldOutSet):
+            result.append(item)
+        elif isinstance(item, str):
+            result.append(HeldOutSet(name=item, first_uses=0))
+        elif isinstance(item, Mapping):
+            result.append(HeldOutSet(name=str(item['name']), first_uses=int(item.get('first_uses', 0))))
+        else:
+            raise TypeError(f'Invalid held-out set declaration: {item!r}')
+    if not result:
+        raise ValueError('Confirmation adapter must declare at least one held-out set')
+    return tuple(result)
 
 
-def _pooled(summary: dict, cases: list[str], benchmark: str) -> list[dict]:
-    """Each round's scores pooled over ``cases`` alone, with the benchmark's own metric."""
-    if benchmark == 'reviewbench':
-        return decide.side_rounds(summary, cases)
-    # AACR's per-case counts are exactly the reward fields its metric pools.
-    return [rounds.BENCHMARKS[benchmark].pool([summary['cases'][case][number] for case in cases])
-            for number in range(len(summary['rounds']))]
+def _resolve_build(adapter: Any, arg: str) -> tuple[str, str]:
+    if hasattr(adapter, 'resolve_build'):
+        commit, build_ref = adapter.resolve_build(arg)
+        return str(commit), str(build_ref)
+    return arg, arg
 
 
-def compare(baseline: dict, candidate: dict, benchmark: str, limits: settings.Settings) -> dict:
-    """Both sides' rounds on the matched cases, and each figure the rule reads: means and margin."""
-    # A held-out case one side's catalog left out (its upstream commit gone) can't be compared; the sides are
-    # compared on the cases both catalogs hold, and the cases either lacks count against the matched fraction.
-    both = sorted(set(baseline['cases']) & set(candidate['cases']))
-    total_cases = len(set(baseline['cases']) | set(candidate['cases']))
-    baseline, candidate = ({**side, 'cases': {case: side['cases'][case] for case in both}}
-                           for side in (baseline, candidate))
-    matched = decide.matched_cases(baseline, candidate)
-    total, least = total_cases, limits['min_matched_fraction']
-    if not matched or len(matched) / total < least:
-        return dict(matched=dict(cases=len(matched), of=total), unusable=(
-            f'On {benchmark}, only {len(matched)} of {total} held-out cases were scored in every round of both '
-            f'sides, below the {least:g} needed to compare them'))
-    sides = dict(baseline=_pooled(baseline, matched, benchmark), candidate=_pooled(candidate, matched, benchmark))
-    result = dict(matched=dict(cases=len(matched), of=total),
-                  **{name: dict(rounds=entries, mean=decide.means(entries)) for name, entries in sides.items()},
-                  rule={})
-    for key in READS[benchmark]:
-        values = {name: [entry[key] for entry in entries] for name, entries in sides.items()}
-        if any(value is None for side in values.values() for value in side):
-            return result | dict(unusable=f'On {benchmark}, {key} is undefined in some round on the matched cases')
-        result['rule'][key] = dict(
-            baseline=statistics.fmean(values['baseline']), candidate=statistics.fmean(values['candidate']),
-            stddev={name: statistics.stdev(side) for name, side in values.items()},
-            margin=limits['accept_z'] * math.sqrt(sum(statistics.variance(side) / len(side)
-                                                      for side in values.values())))
-    return result
+def _invoke_adapter(
+    adapter: Any,
+    ctx: ConfirmContext,
+    loaded: contract.AgentSettings | settings.Settings,
+    base_id: str,
+    base_build: str,
+    cand_id: str,
+    cand_build: str,
+) -> str:
+    if hasattr(adapter, 'run_confirm'):
+        verdict_word = adapter.run_confirm(ctx)
+    elif hasattr(adapter, 'confirm'):
+        agent_settings = loaded.agent if hasattr(loaded, 'agent') else loaded
+        layout = agent_settings.harness.layout
+        base_res = contract.BuildResult(
+            build_id=base_build,
+            commit=base_id,
+            harness_layout=layout,
+            artifacts=(),
+        )
+        cand_res = contract.BuildResult(
+            build_id=cand_build,
+            commit=cand_id,
+            harness_layout=layout,
+            artifacts=(),
+        )
+        sig = inspect.signature(adapter.confirm)
+        if 'context' in sig.parameters:
+            verdict_word = adapter.confirm(agent_settings, base_res, cand_res, ctx.out_dir, context=ctx)
+        else:
+            verdict_word = adapter.confirm(agent_settings, base_res, cand_res, ctx.out_dir)
+    else:
+        raise TypeError(f'Confirmation adapter {adapter!r} must define run_confirm(ctx) or confirm(...)')
+    if not isinstance(verdict_word, str) or verdict_word not in WORDS:
+        raise ValueError(f'Confirmation verdict must be one of {WORDS}, got {verdict_word!r}')
+    return verdict_word
 
 
-def rule(comparisons: dict) -> str:
-    """The verdict from each benchmark's ``compare``."""
-    if any('unusable' in comparison for comparison in comparisons.values()):
-        return 'not-confirmed'
-    reviewbench, aacr = comparisons['reviewbench']['rule'], comparisons['aacr']['rule']
+def confirm(
+    baseline: str,
+    candidate: str,
+    *,
+    limits: contract.AgentSettings | settings.Settings,
+    limit: int | None = None,
+    concurrency: int | None = None,
+    upstreams: Mapping[str, Path] | None = None,
+    root: Path = CONFIRMATIONS,
+    adapter: Any = None,
+) -> str:
+    """Score both builds on every held-out set inside ``ConfirmContext``, record the verdict word, and return it."""
+    agent_settings = limits.agent if hasattr(limits, 'agent') else limits
+    resolved_adapter = _resolve_adapter(None, agent_settings.name) if adapter is None else adapter
+    if hasattr(resolved_adapter, 'validate_settings'):
+        resolved_adapter.validate_settings(limits)
 
-    def below(figure: dict) -> bool:
-        return figure['candidate'] < figure['baseline'] - figure['margin']
-
-    if below(reviewbench['grounded_f1']) or below(aacr['balanced_score']):
-        return 'regressed'
-    if (reviewbench['grounded_f1']['candidate'] > reviewbench['grounded_f1']['baseline']
-            and not below(reviewbench['augmented_precision']) and not below(aacr['file_semantic_match_rate'])):
-        return 'confirmed'
-    return 'not-confirmed'
-
-
-def confirm(baseline: str, candidate: str, *, limits: settings.Settings, limit: int | None = None,
-            concurrency: int | None = None, upstreams: dict[str, Path] | None = None,
-            root: Path = CONFIRMATIONS) -> str:
-    """Score both builds on every held-out set, write the result and the verdict, and return the word."""
     here = home(candidate, limit, root)
-    planned = limits['holdout_rounds']
-    if limits['holdout_rule'] != RULE:
-        raise ValueError(f'loop.confirm applies holdout_rule {RULE!r}, not {limits["holdout_rule"]!r}')
-    if planned < 2:
-        raise ValueError('holdout_rounds must be at least 2, for each side to have a spread')
-    base_commit, base_build = _build(baseline)
-    if (base_commit == candidate) != (limit is not None):
-        raise ValueError('A pilot (--limit-cases) scores a build against itself, and only a pilot does: '
-                         + ('the candidate is the baseline' if limit is None else 'the candidate is not the baseline'))
-    candidate_build = _build(candidate)[1]
+    base_id, base_build = _resolve_build(resolved_adapter, baseline)
+    cand_id, cand_build = _resolve_build(resolved_adapter, candidate)
+    if (base_id == cand_id) != (limit is not None):
+        raise ValueError(
+            'A pilot (--limit-cases) scores a build against itself, and only a pilot does: '
+            + ('the candidate is the baseline' if limit is None else 'the candidate is not the baseline')
+        )
+
+    declared_sets = _held_out_sets(resolved_adapter, limits)
+    initial_uses = {item.name: item.first_uses for item in declared_sets}
+    max_uses = int(agent_settings.splits.holdout_max_uses)
+
     root.mkdir(parents=True, exist_ok=True)
-    with open(root / 'lock', 'w') as lock:
+    with open(root / 'lock', 'w', encoding='utf-8') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('Another loop.confirm is running') from None
         if (here / 'verdict.json').exists():
             raise ValueError(f'{candidate} already has a verdict; a candidate is confirmed once, with no retry')
-        count = uses(root)
-        if spent := sorted(name for name, used in count.items() if used >= limits['holdout_max_uses']):
-            raise ValueError(f'{", ".join(spent)} gave {limits["holdout_max_uses"]} verdicts, holdout_max_uses: '
-                             f'fresh held-out cases are needed ({FRESH_CASES_ISSUE})')
+        count = uses(root, initial_uses=initial_uses)
+        for name, first in initial_uses.items():
+            count.setdefault(name, first)
+        if spent := sorted(name for name, used in count.items() if used >= max_uses):
+            raise HeldOutWornError(
+                f'held-out-worn: {", ".join(spent)} gave {max_uses} verdicts, holdout_max_uses: '
+                f'fresh held-out cases are needed ({FRESH_CASES_ISSUE})'
+            )
+
         here.mkdir(parents=True, exist_ok=True)
-        request = dict(baseline=base_commit, candidate=candidate, limit=limit)
-        if (here / 'request.json').exists() and json.loads((here / 'request.json').read_text()) != request:
-            raise ValueError(f'{candidate} was started as {json.loads((here / "request.json").read_text())}; '
-                             'a confirmation keeps its baseline')
-        rounds._write(here / 'request.json', request)
-        comparisons = {}
-        for benchmark, split in HELD_OUT.items():
-            upstream = (upstreams or {}).get(benchmark, rounds.BENCHMARKS[benchmark].upstream)
-            cases = None if limit is None else _first_cases(benchmark, limit, upstream, limits)
-            summaries = {}
-            for side, commit, build_arg, folder in (
-                    ('baseline', base_commit, base_build, here.parent / 'baselines' / base_commit / benchmark),
-                    ('candidate', candidate, candidate_build, here / benchmark)):
-                summaries[side] = rounds.score(build_arg, cases, planned, folder, f'{side}-{benchmark}',
-                                               benchmark=benchmark, split=split, jobs_dir=folder / 'jobs',
-                                               loaded=limits, concurrency=concurrency, upstream=upstream)
-                if summaries[side]['side'] != commit:
-                    raise ValueError(f'The {side} {benchmark} rounds in {folder} ran {summaries[side]["side"]}, '
-                                     f'not {commit}')
-            comparisons[benchmark] = compare(summaries['baseline'], summaries['candidate'], benchmark, limits)
-        word = rule(comparisons)
-        rounds._write(here / 'result.json', dict(
-            **request, counted=limit is None, verdict=word, holdout_rule=RULE, accept_z=limits['accept_z'],
-            holdout_rounds=planned, benchmarks=comparisons))
+        request = dict(baseline=base_id, candidate=cand_id, limit=limit)
+        request_path = here / 'request.json'
+        if request_path.exists() and json.loads(request_path.read_text(encoding='utf-8')) != request:
+            raise ValueError(
+                f'{candidate} was started as {json.loads(request_path.read_text(encoding="utf-8"))}; '
+                'a confirmation keeps its baseline'
+            )
+        rounds._write(request_path, request)
+
+        ctx = ConfirmContext(
+            settings=limits,
+            baseline=baseline,
+            candidate=candidate,
+            out_dir=here,
+            baselines_dir=here.parent / 'baselines' / base_id,
+            root=root,
+            held_out_sets=declared_sets,
+            uses_snapshot=count,
+            limit_cases=limit,
+            concurrency=concurrency,
+            upstreams=upstreams,
+        )
+        with ctx:
+            word = _invoke_adapter(resolved_adapter, ctx, limits, base_id, base_build, cand_id, cand_build)
+
         if limit is None:
             # Counted before the verdict is written, so a crash between the two can only over-count.
             rounds._write(root / 'uses.json', {name: used + 1 for name, used in count.items()})
@@ -262,14 +374,88 @@ def confirm(baseline: str, candidate: str, *, limits: settings.Settings, limit: 
     return word
 
 
+def _build_id_arg(value: str | contract.BuildResult) -> str:
+    if isinstance(value, contract.BuildResult):
+        if value.build_id == 'pinned':
+            return 'pinned'
+        return value.commit or value.build_id
+    return value
+
+
+def confirm_isolated(
+    baseline: str | contract.BuildResult,
+    candidate: str | contract.BuildResult,
+    *,
+    limits: settings.Settings | None = None,
+    agent_path: Path | None = None,
+    adapter_spec: str | None = None,
+    limit: int | None = None,
+    concurrency: int | None = None,
+    root: Path = CONFIRMATIONS,
+    cwd: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> contract.ConfirmationVerdict:
+    """Confirm ``candidate`` in a separate process and read back only its one-word verdict.
+
+    If ``candidate`` already has a stored verdict under ``root``, returns that stored word
+    immediately without spawning a confirmation process or running the adapter.
+    """
+    base_arg = _build_id_arg(baseline)
+    cand_arg = _build_id_arg(candidate)
+    if limit is None:
+        stored = verdict(cand_arg, root=root)
+        if stored is not None:
+            return stored  # type: ignore[return-value]
+    else:
+        pilot_verdict = home(cand_arg, limit, root=root) / 'verdict.json'
+        if pilot_verdict.exists():
+            written = json.loads(pilot_verdict.read_text(encoding='utf-8'))
+            if isinstance(written, dict) and set(written) == {'verdict'} and written['verdict'] in WORDS:
+                return cast(contract.ConfirmationVerdict, written['verdict'])
+
+    resolved_agent = agent_path if agent_path is not None else (limits.path if limits is not None else None)
+    command = [sys.executable, '-m', 'loop.confirm', '--baseline', base_arg, '--candidate', cand_arg]
+    if concurrency is not None:
+        command += ['--concurrency', str(concurrency)]
+    elif limits is not None:
+        command += ['--concurrency', str(limits['concurrency'])]
+    if limit is not None:
+        command += ['--limit-cases', str(limit)]
+    if resolved_agent is not None:
+        command += ['--agent', str(resolved_agent)]
+    if adapter_spec is not None:
+        command += ['--adapter', adapter_spec]
+    if root != CONFIRMATIONS:
+        command += ['--root', str(root)]
+
+    proc_env = dict(os.environ if env is None else env)
+    result = subprocess.run(command, cwd=cwd, env=proc_env, capture_output=True, text=True, check=False)
+    if result.returncode:
+        err = result.stderr.strip() or f'loop.confirm exited {result.returncode}'
+        if 'held-out-worn' in err or 'held_out_worn' in err or FRESH_CASES_ISSUE in err:
+            raise HeldOutWornError(err)
+        raise RuntimeError(err)
+
+    stdout_word = result.stdout.strip()
+    if stdout_word not in WORDS:
+        raise ValueError(f'loop.confirm must print one word from {WORDS}, got {stdout_word!r}')
+    if limit is None:
+        stored = verdict(cand_arg, root=root)
+        if stored is None:
+            raise RuntimeError('loop.confirm exited 0 and wrote no verdict')
+        if stored != stdout_word:
+            raise RuntimeError(f'loop.confirm stdout {stdout_word!r} disagrees with verdict.json {stored!r}')
+    return stdout_word  # type: ignore[return-value]
+
+
 @contextmanager
-def _quiet(log: Path):
+def _quiet(log: Path) -> Iterator[None]:
     """Send this process's output, and every command's it runs, to ``log``."""
     log.parent.mkdir(parents=True, exist_ok=True)
     sys.stdout.flush()
     sys.stderr.flush()
     saved = os.dup(1), os.dup(2)
-    with open(log, 'a', buffering=1) as file, redirect_stdout(file), redirect_stderr(file):
+    with open(log, 'a', buffering=1, encoding='utf-8') as file, redirect_stdout(file), redirect_stderr(file):
         os.dup2(file.fileno(), 1)
         os.dup2(file.fileno(), 2)
         try:
@@ -282,19 +468,37 @@ def _quiet(log: Path):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--baseline', required=True, help="'pinned', or a Daydream commit built as a candidate")
-    parser.add_argument('--candidate', required=True, help='The Daydream commit to confirm, built as a candidate')
-    parser.add_argument('--limit-cases', type=int, metavar='N',
-                        help='A pilot to check the command only: the first N cases of each held-out set, '
-                             'under confirmations/pilots/, kept out of the use count')
-    parser.add_argument('--concurrency', type=int, help="Harbor's -n; defaults to the loop setting")
+    parser.add_argument('--baseline', required=True, help='Baseline build identifier or commit')
+    parser.add_argument('--candidate', required=True, help='Candidate build identifier or commit to confirm')
+    parser.add_argument(
+        '--limit-cases',
+        type=int,
+        metavar='N',
+        help='A pilot to check the command only: the first N cases of each held-out set, '
+             'under confirmations/pilots/, kept out of the use count',
+    )
+    parser.add_argument('--concurrency', type=int, help="Runner's concurrency; defaults to the agent setting")
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
+    parser.add_argument(
+        '--adapter',
+        default=None,
+        help='Optional adapter module or module:attr specification (defaults to adapters.<agent>.confirm)',
+    )
+    parser.add_argument('--root', type=Path, default=CONFIRMATIONS, help='Confirmations storage directory')
     arguments = parser.parse_args(argv)
     try:
         limits = settings.load() if arguments.agent is None else settings.load(arguments.agent)
-        with _quiet(home(arguments.candidate, arguments.limit_cases) / 'confirm.log'):
-            word = confirm(arguments.baseline, arguments.candidate, limits=limits, limit=arguments.limit_cases,
-                           concurrency=arguments.concurrency)
+        adapter = _resolve_adapter(arguments.adapter, limits.name)
+        with _quiet(home(arguments.candidate, arguments.limit_cases, root=arguments.root) / 'confirm.log'):
+            word = confirm(
+                arguments.baseline,
+                arguments.candidate,
+                limits=limits,
+                limit=arguments.limit_cases,
+                concurrency=arguments.concurrency,
+                root=arguments.root,
+                adapter=adapter,
+            )
     except (OSError, LookupError, ValueError, RuntimeError) as error:
         # No verdict and nothing counted; the message names no held-out score.
         print(error, file=sys.stderr)
@@ -304,4 +508,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == '__main__':
+    sys.modules.setdefault('loop.confirm', sys.modules[__name__])
     sys.exit(main())
