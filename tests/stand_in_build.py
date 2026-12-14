@@ -2,13 +2,13 @@
 import hashlib
 import zipfile
 
-from benchmarks.daydream.build import WHEELS
+from benchmarks.daydream.build import ATIF_PACKAGE, WHEEL_KEYS
 
 
-def stand_in_wheels(folder, version, summary=''):
-    """Stand-in ``daydream`` and ``daydream-atif`` wheels in ``folder``, as the build identity keys name them."""
+def stand_in_wheels(folder, version, summary='', core_package='daydream-review'):
+    """Stand-in core and ``daydream-atif`` wheels in ``folder``, as the build identity keys name them."""
     identity = {}
-    for package, (name, digest) in WHEELS.items():
+    for package, (name, digest) in zip((core_package, ATIF_PACKAGE), WHEEL_KEYS, strict=True):
         stem = package.replace('-', '_')
         wheel = folder / f'{stem}-{version}-py3-none-any.whl'
         with zipfile.ZipFile(wheel, 'w') as archive:

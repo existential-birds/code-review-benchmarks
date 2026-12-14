@@ -33,7 +33,7 @@ class DaydreamAgent(BaseInstalledAgent):
         return 'daydream'
 
     def get_version_command(self) -> str:
-        return "python -I -c \"import importlib.metadata as m; print(m.version('daydream'))\""
+        return 'python -I -c "import daydream; print(daydream.__version__)"'
 
     def _require_shared_logs(self, environment) -> None:
         if not environment.is_path_mounted('/logs/agent', self.logs_dir):
