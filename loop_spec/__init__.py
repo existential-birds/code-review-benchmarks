@@ -1,0 +1,73 @@
+"""Standalone typed graph-specification format, linear-time validator, and structural diff."""
+from __future__ import annotations
+
+from loop_spec.diff import (
+    CoordinationChange,
+    EdgeRewire,
+    RoleModelChange,
+    RolePromptChange,
+    RoleToolChange,
+    SpecDiff,
+    diff_specs,
+)
+from loop_spec.schema import (
+    SCHEMA_VERSION,
+    SCHEMAS_DIR,
+    EdgeSpec,
+    FanOut,
+    GraphSpec,
+    NodeSpec,
+    SpecFormatError,
+    load_schema,
+    load_spec,
+    parse_spec,
+)
+from loop_spec.templates import TEMPLATE_VAR_PATTERN, extract_template_variables
+from loop_spec.validator import (
+    RULE_DUPLICATE_ROLE,
+    RULE_INVALID_FAN_OUT,
+    RULE_INVALID_GUARD,
+    RULE_UNKNOWN_EDGE_ENDPOINT,
+    RULE_UNKNOWN_SOURCE,
+    RULE_UNKNOWN_TOOL,
+    RULE_UNREACHABLE_NODE,
+    RULE_UNREFERENCED_EDGE_OUTPUT,
+    RULE_UNRESOLVED_VARIABLE,
+    SpecRefusal,
+    ValidationReport,
+    validate_spec,
+)
+
+__all__ = [
+    'CoordinationChange',
+    'EdgeRewire',
+    'EdgeSpec',
+    'FanOut',
+    'GraphSpec',
+    'NodeSpec',
+    'RULE_DUPLICATE_ROLE',
+    'RULE_INVALID_FAN_OUT',
+    'RULE_INVALID_GUARD',
+    'RULE_UNKNOWN_EDGE_ENDPOINT',
+    'RULE_UNKNOWN_SOURCE',
+    'RULE_UNKNOWN_TOOL',
+    'RULE_UNREACHABLE_NODE',
+    'RULE_UNREFERENCED_EDGE_OUTPUT',
+    'RULE_UNRESOLVED_VARIABLE',
+    'SCHEMA_VERSION',
+    'SCHEMAS_DIR',
+    'SpecDiff',
+    'SpecFormatError',
+    'SpecRefusal',
+    'TEMPLATE_VAR_PATTERN',
+    'ValidationReport',
+    'RoleModelChange',
+    'RolePromptChange',
+    'RoleToolChange',
+    'diff_specs',
+    'extract_template_variables',
+    'load_schema',
+    'load_spec',
+    'parse_spec',
+    'validate_spec',
+]
