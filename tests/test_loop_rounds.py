@@ -15,8 +15,9 @@ from harbor.models.trial.config import TaskConfig, TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
+from adapters.review import slots as review_slots
 from benchmarks.reviewbench import convert
-from loop import rounds, settings, slots
+from loop import rounds, settings
 from test_reviewbench import exported_task
 
 BUILD = 'p' * 40
@@ -73,9 +74,9 @@ def test_summary_scores_each_round_pools_its_trials_and_keeps_every_cases_counts
     write_job(tmp_path / 'jobs/r2', catalog, {'case-a': second, 'case-b': None})
     summary = rounds.summarise(catalog, ['r1', 'r2'])
     assert summary['side'] == BUILD
-    # A catalog from before slots (#81) records no reviewer: it ran Daydream's defaults on Codex.
+    # A catalog from before slots (#81) records no reviewer.
     assert summary['catalog_identity'] == {'reviewbench_revision': 'r', 'split': 'dev', 'judge': 'j',
-                                           'daydream': {'version': 'v'}, 'reviewer': dict(slots.LEGACY_REVIEWER)}
+                                           'daydream': {'version': 'v'}, 'reviewer': None}
     one, two = summary['rounds']
     # Round 1 pools both cases' counts: 3 of 6 matched are true, 3 of 10 golden covered, 4 of 10 sent valid.
     assert (one['grounded_precision'], one['grounded_recall'], one['grounded_f1']) == pytest.approx((.5, .3, .375))
@@ -125,13 +126,14 @@ def workspace(tmp_path, monkeypatch, pinned_wheel):
 
 def test_a_case_outside_the_dev_split_is_refused(workspace, monkeypatch):
     (workspace / 'held-out.txt').write_text('case-a\ncase-t\n')
+    loaded = settings.load()
     with pytest.raises(ValueError, match=r"Unknown ReviewBench task names in the dev set: \['case-t'\]"):
-        rounds.run('pinned', workspace / 'held-out.txt', 1, 'refused', upstream=workspace)
+        rounds.run('pinned', workspace / 'held-out.txt', 1, 'refused', loaded=loaded, upstream=workspace)
     assert not (workspace / 'artifacts/loop/refused/summary.json').exists()
     # Without the login folders every trial would fail at once, so nothing starts.
     monkeypatch.delenv('JUDGE_PI_AUTH_DIR')
     with pytest.raises(ValueError, match='Set JUDGE_PI_AUTH_DIR'):
-        rounds.run('pinned', workspace / 'cases.txt', 1, 'no-login', upstream=workspace)
+        rounds.run('pinned', workspace / 'cases.txt', 1, 'no-login', loaded=loaded, upstream=workspace)
     assert not (workspace / 'artifacts/loop/no-login').exists()
 
 
@@ -152,21 +154,23 @@ def test_rerun_skips_finished_rounds_and_never_reopens_an_unfinished_or_failed_j
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=harbor))
     summary = workspace / 'artifacts/loop/base/summary.json'
     cases = workspace / 'cases.txt'
+    loaded = settings.load()
 
     for planned, rounds_asked, error in ((['finish', 'die'], 2, 'Round 2 abandoned'), (['finish'], 2, None),
                                          (['crash'], 3, KeyboardInterrupt), (['fail'], 3, 'Round 3 failed'),
                                          (['finish-then-crash'], 4, KeyboardInterrupt), (['finish'], 4, None)):
         outcomes[:] = planned
         if error is None:
-            state = rounds.run('pinned', cases, rounds_asked, 'base', concurrency=2)
+            state = rounds.run('pinned', cases, rounds_asked, 'base', loaded=loaded, concurrency=2)
         elif error is KeyboardInterrupt:
             with pytest.raises(KeyboardInterrupt):
-                rounds.run('pinned', cases, rounds_asked, 'base')
+                rounds.run('pinned', cases, rounds_asked, 'base', loaded=loaded)
         else:
             with pytest.raises(RuntimeError, match=error):
-                rounds.run('pinned', cases, rounds_asked, 'base')
+                rounds.run('pinned', cases, rounds_asked, 'base', loaded=loaded)
         assert not outcomes
-    assert rounds.run('pinned', cases, 4, 'base') == state and rounds.run('pinned', cases, 2, 'base') == state
+    assert rounds.run('pinned', cases, 4, 'base', loaded=loaded) == state
+    assert rounds.run('pinned', cases, 2, 'base', loaded=loaded) == state
 
     # The job that finished before its command was killed counts; the dead, crashed and failed ones never rerun.
     assert [(entry['job'][5:], entry['state']) for entry in json.loads(summary.read_text())['jobs']] == [
@@ -177,27 +181,28 @@ def test_rerun_skips_finished_rounds_and_never_reopens_an_unfinished_or_failed_j
     assert [entry['job'] for entry in state['rounds']] == [
         'base-round-1-attempt-1', 'base-round-2-attempt-2', 'base-round-3-attempt-3', 'base-round-4-attempt-1']
     with pytest.raises(ValueError, match='already scored'):
-        rounds.run('pinned', cases, 3, 'base', limit=1)
+        rounds.run('pinned', cases, 3, 'base', loaded=loaded, limit=1)
 
 
 def test_a_pilot_scores_only_its_first_cases_and_one_name_runs_once(workspace, monkeypatch):
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda command, check: write_job(
         Path('jobs') / command[command.index('--job-name') + 1], Path(command[command.index('-p') + 1]),
         {'case-a': SCORED['case-a']})))
-    state = rounds.run('pinned', workspace / 'cases.txt', 1, 'pilot', limit=1)
+    loaded = settings.load()
+    state = rounds.run('pinned', workspace / 'cases.txt', 1, 'pilot', loaded=loaded, limit=1)
     assert json.loads((workspace / 'artifacts/loop/pilot/catalog/catalog.json').read_text())['tasks'] == ['case-a']
     assert list(state['cases']) == ['case-a'] and state['rounds'][0]['evaluated'] == 1
     with open(workspace / 'artifacts/loop/pilot/lock') as held:
         rounds.fcntl.flock(held, rounds.fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match='Another loop.rounds is scoring pilot'):
-            rounds.run('pinned', workspace / 'cases.txt', 2, 'pilot', limit=1)
+            rounds.run('pinned', workspace / 'cases.txt', 2, 'pilot', loaded=loaded, limit=1)
     # A job folder already there, from an earlier summary that was lost, is never reopened.
     (workspace / 'jobs/pilot-round-2-attempt-1').mkdir()
     with pytest.raises(FileExistsError, match='Refusing to reopen'):
-        rounds.run('pinned', workspace / 'cases.txt', 2, 'pilot', limit=1)
+        rounds.run('pinned', workspace / 'cases.txt', 2, 'pilot', loaded=loaded, limit=1)
     for bad in ({'rounds': 0}, {'limit': 0}, {'concurrency': 0}):
         with pytest.raises(ValueError, match='must be positive'):
-            rounds.run('pinned', workspace / 'cases.txt', bad.get('rounds', 1), 'other',
+            rounds.run('pinned', workspace / 'cases.txt', bad.get('rounds', 1), 'other', loaded=loaded,
                        limit=bad.get('limit'), concurrency=bad.get('concurrency'))
 
 
@@ -266,13 +271,15 @@ def test_aacr_rounds_give_a_summary_of_the_same_shape_from_aacrs_report(aacr_wor
 def test_aacr_rounds_refuse_a_held_out_case_and_a_failed_conversion_leaves_no_catalog(aacr_workspace, monkeypatch):
     from benchmarks.aacr import convert as aacr_convert
     from test_aacr_report import write_job as write_aacr_job
+    loaded = settings.load()
     # Every catalog is dev: a held-out case is refused before anything is written, and nothing asks for another split.
     (aacr_workspace / 'held-out.txt').write_text('owner-project-1\nowner-project-3\n')
     with pytest.raises(ValueError, match=r"Unknown AACR task names in the dev set: \['owner-project-3'\]"):
-        rounds.run('pinned', aacr_workspace / 'held-out.txt', 1, 'refused', benchmark='aacr')
+        rounds.run('pinned', aacr_workspace / 'held-out.txt', 1, 'refused', loaded=loaded, benchmark='aacr')
     assert not (aacr_workspace / 'artifacts/loop/refused/catalog').exists()
     with pytest.raises(TypeError):
-        rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'held-out', benchmark='aacr', split='holdout')
+        rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'held-out', loaded=loaded,
+                   benchmark='aacr', split='holdout')
     monkeypatch.setattr(sys, 'argv', ['loop.rounds', '--benchmark', 'aacr', '--split', 'holdout', '--build',
                                       'pinned', '--cases', 'aacr-cases.txt', '--rounds', '1', '--name', 'cli'])
     with pytest.raises(SystemExit):
@@ -288,14 +295,14 @@ def test_aacr_rounds_refuse_a_held_out_case_and_a_failed_conversion_leaves_no_ca
     cases = aacr_workspace / 'aacr-cases.txt'
     with pytest.raises(ValueError, match=r"failed to convert: \{'owner-project-2': 'RuntimeError: commit unavailable'"
                                          r"\}\. Drop them from the case list"):
-        rounds.run('pinned', cases, 1, 'gone', benchmark='aacr')
+        rounds.run('pinned', cases, 1, 'gone', loaded=loaded, benchmark='aacr')
     assert not (aacr_workspace / 'artifacts/loop/gone/catalog').exists()
     assert not (aacr_workspace / 'artifacts/loop/gone/summary.json').exists()
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda command, check: write_aacr_job(
         Path('jobs') / argument(command, '--job-name'), Path(argument(command, '-p')),
         {'owner-project-1': (3, 1, 1, 1)}, BUILD)))
     cases.write_text('owner-project-1\n')
-    state = rounds.run('pinned', cases, 1, 'gone', benchmark='aacr')
+    state = rounds.run('pinned', cases, 1, 'gone', loaded=loaded, benchmark='aacr')
     assert state['rounds'][0]['evaluated'] == 1 and list(state['cases']) == ['owner-project-1']
 
 
@@ -304,11 +311,12 @@ def test_a_reviewbench_summary_from_before_aacr_rounds_still_resumes(workspace, 
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda command, check: calls.append(command)
                                                               or write_job(Path('jobs') / argument(command, '--job-name'),
                                                                            Path(argument(command, '-p')), SCORED)))
-    first = rounds.run('pinned', workspace / 'cases.txt', 1, 'noise', concurrency=2)
+    loaded = settings.load()
+    first = rounds.run('pinned', workspace / 'cases.txt', 1, 'noise', loaded=loaded, concurrency=2)
     assert first['request'] == {'build': 'pinned', 'cases': ['case-a', 'case-b']}
     assert calls[0][1:] == ['run', '-c', 'experiments/reviewbench.yaml', '-p', 'artifacts/loop/noise/catalog',
                             '-o', 'jobs', '-k', '1', '-r', '1', '-n', '2', '--job-name', 'noise-round-1-attempt-1']
-    resumed = rounds.run('pinned', workspace / 'cases.txt', 2, 'noise', concurrency=2)
+    resumed = rounds.run('pinned', workspace / 'cases.txt', 2, 'noise', loaded=loaded, concurrency=2)
     assert len(calls) == 2 and [entry['round'] for entry in resumed['rounds']] == [1, 2]
 
 
@@ -320,8 +328,9 @@ def test_the_oracle_records_no_build_and_counts_unscored_trials_as_failed(worksp
                   {'case-a': SCORED['case-a'], 'case-b': None if len(configs) == 2 else SCORED['case-b']},
                   record=False)
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=harbor))
+    loaded = settings.load()
     with pytest.raises(RuntimeError, match='Round 2 failed'):
-        rounds.run('oracle', workspace / 'cases.txt', 2, 'oracle')
+        rounds.run('oracle', workspace / 'cases.txt', 2, 'oracle', loaded=loaded)
     assert configs == [str(rounds.ORACLE_CONFIG)] * 2
     state = rounds.summarise(workspace / 'artifacts/loop/oracle/catalog',
                              ['oracle-round-1-attempt-1', 'oracle-round-2-attempt-1'], oracle=True)
@@ -352,15 +361,14 @@ def test_aacr_rounds_check_the_build_before_converting_any_case(aacr_workspace, 
     monkeypatch.setattr(rounds.build, 'built_wheels', missing)
     monkeypatch.setattr(aacr_convert, 'write_task', lambda *arguments: pytest.fail('converted before the check'))
     with pytest.raises(FileNotFoundError, match='make setup'):
-        rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'unbuilt', benchmark='aacr')
+        rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'unbuilt', loaded=settings.load(), benchmark='aacr')
 
 
 def test_a_name_scored_under_another_reviewer_slot_is_not_resumed(workspace, monkeypatch):
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda command, check: None))
     with pytest.raises(RuntimeError, match='Round 1 abandoned'):
-        rounds.run('pinned', workspace / 'cases.txt', 1, 'switched', upstream=workspace)
-    codex = dict(slots.LEGACY_REVIEWER)
-    real_load = settings.load
-    monkeypatch.setattr(settings, 'load', lambda *args, **kwargs: real_load(*args, **{'reviewer': codex, **kwargs}))
+        rounds.run('pinned', workspace / 'cases.txt', 1, 'switched', loaded=settings.load(), upstream=workspace)
+    codex = dict(review_slots.LEGACY_REVIEWER)
     with pytest.raises(ValueError, match="switched was scored under the reviewer slot .*'pi'.* choose a new name"):
-        rounds.run('pinned', workspace / 'cases.txt', 1, 'switched', upstream=workspace)
+        rounds.run('pinned', workspace / 'cases.txt', 1, 'switched', loaded=settings.load(reviewer=codex),
+                   upstream=workspace)

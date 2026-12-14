@@ -12,8 +12,8 @@ from harbor.agents.capabilities import AgentCapabilities
 from harbor.agents.installed.base import BaseInstalledAgent
 from harbor.agents.options import Cli, InstalledAgentOptions
 
+from adapters.review import slots
 from benchmarks.daydream.build import BUILD, CASE_DIR, CODEX_LOGIN_DIR
-from loop import slots
 
 
 class DaydreamOptions(InstalledAgentOptions):

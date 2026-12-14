@@ -440,9 +440,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--baseline', required=True, help='The Daydream commit to change')
     parser.add_argument('--evidence', required=True, type=Path, help='The evidence pack from python -m loop.evidence')
     parser.add_argument('--timeout', type=float, default=TIMEOUT_SECONDS, help='Seconds each proposer attempt may run')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
-        result = propose(arguments.run, arguments.baseline, arguments.evidence, settings.load(),
+        loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+        result = propose(arguments.run, arguments.baseline, arguments.evidence, loaded,
                          root=ROOT, url=CLONE_URL, timeout=arguments.timeout)
     except Exception as error:
         print(json.dumps(dict(error=f'{type(error).__name__}: {error}'), indent=2))

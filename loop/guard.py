@@ -100,12 +100,16 @@ def _stdout_to_stderr():
         os.close(saved)
 
 
-def benchmark_names(reviewbench_source: Path = REVIEWBENCH, aacr_source: Path = AACR) -> set[str]:
+def benchmark_names(
+    reviewbench_source: Path = REVIEWBENCH,
+    aacr_source: Path = AACR,
+    *,
+    loaded: settings.Settings,
+) -> set[str]:
     """Every review case's task name and its repository's owner/name, from both pinned sources."""
     source = Path(reviewbench_source).resolve()
     reviewbench.check_source(source)
     # The names don't depend on the slots; the exporter needs some to write its tasks.
-    loaded = settings.load()
     names = set()
     with tempfile.TemporaryDirectory(prefix='loop-guard-') as temporary, _stdout_to_stderr():
         reviewbench.export(source, Path(temporary) / 'full', 'full', loaded['reviewer'], loaded['judge'])
@@ -320,10 +324,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('commit', help="The proposer's commit")
     parser.add_argument('--reviewbench', type=Path, default=REVIEWBENCH, help='Clean checkout of the pinned ReviewBench')
     parser.add_argument('--aacr', type=Path, default=AACR, help='Clean checkout of the pinned AACR-Bench')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
-        names = benchmark_names(arguments.reviewbench, arguments.aacr)
-        result = check(arguments.worktree, arguments.base, arguments.commit, settings.load(), names)
+        loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+        names = benchmark_names(arguments.reviewbench, arguments.aacr, loaded=loaded)
+        result = check(arguments.worktree, arguments.base, arguments.commit, loaded, names)
     except (OSError, RuntimeError, ValueError) as error:
         # Not a refusal of the change: the guard couldn't check it. The ledger still gets JSON.
         print(json.dumps(dict(accepted=False, error=str(error)), indent=2))

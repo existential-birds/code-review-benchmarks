@@ -133,7 +133,7 @@ def _build(commit: str) -> tuple[str, str]:
     return commit, str(path)
 
 
-def _first_cases(benchmark: str, limit: int, upstream: Path) -> list[str]:
+def _first_cases(benchmark: str, limit: int, upstream: Path, loaded: settings.Settings) -> list[str]:
     """A pilot's cases: the first ``limit`` names of the held-out set, in name order."""
     if benchmark == 'aacr':
         names = [line for line in aacr_convert.HOLDOUT.read_text().splitlines() if line and not line.startswith('#')]
@@ -141,7 +141,6 @@ def _first_cases(benchmark: str, limit: int, upstream: Path) -> list[str]:
         upstream = Path(upstream).resolve()
         convert.check_source(upstream)
         # The names don't depend on the slots; the exporter needs some to write its tasks.
-        loaded = settings.load()
         with tempfile.TemporaryDirectory(prefix='loop-confirm-') as temporary:
             convert.export(upstream, Path(temporary) / 'test', 'test', loaded['reviewer'], loaded['judge'])
             names = [path.name for path in (Path(temporary) / 'test').iterdir() if path.is_dir()]
@@ -204,11 +203,11 @@ def rule(comparisons: dict) -> str:
     return 'not-confirmed'
 
 
-def confirm(baseline: str, candidate: str, *, limit: int | None = None, concurrency: int | None = None,
-            upstreams: dict[str, Path] | None = None, root: Path = CONFIRMATIONS) -> str:
+def confirm(baseline: str, candidate: str, *, limits: settings.Settings, limit: int | None = None,
+            concurrency: int | None = None, upstreams: dict[str, Path] | None = None,
+            root: Path = CONFIRMATIONS) -> str:
     """Score both builds on every held-out set, write the result and the verdict, and return the word."""
     here = home(candidate, limit, root)
-    limits = settings.load()
     planned = limits['holdout_rounds']
     if limits['holdout_rule'] != RULE:
         raise ValueError(f'loop.confirm applies holdout_rule {RULE!r}, not {limits["holdout_rule"]!r}')
@@ -240,14 +239,14 @@ def confirm(baseline: str, candidate: str, *, limit: int | None = None, concurre
         comparisons = {}
         for benchmark, split in HELD_OUT.items():
             upstream = (upstreams or {}).get(benchmark, rounds.BENCHMARKS[benchmark].upstream)
-            cases = None if limit is None else _first_cases(benchmark, limit, upstream)
+            cases = None if limit is None else _first_cases(benchmark, limit, upstream, limits)
             summaries = {}
             for side, commit, build_arg, folder in (
                     ('baseline', base_commit, base_build, here.parent / 'baselines' / base_commit / benchmark),
                     ('candidate', candidate, candidate_build, here / benchmark)):
                 summaries[side] = rounds.score(build_arg, cases, planned, folder, f'{side}-{benchmark}',
                                                benchmark=benchmark, split=split, jobs_dir=folder / 'jobs',
-                                               concurrency=concurrency, upstream=upstream)
+                                               loaded=limits, concurrency=concurrency, upstream=upstream)
                 if summaries[side]['side'] != commit:
                     raise ValueError(f'The {side} {benchmark} rounds in {folder} ran {summaries[side]["side"]}, '
                                      f'not {commit}')
@@ -289,10 +288,12 @@ def main(argv: list[str] | None = None) -> int:
                         help='A pilot to check the command only: the first N cases of each held-out set, '
                              'under confirmations/pilots/, kept out of the use count')
     parser.add_argument('--concurrency', type=int, help="Harbor's -n; defaults to the loop setting")
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
+        limits = settings.load() if arguments.agent is None else settings.load(arguments.agent)
         with _quiet(home(arguments.candidate, arguments.limit_cases) / 'confirm.log'):
-            word = confirm(arguments.baseline, arguments.candidate, limit=arguments.limit_cases,
+            word = confirm(arguments.baseline, arguments.candidate, limits=limits, limit=arguments.limit_cases,
                            concurrency=arguments.concurrency)
     except (OSError, LookupError, ValueError, RuntimeError) as error:
         # No verdict and nothing counted; the message names no held-out score.

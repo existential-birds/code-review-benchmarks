@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Generalize agent settings loading (`loop.settings`, `loop.slots`) to validate declared `AgentSettings` (`primary_metric`, `guards` with separate cost and wall-time ratios, comparable/non-comparable `slots`, `budgets` including `trial_max_wall_seconds`, `splits`, `stage_names`, `harness`) once at CLI entry points via `--agent`, refuse `--set` overrides on held-out rule keys, pass settings down through `loop.rounds`, `loop.confirm`, `loop.guard`, `loop.sets`, and `loop.land`, move review settings and Daydream/Pi backend slot checks to `adapters/review/agent.toml` and `adapters/review/slots.py`, decouple `benchmarks/*` from `loop.settings` and `loop.slots`, and remove the unread `climb_benchmark` and `aacr_in_climb` settings ([existential-birds/daydream-cloud#768](https://github.com/existential-birds/daydream-cloud/issues/768)).
 - Pin Daydream [`0.52.0`](https://github.com/existential-birds/daydream/releases/tag/v0.52.0) (`5298503`)
   in `benchmarks/daydream/build.json`, from `0.43.0` at `b4b803a`, with the Pi CLI it requires
   (`1.10.0`, from `1.6.0`) and the same Codex CLI (`0.171.0`). The reviewer image also installs the

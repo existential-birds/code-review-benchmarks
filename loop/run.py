@@ -111,7 +111,7 @@ def spend(cost: dict) -> float:
     leaves out."""
     return cost.get('cost_usd_equiv', 0) + cost.get('baseline_check', {}).get('cost_usd_equiv', 0)
 
-def prereqs() -> None:
+def prereqs(loaded: settings.Settings) -> None:
     """Docker and the configured logins or keys, as ``make prereqs`` checks them, and the login folders the rounds mount."""
     # The Makefile's defaults, which loop.rounds needs set.
     os.environ.setdefault('REVIEWER_CODEX_AUTH_DIR', os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
@@ -120,7 +120,7 @@ def prereqs() -> None:
                             check=False)
     if result.returncode:
         raise RuntimeError(f'make prereqs failed: {(result.stdout + result.stderr).strip()}')
-    rounds.check_logins()
+    rounds.check_logins(loaded['reviewer'])
 
 
 def repository() -> str:
@@ -134,7 +134,8 @@ def canary_round(name: str, loaded: settings.Settings) -> dict:
     """``python -m loop.canary --name <name>``'s result: one oracle round of the canary cases."""
     try:
         block = canary.canary_block(canary.NOISE)
-        return canary.compare(block, rounds.run('oracle', canary.CASES, 1, name, concurrency=loaded['concurrency']))
+        return canary.compare(block, rounds.run('oracle', canary.CASES, 1, name, loaded=loaded,
+                                                concurrency=loaded['concurrency']))
     except canary.NoReference as error:
         return dict(verdict='no-reference', error=str(error))
     except (ValueError, RuntimeError, OSError) as error:
@@ -152,9 +153,11 @@ def confirm(baseline: str, candidate: str, loaded: settings.Settings) -> tuple[s
         # A verdict given before a crash, not yet in the ledger, is read rather than refused again.
         word = confirmation.verdict(candidate, root=folder)
         if word is None:
-            result = subprocess.run(
-                [sys.executable, '-m', 'loop.confirm', '--baseline', baseline, '--candidate', candidate,
-                 '--concurrency', str(loaded['concurrency'])], cwd=ROOT, capture_output=True, text=True, check=False)
+            command = [sys.executable, '-m', 'loop.confirm', '--baseline', baseline, '--candidate', candidate,
+                       '--concurrency', str(loaded['concurrency'])]
+            if loaded.path != settings.FILE:
+                command += ['--agent', str(loaded.path)]
+            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
             if result.returncode:
                 return None, result.stderr.strip() or f'loop.confirm exited {result.returncode}'
             word = confirmation.verdict(candidate, root=folder)
@@ -184,7 +187,7 @@ def land(run: str, n: int, loaded: settings.Settings) -> dict | None:
     """Land a winner with ``loop.land``: its draft pull request with ``auto_open_pr`` on, otherwise a dry run that
     writes its branch and body locally and pushes nothing. A landing that stops is reported, and the run goes on."""
     try:
-        return landing.land(run, n, dry_run=not loaded['auto_open_pr'], root=ROOT)
+        return landing.land(run, n, loaded=loaded, dry_run=not loaded['auto_open_pr'], root=ROOT)
     except (landing.Stop, OSError, LookupError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(f'#{n} is a winner, but loop.land stopped: {error}\nLand it by hand: '
               f'python -m loop.land --run {run} --iteration {n}', file=sys.stderr)
@@ -220,7 +223,7 @@ def _derived(loaded: settings.Settings) -> None:
 
 
 def effective(loaded: settings.Settings) -> dict:
-    return {name: loaded[name] for name in (*settings.SETTINGS, *settings.DERIVED)}
+    return loaded.effective()
 
 
 @contextmanager
@@ -263,7 +266,8 @@ def baseline(run: str, name: str | None, loaded: settings.Settings) -> Path:
         if not (why := _unusable(path, loaded)):
             return path
         print(f'Measuring the baseline again as {run}-baseline: {why}', file=sys.stderr)
-    rounds.run('pinned', sets.CLIMB, loaded['rounds'], f'{run}-baseline', concurrency=loaded['concurrency'])
+    rounds.run('pinned', sets.CLIMB, loaded['rounds'], f'{run}-baseline', loaded=loaded,
+               concurrency=loaded['concurrency'])
     return rounds.ARTIFACTS / f'{run}-baseline' / 'summary.json'
 
 
@@ -473,10 +477,9 @@ def report(entries: list[dict]) -> str:
     return '\n'.join(lines)
 
 
-def start(run: str, baseline_name: str | None, overrides: dict) -> int:
-    loaded = settings.load(**overrides)
+def start(run: str, baseline_name: str | None, loaded: settings.Settings) -> int:
     _derived(loaded)
-    prereqs()
+    prereqs(loaded)
     commit = repository()
     folder = ROOT / 'loop-runs' / run
     with lock(run):
@@ -495,23 +498,19 @@ def start(run: str, baseline_name: str | None, overrides: dict) -> int:
         summary = baseline(run, baseline_name, loaded)
         pin_gap(summary, loaded)
         ledger.append(folder, 'run-start', dict(
-            settings=effective(loaded), slots=dict(reviewer=loaded['reviewer'], judge=loaded['judge']),
+            settings=effective(loaded), slots=loaded.comparable_slots(),
             suite_commit=commit, judge=result['judge'], baseline_commit=build.BUILD['source_commit'],
             baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(), canary=result))
         return finish(run, loaded, resumed=False)
 
 
-def resume(run: str, overrides: dict) -> int:
+def resume(run: str, loaded: settings.Settings, overrides: dict, entries: list[dict]) -> int:
     folder = ROOT / 'loop-runs' / run
-    entries = ledger.read(folder)
-    if not entries:
-        raise ValueError(f'No ledger at {folder / "ledger.jsonl"}; start a run without --resume')
-    loaded = settings.load(**(entries[0]['settings'] | overrides))
-    configured = dict(reviewer=loaded['reviewer'], judge=loaded['judge'])
+    configured = loaded.comparable_slots()
     if 'slots' in entries[0] and slots.recorded_slots(entries[0]['slots']) != configured:
         raise ValueError(f"The run started under the slots {entries[0]['slots']}, not the configured {configured}")
     _derived(loaded)
-    prereqs()
+    prereqs(loaded)
     commit = repository()
     with lock(run):
         if commit != entries[0]['suite_commit']:
@@ -544,14 +543,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--baseline-name', help="A loop.rounds name holding the pinned build's climb-set rounds")
     parser.add_argument('--set', type=_setting, action='append', default=[], dest='overrides', metavar='KEY=VALUE',
                         help='Override a loop setting for this run; repeatable')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     if arguments.resume and arguments.baseline_name:
         parser.error('--baseline-name starts a run; a resumed run keeps its baseline')
     overrides = dict(arguments.overrides)
     try:
+        settings.reject_holdout_overrides(overrides)
         if arguments.resume:
-            return resume(arguments.resume, overrides)
-        return start(arguments.run or now().strftime('run-%Y%m%d-%H%M%S'), arguments.baseline_name, overrides)
+            folder = ROOT / 'loop-runs' / arguments.resume
+            entries = ledger.read(folder)
+            if not entries:
+                raise ValueError(f'No ledger at {folder / "ledger.jsonl"}; start a run without --resume')
+            combined = entries[0]['settings'] | overrides
+            loaded = (
+                settings.load(allow_holdout_overrides=True, **combined)
+                if arguments.agent is None
+                else settings.load(arguments.agent, allow_holdout_overrides=True, **combined)
+            )
+            return resume(arguments.resume, loaded, overrides, entries)
+        loaded = settings.load(**overrides) if arguments.agent is None else settings.load(arguments.agent, **overrides)
+        return start(arguments.run or now().strftime('run-%Y%m%d-%H%M%S'), arguments.baseline_name, loaded)
     except (OSError, LookupError, RuntimeError, ValueError) as error:
         print(error, file=sys.stderr)
         return 2

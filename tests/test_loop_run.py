@@ -52,7 +52,7 @@ def loop(tmp_path, monkeypatch):
                            confirmed=[], landed=[], root=tmp_path, clock=None,
                            real=dict(confirm=looprun.confirm, baseline=looprun.baseline))
 
-    def prereqs():
+    def prereqs(loaded=None):
         done.prereqs += 1
     monkeypatch.setattr(looprun, 'prereqs', prereqs)
     monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
@@ -96,7 +96,7 @@ def loop(tmp_path, monkeypatch):
             raise Killed
         return (planned, '') if planned in ledger.CONFIRMATIONS else (None, planned)
     monkeypatch.setattr(looprun, 'confirm', confirm)
-    monkeypatch.setattr(landing, 'land', lambda run, n, dry_run, root: done.landed.append((run, n, dry_run, root)))
+    monkeypatch.setattr(landing, 'land', lambda run, n, dry_run, root, **_: done.landed.append((run, n, dry_run, root)))
     monkeypatch.setattr(looprun, 'sleep', done.sleeps.append)
     real_now = looprun.now
     monkeypatch.setattr(looprun, 'now', lambda: done.clock or real_now())
@@ -168,7 +168,7 @@ def test_with_auto_open_pr_off_a_winner_is_landed_as_a_dry_run(loop):
 
 
 def test_a_landing_that_stops_is_reported_and_the_run_goes_on_to_its_stop(loop, monkeypatch, capsys):
-    def stopped(run, n, dry_run, root):
+    def stopped(run, n, dry_run, root, **_):
         raise landing.Stop('No signing key')
     monkeypatch.setattr(landing, 'land', stopped)
     assert loop.run('--run', 'run-a', iterations=['accepted'], confirms=['confirmed']) == 0
@@ -427,7 +427,7 @@ def test_confirmation_runs_as_its_own_process_and_only_its_word_is_read(loop, mo
     confirm, loaded = loop.real['confirm'], settings.load()
     assert confirm(PIN, 'a' * 40, loaded) == ('confirmed', '')
     assert calls == [([sys.executable, '-m', 'loop.confirm', '--baseline', PIN, '--candidate', 'a' * 40,
-                       '--concurrency', '2'], loop.root)]
+                       '--concurrency', '2', '--agent', str(loaded.path)], loop.root)]
     # A verdict already given is read, not asked for again.
     assert confirm(PIN, 'a' * 40, loaded) == ('confirmed', '') and len(calls) == 1
     assert confirm(PIN, 'b' * 40, loaded) == (None, WORN)
@@ -522,7 +522,7 @@ def test_a_young_baseline_is_used_and_an_old_or_unfit_one_measured_again(loop, s
                       ('other', 'is not the pinned build'), ('missing', 'there is no')):
         assert looprun.baseline('run-a', name, loaded) == Path('artifacts/loop/run-a-baseline/summary.json')
         assert why in capsys.readouterr().err
-    assert summaries.measured == [('pinned', sets.CLIMB, 2, 'run-a-baseline', dict(concurrency=2))] * 4
+    assert summaries.measured == [('pinned', sets.CLIMB, 2, 'run-a-baseline', dict(loaded=loaded, concurrency=2))] * 4
     # Without its jobs, a summary is as old as its file.
     (loop.root / 'jobs').rename(loop.root / 'gone')
     loop.clock = None
@@ -550,3 +550,55 @@ def test_a_canary_name_is_fresh_each_time_and_a_confirmation_limit_is_found_in_i
     assert not looprun.confirmation_limited('c' * 40, 'Round 1 failed (job-1)')
     (trial / 'daydream.stdout.log').write_text("error: You've hit your usage limit. Try again later.\n")
     assert looprun.confirmation_limited('c' * 40, 'Round 1 failed (job-1)')
+
+
+@pytest.mark.parametrize('override', [
+    'holdout_rounds=5',
+    'holdout_rule=other',
+    'holdout_max_uses=99',
+    'splits.holdout_rounds=5',
+    'splits.holdout_max_uses=99',
+])
+def test_set_refuses_held_out_rule_keys_on_start_and_resume(loop, capsys, override):
+    assert loop.run('--run', 'run-a', '--set', override) == 2
+    assert 'Refusing to override held-out rule setting' in capsys.readouterr().err
+    assert not (loop.root / 'loop-runs/run-a').exists()
+    assert loop.run('--run', 'run-a', '--set', 'run_max_iterations=0') == 0
+    assert loop.run('--resume', 'run-a', '--set', override) == 2
+    assert 'Refusing to override held-out rule setting' in capsys.readouterr().err
+
+
+def test_set_concurrency_and_trial_retries_reach_the_round_runner_and_agent_flag_loads_custom_toml(
+        tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(looprun, 'ROOT', tmp_path)
+    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'loop.lock')
+    custom = tmp_path / 'custom-agent.toml'
+    custom.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n'
+                      + ''.join(f'{k} = {v}\n' for k, v in DERIVED.items()) + MEASURED)
+    (tmp_path / 'cases.txt').write_text('case-a\n')
+    monkeypatch.setattr(sets, 'CLIMB', tmp_path / 'cases.txt')
+    seen_commands = []
+    monkeypatch.setattr(looprun, 'prereqs', lambda loaded: None)
+    monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
+    monkeypatch.setattr(looprun, 'canary_round', lambda name, loaded: STABLE)
+    monkeypatch.setattr(looprun, 'prune', lambda *args, **kwargs: None)
+    monkeypatch.setattr(looprun, 'pin_gap', lambda *args, **kwargs: None)
+    monkeypatch.setattr(rounds, 'check_logins', lambda *args, **kwargs: None)
+    monkeypatch.setattr(rounds, '_generate', lambda *args, **kwargs: (tmp_path / 'artifacts/loop/run-b-baseline/catalog').mkdir(
+        parents=True, exist_ok=True
+    ))
+    monkeypatch.setattr(rounds, 'outcome', lambda *args, **kwargs: 'finished')
+    monkeypatch.setattr(rounds, 'summarise', lambda *args, **kwargs: {'side': PIN, 'rounds': [{}, {}], 'scores': {}})
+    monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda cmd, check=False: seen_commands.append(cmd)))
+
+    assert looprun.main([
+        '--run', 'run-b', '--agent', str(custom),
+        '--set', 'concurrency=4', '--set', 'trial_retries=3', '--set', 'run_max_iterations=0',
+    ]) == 0
+    assert len(seen_commands) == 2
+    for cmd in seen_commands:
+        assert cmd[cmd.index('-n') + 1] == '4'
+        assert cmd[cmd.index('-r') + 1] == '3'
+    start = ledger.read(tmp_path / 'loop-runs/run-b')[0]
+    assert start['settings']['concurrency'] == 4 and start['settings']['trial_retries'] == 3

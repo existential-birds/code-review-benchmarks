@@ -30,7 +30,7 @@ import os
 from pathlib import Path
 import sys
 
-from loop import rounds, sets
+from loop import rounds, sets, settings
 
 NOISE = Path(__file__).with_name('noise.json')
 CASES = sets.CANARY
@@ -120,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--noise', type=Path, default=NOISE, help='Holds the canary reference (default loop/noise.json)')
     parser.add_argument('--record', action='store_true',
                         help='Make this round the reference, after a person decided the judge changed')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
         # Checked before a round runs, so a missing reference costs no judge time.
@@ -130,7 +131,8 @@ def main(argv: list[str] | None = None) -> int:
             if path.exists() and any(job.get('state') == 'finished'
                                      for job in json.loads(path.read_text()).get('jobs', [])):
                 raise ValueError(f'{arguments.name} was scored already; give the canary a new name')
-            summary = rounds.run('oracle', CASES, 1, arguments.name)
+            loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+            summary = rounds.run('oracle', CASES, 1, arguments.name, loaded=loaded)
         else:
             path, summary = arguments.summary, json.loads(arguments.summary.read_text())
         if arguments.record:

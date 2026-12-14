@@ -94,7 +94,7 @@ def baseline(run: Path, loaded: settings.Settings) -> dict:
     if not entries:
         raise ValueError(f'No ledger at {run / "ledger.jsonl"}; a run starts with its run-start entry')
     start = entries[0]
-    configured = dict(reviewer=loaded['reviewer'], judge=loaded['judge'])
+    configured = loaded.comparable_slots()
     if 'slots' in start and slots.recorded_slots(start['slots']) != configured:
         raise ValueError(f"The run started under the slots {start['slots']}, not the configured {configured}")
     found = [path for path in sorted(rounds.ARTIFACTS.glob('*/summary.json'))
@@ -106,7 +106,8 @@ def baseline(run: Path, loaded: settings.Settings) -> dict:
     if summary['request'] != dict(build='pinned', cases=sets.read(sets.CLIMB)) or summary.get(
             'side') != start['baseline_commit']:
         raise ValueError(f"{found[0]} is not the pinned build {start['baseline_commit']} on {sets.CLIMB}")
-    slots.check_measured(summary['catalog_identity'], loaded['reviewer'], loaded['judge'], f'The baseline {found[0]}')
+    slots.check_comparable(summary['catalog_identity'], configured, f'The baseline {found[0]}',
+                           judge_role=loaded.judge_slot)
     if len(summary.get('rounds', [])) != loaded['rounds']:
         raise ValueError(f'{found[0]} has {len(summary.get("rounds", []))} rounds, not the {loaded["rounds"]} planned')
     loaded.accept_threshold()
@@ -158,7 +159,7 @@ def _score(stage: str, against: Path, build_file: Path, side: str, cases: Path, 
     base = json.loads(against.read_text())
     for done in range(1, loaded['rounds'] + 1):
         try:
-            state = rounds.run(str(build_file), cases, done, name, concurrency=loaded['concurrency'])
+            state = rounds.run(str(build_file), cases, done, name, loaded=loaded, concurrency=loaded['concurrency'])
         finally:
             # Counted even when the round stopped: the rounds before it were spent.
             work['rounds'][name] = _scored(name)
@@ -189,7 +190,7 @@ def baseline_check(base: dict, loaded: settings.Settings, work: dict) -> Path:
     before = {entry['job'] for entry in _scored(name)}
     started = time.monotonic()
     try:
-        state = rounds.run('pinned', sets.CHECK, loaded['rounds'], name, concurrency=loaded['concurrency'])
+        state = rounds.run('pinned', sets.CHECK, loaded['rounds'], name, loaded=loaded, concurrency=loaded['concurrency'])
     finally:
         work['baseline_rounds'] = [entry for entry in _scored(name) if entry['job'] not in before]
         work['baseline_seconds'] += time.monotonic() - started
@@ -264,7 +265,7 @@ def _propose(run: str, base: dict, loaded: settings.Settings, root: Path, work: 
 def _build(run: str, loaded: settings.Settings, root: Path, work: dict) -> None:
     candidate = work['fields']['candidate']
     work['fields']['gate'] = gate = guard.check(Path(work['worktree']), candidate['baseline'], candidate['commit'],
-                                                loaded, guard.benchmark_names())
+                                                loaded, guard.benchmark_names(loaded=loaded))
     if not gate['accepted']:
         raise Invalid(*(f'The guard refused it: {refusal["check"]}: {refusal["detail"]}'
                         for refusal in gate['refusals']))
@@ -298,7 +299,7 @@ def iterate(run: str, loaded: settings.Settings, *, root: Path = ROOT) -> dict:
     """Run one iteration of the run and return its ledger entry."""
     folder = root / 'loop-runs' / run
     base = baseline(folder, loaded)
-    rounds.check_logins()
+    rounds.check_logins(loaded['reviewer'])
     work = dict(fields=dict(iteration=base['iteration'], proposer=loaded['proposer']), patch=None, worktree=None, rounds={}, attempts=0,
                 started=time.monotonic(), baseline_rounds=[], baseline_seconds=0.0)
     work.update(unfinished(run, base['iteration'], root) or {})
@@ -338,6 +339,7 @@ def iterate(run: str, loaded: settings.Settings, *, root: Path = ROOT) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--run', required=True, type=ledger._run_name, help='The run, a folder name under loop-runs/')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
 
     def interrupt(number, frame):
@@ -346,7 +348,8 @@ def main(argv: list[str] | None = None) -> int:
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupt)
     try:
-        entry = iterate(arguments.run, settings.load(), root=ROOT)
+        loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+        entry = iterate(arguments.run, loaded, root=ROOT)
     except (OSError, LookupError, RuntimeError, ValueError) as error:
         print(json.dumps(dict(error=str(error)), indent=2))
         return 2

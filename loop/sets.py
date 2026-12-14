@@ -40,10 +40,9 @@ def order(names) -> list[str]:
     return sorted(names, key=lambda name: hashlib.sha256(f'loop:{name}'.encode()).hexdigest())
 
 
-def dev_cases(upstream: Path) -> list[str]:
+def dev_cases(upstream: Path, loaded: settings.Settings) -> list[str]:
     """The task names ReviewBench's exporter writes for its full set and not its test set."""
     # The names don't depend on the slots; the exporter needs some to write its tasks.
-    loaded = settings.load()
     with tempfile.TemporaryDirectory(prefix='loop-sets-') as temporary:
         exported = {}
         for split in ('full', 'test'):
@@ -73,10 +72,11 @@ def write(path: Path, names: list[str], rule: str = '') -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path, help='Clean checkout of the pinned ReviewBench source')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args()
     convert.check_source(arguments.upstream.resolve())
-    loaded = settings.load()
-    climb, check = select(dev_cases(arguments.upstream), loaded['climb_set_size'], loaded['check_set_size'])
+    loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+    climb, check = select(dev_cases(arguments.upstream, loaded), loaded['climb_set_size'], loaded['check_set_size'])
     rule = RULE.format(revision=convert.REVIEWBENCH_REVISION[:7])
     for path, names, header in ((CLIMB, climb, rule), (CHECK, check, rule), (CANARY, climb[:loaded['canary_cases']], '')):
         write(path, names, header)

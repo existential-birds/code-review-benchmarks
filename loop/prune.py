@@ -272,17 +272,24 @@ def main(argv: list[str] | None = None) -> int:
     which.add_argument('--run', type=ledger._run_name, help='The run, a folder name under loop-runs/')
     which.add_argument('--expired', action='store_true', help='What no run can use again, across every run')
     parser.add_argument('--dry-run', action='store_true', help='List what would go and its size; remove nothing')
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
         if arguments.expired:
-            result = expired(settings.load(), dry_run=arguments.dry_run, root=ROOT)
+            loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+            result = expired(loaded, dry_run=arguments.dry_run, root=ROOT)
             print(json.dumps(result, indent=2))
             return 1 if any('error' in item for item in result['items']) else 0
         # The run's own settings, as it recorded them at its start.
         entries = ledger.read(ROOT / 'loop-runs' / arguments.run)
         recorded = (entries[0].get('settings', {}) if entries else {})
-        loaded = settings.load(**{key: value for key, value in recorded.items()
-                                  if key in settings.SETTINGS or key in settings.DERIVED})
+        overrides = {key: value for key, value in recorded.items()
+                     if key in settings.SETTINGS or key in settings.DERIVED}
+        loaded = (
+            settings.load(allow_holdout_overrides=True, **overrides)
+            if arguments.agent is None
+            else settings.load(arguments.agent, allow_holdout_overrides=True, **overrides)
+        )
         result = prune(arguments.run, loaded, dry_run=arguments.dry_run, root=ROOT)
     except (OSError, RuntimeError, ValueError) as error:
         print(json.dumps(dict(error=str(error)), indent=2))

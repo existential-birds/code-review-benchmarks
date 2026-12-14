@@ -71,7 +71,7 @@ def test_a_harmless_commit_passes_and_the_gate_runs_in_a_throwaway_clone(repo, g
     # Generic words from a review case's repository are not its name.
     head = commit(git, path, {'daydream/review.py': 'def review():\n    return ["acme", "widgets"]\n',
                               'tests/test_review.py': TESTS + '\n\ndef test_three():\n    pass\n'})
-    monkeypatch.setattr(guard, 'benchmark_names', lambda *_: NAMES)
+    monkeypatch.setattr(guard, 'benchmark_names', lambda *_, **__: NAMES)
     monkeypatch.setenv('MAKEFLAGS', '-k')
     monkeypatch.setenv('PYTEST_ADDOPTS', '-k nothing')
     assert guard.main([str(path), base, head]) == 0
@@ -255,24 +255,24 @@ def test_names_come_from_both_pinned_sources_and_keep_stdout_for_the_json(tmp_pa
     monkeypatch.setattr(reviewbench, 'check_source', lambda upstream: None)
     monkeypatch.setattr(reviewbench, 'export', export)
     monkeypatch.setattr(aacr, 'load_records', lambda upstream: [dict(githubPrUrl='https://github.com/Other/gadget.js/pull/12')])
-    assert guard.benchmark_names(tmp_path, tmp_path) == {
+    assert guard.benchmark_names(tmp_path, tmp_path, loaded=loaded) == {
         'acme_widgets_7-0123abcd', 'acme/widgets', 'other-gadget-js-12', 'Other/gadget.js'}
     assert capfd.readouterr() == ('', 'Exported 1 tasks\n')
     monkeypatch.setattr(aacr, 'load_records', lambda upstream: [])
     monkeypatch.setattr(reviewbench, 'export', lambda upstream, destination, split, reviewer, judge: destination.mkdir())
     with pytest.raises(ValueError, match='gave no review case names'):
-        guard.benchmark_names(tmp_path, tmp_path)
+        guard.benchmark_names(tmp_path, tmp_path, loaded=loaded)
     with pytest.raises(ValueError, match='No names to match'):
         guard.name_pattern(set())
 
 
 def test_a_commit_the_guard_cannot_check_still_gives_json(repo, git, monkeypatch, capsys):
     path, base = repo
-    monkeypatch.setattr(guard, 'benchmark_names', lambda *_: NAMES)
+    monkeypatch.setattr(guard, 'benchmark_names', lambda *_, **__: NAMES)
     assert guard.main([str(path), base, 'f' * 40]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result['accepted'] is False and result['error']
-    def unpinned(*_):
+    def unpinned(*_, **__):
         raise ValueError('Expected ReviewBench revision x')
     monkeypatch.setattr(guard, 'benchmark_names', unpinned)
     assert guard.main([str(path), base, base]) == 2

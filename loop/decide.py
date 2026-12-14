@@ -53,8 +53,8 @@ STAGES = ('climb', 'check')
 
 
 def _identity(summary: dict) -> dict:
-    """A summary's catalog identity, with the reviewer slot a catalog from before slots ran."""
-    return {**summary['catalog_identity'], 'reviewer': slots.recorded_reviewer(summary['catalog_identity'])}
+    """A summary's catalog identity, with the reviewer slot if present."""
+    return {**summary['catalog_identity'], 'reviewer': slots.recorded_slot(summary['catalog_identity'], 'reviewer')}
 
 
 def matched_cases(baseline: dict, candidate: dict) -> list[str]:
@@ -123,7 +123,8 @@ def decide(baseline: dict, candidate: dict, stage: str, limits: settings.Setting
     matched = matched_cases(baseline, candidate)
     if baseline['catalog_identity']['split'] != 'dev':
         raise ValueError('loop.decide compares dev rounds only; held-out rounds belong to loop.confirm')
-    slots.check_measured(baseline['catalog_identity'], limits['reviewer'], limits['judge'], 'The baseline')
+    slots.check_comparable(baseline['catalog_identity'], limits.comparable_slots(), 'The baseline',
+                           judge_role=limits.judge_slot)
     done = len(candidate['rounds'])
     if len(baseline['rounds']) != planned or done > planned:
         raise ValueError(f'The baseline needs {planned} rounds and the candidate at most {planned}, '
@@ -170,7 +171,7 @@ def decide(baseline: dict, candidate: dict, stage: str, limits: settings.Setting
         return verdict('continue', f'After {done} of {planned} rounds the final gain could still reach '
                                    f'{best:.4g}, above {needed:.4g}')
 
-    precision, cost = limits['precision_margin'], limits['max_cost_ratio']
+    precision = limits['precision_margin']
     # figure: (the candidate's limit from the baseline's mean, whether it is a floor)
     bounds = {
         'grounded_precision': (base['grounded_precision'] - precision, True),
@@ -178,8 +179,8 @@ def decide(baseline: dict, candidate: dict, stage: str, limits: settings.Setting
         'wrong_findings_per_case': (base['wrong_findings_per_case'] + limits['wrong_findings_margin'], False),
         'findings_per_case': (base['findings_per_case'] * limits['max_findings_ratio'], False),
         'unfinished': (base['unfinished'] + limits['incomplete_margin'], False),
-        'cost_per_case': (base['cost_per_case'] * cost, False),
-        'seconds_per_case': (base['seconds_per_case'] * cost, False),
+        'cost_per_case': (base['cost_per_case'] * limits['max_cost_ratio'], False),
+        'seconds_per_case': (base['seconds_per_case'] * limits['max_seconds_ratio'], False),
     }
     result['guards'], reasons = {}, []
     if gain <= needed:
@@ -225,10 +226,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--baseline', required=True, type=Path, help="The baseline's summary.json from loop.rounds")
     parser.add_argument('--candidate', required=True, type=Path, help="The candidate's summary.json from loop.rounds")
     parser.add_argument('--stage', required=True, choices=STAGES)
+    parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
+        loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
         result = decide(json.loads(arguments.baseline.read_text()), json.loads(arguments.candidate.read_text()),
-                        arguments.stage, settings.load())
+                        arguments.stage, loaded)
     except (OSError, LookupError, ValueError) as error:
         # Not a verdict on the change: the two summaries couldn't be compared, or a setting is unset.
         print(json.dumps(dict(error=str(error)), indent=2))
