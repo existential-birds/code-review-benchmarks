@@ -5,6 +5,8 @@
 HARBOR_COMMIT := 6099b8cf2bfbbb3e7ff1eb2163bfc4524dbd9ba5
 # The other pins live in the code that checks them.
 DAYDREAM_COMMIT := $(shell sed -n 's/.*"source_commit": "\([0-9a-f]*\)".*/\1/p' benchmarks/daydream/build.json)
+DAYDREAM_WHEEL := $(shell sed -n 's/.*"wheel_name": "\([^"]*\)".*/\1/p' benchmarks/daydream/build.json)
+DAYDREAM_ATIF_WHEEL := $(shell sed -n 's/.*"atif_wheel_name": "\([^"]*\)".*/\1/p' benchmarks/daydream/build.json)
 AACR_COMMIT := $(shell sed -n "s/^AACR_REVISION = '\([0-9a-f]*\)'/\1/p" benchmarks/aacr/convert.py)
 REVIEWBENCH_COMMIT := $(shell sed -n "s/^REVIEWBENCH_REVISION = '\([0-9a-f]*\)'/\1/p" benchmarks/reviewbench/convert.py)
 
@@ -73,7 +75,7 @@ $(SETUP): benchmarks/daydream/build.json pyproject.toml benchmarks/pi/package-lo
 	$(PY) -m benchmarks.daydream.build $(SRC)/daydream
 	uv pip install --python $(PY) --require-hashes -r .cache/daydream/runtime-requirements.lock
 	uv pip install --python $(PY) "harbor @ git+https://github.com/harbor-framework/harbor@$(HARBOR_COMMIT)"
-	uv pip install --python $(PY) --no-deps .cache/daydream/daydream-*.whl .cache/daydream/daydream_atif-*.whl
+	uv pip install --python $(PY) --no-deps ".cache/daydream/$(DAYDREAM_WHEEL)" ".cache/daydream/$(DAYDREAM_ATIF_WHEEL)"
 	uv pip install --python $(PY) -e '.[test]'
 	npm ci --omit=dev --prefix benchmarks/pi
 	touch $@

@@ -58,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Building, installing, and verifying Daydream commits at `0.54.0` or later now read the core
+  `[project].name` (`daydream-review`, and `daydream` on earlier commits) from the archived
+  `pyproject.toml`, install the wheel named in `benchmarks/daydream/build.json`, derive the
+  distribution name from `wheel_name` in `verify_build`, and report the agent version via
+  `daydream.__version__`
+  ([#104](https://github.com/existential-birds/code-review-benchmarks/issues/104)).
 - AACR conversion turns off Git's auto-maintenance in each case's fresh repository. Its background
   gc pruned `.git/shallow` while the next `--deepen` fetch read it, so 15 cases that needed deeper
   history failed with "shallow file has changed since we read it".

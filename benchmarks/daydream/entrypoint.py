@@ -19,6 +19,7 @@ import importlib.metadata
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import signal
 import subprocess
@@ -59,16 +60,34 @@ def _write_json(path: Path, value) -> None:
     temporary.replace(path)
 
 
-def verify_build(path: Path) -> dict:
+# PEP 427 wheel filename: {distribution}-{version}(-{build tag})?-{py}-{abi}-{platform}.whl
+WHEEL_FILENAME = re.compile(
+    r'^(?P<distribution>[A-Za-z0-9](?:[A-Za-z0-9._]*[A-Za-z0-9])?)'
+    r'-(?P<version>[0-9][A-Za-z0-9.+!_]*)'
+    r'(?:-(?P<build>[0-9][A-Za-z0-9_]*))?'
+    r'-(?P<py>[A-Za-z0-9_.]+)-(?P<abi>[A-Za-z0-9_.]+)-(?P<plat>[A-Za-z0-9_.]+)\.whl\Z'
+)
+
+
+def _wheel_distribution(wheel_name: str) -> str:
+    """The canonical PEP 503 distribution name encoded in a PEP 427 wheel filename."""
+    match = WHEEL_FILENAME.match(wheel_name) if isinstance(wheel_name, str) else None
+    if match is None:
+        raise ValueError(f'Invalid wheel filename: {wheel_name!r}')
+    return re.sub(r'[_.]+', '-', match.group('distribution')).lower()
+
+
+def verify_build(path: Path, *, opt: Path = Path('/opt')) -> dict:
     """Check the baked wheels, dependency lock, Codex CLI and Pi CLI against the build."""
     build = json.loads(path.read_text())
-    for name, digest, package in (('wheel_name', 'wheel_sha256', 'daydream'),
-                                  ('atif_wheel_name', 'atif_wheel_sha256', 'daydream-atif')):
-        if hashlib.sha256((Path('/opt') / build[name]).read_bytes()).hexdigest() != build[digest]:
+    for name, digest in (('wheel_name', 'wheel_sha256'),
+                         ('atif_wheel_name', 'atif_wheel_sha256')):
+        package = _wheel_distribution(build[name])
+        if hashlib.sha256((opt / build[name]).read_bytes()).hexdigest() != build[digest]:
             raise ValueError(f'{package} wheel hash differs')
         if importlib.metadata.version(package) != build['version']:
             raise ValueError(f'Installed {package} version differs')
-    if hashlib.sha256(Path('/opt/reviewer-runtime.lock').read_bytes()).hexdigest() != build['reviewer_runtime_lock_sha256']:
+    if hashlib.sha256((opt / 'reviewer-runtime.lock').read_bytes()).hexdigest() != build['reviewer_runtime_lock_sha256']:
         raise ValueError('Daydream dependency lock differs')
     actual = subprocess.check_output(['codex', '--version'], text=True).strip()
     if actual != 'codex-cli ' + build['codex_cli']:

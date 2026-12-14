@@ -6,6 +6,7 @@ the run's evidence in the checkout, here a recorded run's. ``daydream-atif`` is 
 import asyncio
 import base64
 import hashlib
+import importlib.metadata
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import threading
 import time
 from types import SimpleNamespace
 import uuid
+import venv
 
 import pytest
 
@@ -584,3 +586,99 @@ def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch
 ])
 def test_only_daydreams_own_output_may_change(status, outside):
     assert entrypoint._changed_outside_review(status) is outside
+
+
+@pytest.mark.parametrize('core_package,version,wheel_name', [
+    ('daydream', '0.52.0', 'daydream-0.52.0-py3-none-any.whl'),
+    ('daydream-review', '0.54.0', 'daydream_review-0.54.0-py3-none-any.whl'),
+])
+def test_verify_build_checks_core_and_atif_wheels_for_both_distributions(
+        tmp_path, monkeypatch, core_package, version, wheel_name):
+    opt = tmp_path / 'opt'
+    opt.mkdir()
+    atif_wheel = f'daydream_atif-{version}-py3-none-any.whl'
+    core_bytes, atif_bytes, lock_bytes = b'core wheel', b'atif wheel', b'locked==1.0\n'
+    (opt / wheel_name).write_bytes(core_bytes)
+    (opt / atif_wheel).write_bytes(atif_bytes)
+    (opt / 'reviewer-runtime.lock').write_bytes(lock_bytes)
+    identity = {
+        'version': version,
+        'wheel_name': wheel_name,
+        'wheel_sha256': hashlib.sha256(core_bytes).hexdigest(),
+        'atif_wheel_name': atif_wheel,
+        'atif_wheel_sha256': hashlib.sha256(atif_bytes).hexdigest(),
+        'reviewer_runtime_lock_sha256': hashlib.sha256(lock_bytes).hexdigest(),
+        'codex_cli': '0.171.0',
+        'pi_cli': '1.10.0',
+    }
+    build_path = tmp_path / 'build.json'
+    build_path.write_text(json.dumps(identity))
+    installed = {core_package: version, 'daydream-atif': version}
+
+    def fake_version(package):
+        if package not in installed:
+            raise importlib.metadata.PackageNotFoundError(package)
+        return installed[package]
+
+    def fake_check_output(command, text=False):
+        return 'codex-cli 0.171.0\n' if command[0] == 'codex' else '1.10.0\n'
+
+    monkeypatch.setattr(entrypoint.importlib.metadata, 'version', fake_version)
+    monkeypatch.setattr(entrypoint.subprocess, 'check_output', fake_check_output)
+    assert entrypoint.verify_build(build_path, opt=opt) == identity
+
+    # Version mismatch for the resolved distribution is refused.
+    installed[core_package] = '0.0.1'
+    with pytest.raises(ValueError, match=f'Installed {core_package} version differs'):
+        entrypoint.verify_build(build_path, opt=opt)
+    # Missing distribution (for instance, daydream installed when daydream-review is expected) fails.
+    del installed[core_package]
+    with pytest.raises(importlib.metadata.PackageNotFoundError):
+        entrypoint.verify_build(build_path, opt=opt)
+    installed[core_package] = version
+
+    # Wheel hash mismatch is refused with the derived distribution name.
+    (opt / wheel_name).write_bytes(b'tampered')
+    with pytest.raises(ValueError, match=f'{core_package} wheel hash differs'):
+        entrypoint.verify_build(build_path, opt=opt)
+
+
+@pytest.mark.parametrize('bad_name', [
+    'daydream.whl',
+    'daydream-review-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0.whl',
+    '../daydream_review-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0-py3-none-any.tar.gz',
+    'daydream_review-0.54.0-badtag-py3-none-any.whl',
+    '..-0.54.0-py3-none-any.whl',
+    'daydream_review-0.54.0-py3-none-any.whl\n',
+])
+def test_verify_build_rejects_invalid_wheel_filenames(tmp_path, bad_name):
+    build_path = tmp_path / 'build.json'
+    build_path.write_text(json.dumps({'wheel_name': bad_name, 'wheel_sha256': '0' * 64,
+                                      'atif_wheel_name': 'daydream_atif-0.54.0-py3-none-any.whl',
+                                      'atif_wheel_sha256': '0' * 64, 'version': '0.54.0'}))
+    with pytest.raises(ValueError, match='Invalid wheel filename'):
+        entrypoint.verify_build(build_path, opt=tmp_path)
+
+
+@pytest.mark.parametrize('dist_name,version', [('daydream', '0.52.0'), ('daydream-review', '0.54.0')])
+def test_agent_version_command_reports_version_for_both_distributions(tmp_path, dist_name, version):
+    from benchmarks.daydream.agent import DaydreamAgent
+    env_dir = tmp_path / 'env'
+    builder = venv.EnvBuilder(symlinks=True, with_pip=False)
+    context = builder.ensure_directories(env_dir)
+    builder.create(env_dir)
+    site_packages = Path(subprocess.check_output(
+        [context.env_exe, '-I', '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'],
+        text=True).strip())
+    (site_packages / 'daydream').mkdir()
+    (site_packages / 'daydream/__init__.py').write_text(f'__version__ = {version!r}\n')
+    dist_info = site_packages / f'{dist_name.replace("-", "_")}-{version}.dist-info'
+    dist_info.mkdir()
+    (dist_info / 'METADATA').write_text(f'Metadata-Version: 2.1\nName: {dist_name}\nVersion: {version}\n')
+
+    command = DaydreamAgent(logs_dir=tmp_path / 'logs').get_version_command()
+    result = subprocess.run(command, shell=True, check=True, capture_output=True, text=True,
+                            env={'PATH': f'{Path(context.env_exe).parent}{os.pathsep}{os.environ["PATH"]}'})
+    assert result.stdout.strip() == version
