@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.trial-record.v1.json",
+  "title": "TrialRecord",
+  "description": "Core envelope plus opaque agent_payload for one case scored once in a round.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "trial_id",
+    "run_id",
+    "iteration",
+    "round_number",
+    "stage",
+    "case_id",
+    "build_id",
+    "status",
+    "scored",
+    "usage",
+    "metrics",
+    "started_at",
+    "finished_at",
+    "agent_payload"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.trial-record.v1" },
+    "trial_id": { "type": "string", "minLength": 1 },
+    "run_id": { "type": "string", "minLength": 1 },
+    "iteration": { "type": "integer", "minimum": 0 },
+    "round_number": { "type": "integer", "minimum": 1 },
+    "stage": {
+      "type": "string",
+      "enum": ["climb", "check", "baseline", "noise", "strength", "smoke", "holdout"]
+    },
+    "case_id": { "type": "string", "minLength": 1 },
+    "build_id": { "type": "string", "minLength": 1 },
+    "status": {
+      "type": "string",
+      "enum": ["complete", "completed_empty", "incomplete", "failed", "errored", "cancelled"]
+    },
+    "scored": { "type": "boolean" },
+    "usage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cost_usd", "seconds", "tokens"],
+      "properties": {
+        "cost_usd": { "type": ["number", "null"], "minimum": 0 },
+        "seconds": { "type": ["number", "null"], "minimum": 0 },
+        "tokens": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["input_tokens", "cache_tokens", "output_tokens", "total_tokens"],
+          "properties": {
+            "input_tokens": { "type": "integer", "minimum": 0 },
+            "cache_tokens": { "type": "integer", "minimum": 0 },
+            "output_tokens": { "type": "integer", "minimum": 0 },
+            "total_tokens": { "type": "integer", "minimum": 0 }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": { "type": ["number", "null"] }
+    },
+    "started_at": { "type": ["string", "null"], "format": "date-time" },
+    "finished_at": { "type": ["string", "null"], "format": "date-time" },
+    "agent_payload": {
+      "type": "object",
+      "description": "Opaque agent-owned payload; persisted verbatim by the core and never read by core logic."
+    }
+  }
+}

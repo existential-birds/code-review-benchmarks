@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.records-manifest.v1.json",
+  "title": "RecordsManifest",
+  "description": "Manifest for syncing non-held-out run records to existentialbirds/loop-runs-<agent>.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "agent",
+    "dataset",
+    "run_id",
+    "synced_at",
+    "suite_commit",
+    "files"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.records-manifest.v1" },
+    "agent": { "type": "string", "minLength": 1 },
+    "dataset": { "type": "string", "pattern": "^[A-Za-z0-9_.-]+/loop-runs-[a-z0-9][a-z0-9_-]*$" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "synced_at": { "type": "string", "format": "date-time" },
+    "suite_commit": { "type": "string", "minLength": 1 },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "size_bytes", "kind"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "size_bytes": { "type": "integer", "minimum": 0 },
+          "kind": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.strength-report.v1.json",
+  "title": "StrengthReport",
+  "description": "Judge strength gate report evaluated before unattended runs when a judge slot is configured.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "agent",
+    "checked_at",
+    "judge_slot",
+    "verdict",
+    "canary_cases",
+    "thresholds",
+    "details",
+    "reasons"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.strength-report.v1" },
+    "agent": { "type": "string", "minLength": 1 },
+    "checked_at": { "type": "string", "format": "date-time" },
+    "judge_slot": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "string" }
+    },
+    "verdict": { "type": "string", "enum": ["pass", "fail", "skipped_no_judge"] },
+    "canary_cases": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "thresholds": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "observed", "limit", "direction", "passed"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "observed": { "type": "number" },
+          "limit": { "type": "number" },
+          "direction": { "type": "string", "enum": ["maximize", "minimize"] },
+          "passed": { "type": "boolean" }
+        }
+      }
+    },
+    "details": { "type": "object" },
+    "reasons": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

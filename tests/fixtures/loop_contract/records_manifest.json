@@ -1,0 +1,22 @@
+{
+  "schema_version": "loop.records-manifest.v1",
+  "agent": "review",
+  "dataset": "existentialbirds/loop-runs-review",
+  "run_id": "review-run-01",
+  "synced_at": "2026-12-14T18:30:00Z",
+  "suite_commit": "1111111111111111111111111111111111111111",
+  "files": [
+    {
+      "path": "runs/review-run-01/ledger.jsonl",
+      "sha256": "8888888888888888888888888888888888888888888888888888888888888888",
+      "size_bytes": 4096,
+      "kind": "ledger"
+    },
+    {
+      "path": "runs/review-run-01/trials/round-1/example-repo_pr_1.json",
+      "sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "size_bytes": 2048,
+      "kind": "trial_record"
+    }
+  ]
+}

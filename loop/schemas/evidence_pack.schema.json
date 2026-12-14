@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://existentialbirds.com/schemas/loop.evidence-pack.v1.json",
+  "title": "EvidencePackEnvelope",
+  "description": "Climb-split-only baseline evidence pack envelope with per-stage runtime signals.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "notice",
+    "agent",
+    "split",
+    "corpus_version",
+    "baseline_build_id",
+    "rounds",
+    "totals",
+    "stage_signals",
+    "cases",
+    "trial_refs",
+    "labels_ref"
+  ],
+  "properties": {
+    "schema_version": { "const": "loop.evidence-pack.v1" },
+    "notice": { "type": "string", "minLength": 1 },
+    "agent": { "type": "string", "minLength": 1 },
+    "split": { "const": "climb" },
+    "corpus_version": { "type": "string", "minLength": 1 },
+    "baseline_build_id": { "type": "string", "minLength": 1 },
+    "rounds": { "type": "integer", "minimum": 1 },
+    "totals": { "type": "object" },
+    "stage_signals": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["trials_observed", "failures", "summary", "metrics"],
+        "properties": {
+          "trials_observed": { "type": "integer", "minimum": 0 },
+          "failures": { "type": "integer", "minimum": 0 },
+          "summary": { "type": "string", "minLength": 1 },
+          "metrics": {
+            "type": "object",
+            "additionalProperties": { "type": "number" }
+          }
+        }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": { "type": "object" }
+    },
+    "trial_refs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "labels_ref": { "type": ["string", "null"] }
+  }
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": "loop.ledger-entry.v2",
+  "agent": "review",
+  "run": "review-run-01",
+  "time": "2026-12-14T18:05:00Z",
+  "prev_sha256": null,
+  "kind": "run-start",
+  "payload": {
+    "settings": {
+      "name": "review",
+      "primary_metric": {
+        "name": "grounded_f1",
+        "direction": "maximize",
+        "target_gain": 0.02
+      }
+    },
+    "comparable_slots": {
+      "reviewer": {
+        "harness": "daydream",
+        "model": "deepseek/deepseek-v4.1-flash-1017"
+      },
+      "judge": {
+        "harness": "pi",
+        "model": "gpt-6.1-sol"
+      }
+    },
+    "suite_commit": "1111111111111111111111111111111111111111",
+    "baseline_commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "baseline_snapshot_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "baseline_summary_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "noise_record_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "strength_report": {
+      "schema_version": "loop.strength-report.v1",
+      "verdict": "pass"
+    },
+    "forced_weak_judge": false
+  }
+}

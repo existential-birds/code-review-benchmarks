@@ -1,0 +1,35 @@
+{
+  "schema_version": "loop.strength-report.v1",
+  "agent": "review",
+  "checked_at": "2026-12-14T18:01:00Z",
+  "judge_slot": {
+    "harness": "pi",
+    "provider": "openai",
+    "model": "gpt-6.1-sol",
+    "effort": "default"
+  },
+  "verdict": "pass",
+  "canary_cases": [
+    "example-repo_pr_1"
+  ],
+  "thresholds": [
+    {
+      "name": "max_canary_delta",
+      "observed": 0.0,
+      "limit": 1.0,
+      "direction": "minimize",
+      "passed": true
+    },
+    {
+      "name": "min_canary_recall",
+      "observed": 1.0,
+      "limit": 0.9,
+      "direction": "maximize",
+      "passed": true
+    }
+  ],
+  "details": {
+    "job_id": "review-run-01-canary-0"
+  },
+  "reasons": []
+}
