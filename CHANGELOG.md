@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Ledger v2 (`loop.ledger-entry.v2`) in [`loop/ledger.py`](loop/ledger.py) supporting generic agent runs with adapter-validated `agent_payload`, explicit `runs_dir` / `--runs-dir`, `refusal` and `override` (`forced-run`) entry kinds, agent-declared stop reasons, reserved iteration fields (`validation`, `diagnosis`, `snapshot`, `change_summary`, `judge_unverified`), and Schema 1 read/verify/`ideas` compatibility while refusing to resume Schema 1 runs ([existential-birds/daydream-cloud#771](https://github.com/existential-birds/daydream-cloud/issues/771)).
 - Standalone typed graph-specification library ([`loop_spec/`](loop_spec/)), JSON Schema
   ([`loop_spec/schemas/graph_spec.schema.json`](loop_spec/schemas/graph_spec.schema.json)), iterative
   linear-time static validator, non-rendering `{{ name }}` template variable extraction, structural
