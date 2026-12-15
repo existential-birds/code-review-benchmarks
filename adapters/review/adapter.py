@@ -16,6 +16,7 @@ from adapters.review import (
     guard as review_guard,
     metrics as review_metrics,
     rounds as review_rounds,
+    snapshots as review_snapshots,
 )
 from benchmarks.daydream import build as daydream_build
 from loop import canary, confirm as loop_confirm, contract, guard, land, rounds, settings as settings_mod
@@ -82,23 +83,26 @@ class ReviewAdapter:
         review_rounds.check_logins(_slot_config(settings, 'reviewer'))
 
     def baseline_build(self, settings: contract.AgentSettings) -> contract.BuildResult:
-        pin_file = daydream_build.PACKAGE / 'build.json'
-        artifacts: list[contract.ArtifactEntry] = []
-        if pin_file.is_file():
-            artifacts.append(
-                contract.ArtifactEntry(
-                    path=str(pin_file),
-                    sha256=_sha256_file(pin_file),
-                    size_bytes=pin_file.stat().st_size,
-                    kind='build_json',
-                )
-            )
-        return contract.BuildResult(
-            build_id='pinned',
-            commit=str(daydream_build.BUILD['source_commit']),
-            harness_layout=settings.harness.layout,
-            artifacts=tuple(artifacts),
-            metadata={'build_file': str(pin_file), 'pinned': True, **daydream_build.BUILD},
+        return review_snapshots.baseline_build(settings)
+
+    def prepare_restore_pin(
+        self,
+        settings: contract.AgentSettings,
+        run: str,
+        target_label: str,
+        manifest: contract.SnapshotManifest,
+        meta: Mapping[str, Any],
+        artifacts_dest: Path,
+        root: Path,
+    ) -> dict[str, Any]:
+        return review_snapshots.prepare_restore_pin(
+            settings,
+            run,
+            target_label,
+            manifest,
+            meta,
+            artifacts_dest,
+            root,
         )
 
     def guard_policy(self, settings: contract.AgentSettings) -> guard.GuardPolicy:

@@ -10,6 +10,7 @@ _IMPLEMENTED = {
     'run': 'loop.run',
     'iterate': 'loop.iterate',
     'noise': 'loop.noise',
+    'restore': 'loop.restore',
     'land': 'loop.land',
     'ledger': 'loop.ledger',
     'prune': 'loop.prune',

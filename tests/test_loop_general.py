@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -205,6 +206,7 @@ class FakeAgentAdapter:
         out_dir.mkdir(parents=True, exist_ok=True)
         marker = out_dir / 'candidate.txt'
         marker.write_text(commit_sha, encoding='utf-8')
+        marker_bytes = marker.read_bytes()
         self.builds.append(commit_sha)
         if self.outcomes and self.outcomes[0] == 'build_fail':
             self.outcomes.pop(0)
@@ -216,8 +218,8 @@ class FakeAgentAdapter:
             artifacts=(
                 contract.ArtifactEntry(
                     path=str(marker),
-                    sha256='0' * 64,
-                    size_bytes=len(commit_sha),
+                    sha256=hashlib.sha256(marker_bytes).hexdigest(),
+                    size_bytes=len(marker_bytes),
                     kind='build_marker',
                 ),
             ),
@@ -602,7 +604,7 @@ def test_nothing_under_loop_imports_benchmarks_or_adapters():
         'import importlib, sys\n'
         'for m in ("loop", "loop.__main__", "loop.run", "loop.iterate", "loop.decide", '
         '"loop.guard", "loop.rounds", "loop.confirm", "loop.propose", "loop.proposers", '
-        '"loop.ledger", "loop.paths", "loop.settings", "loop.slots", "loop.prune", '
+        '"loop.ledger", "loop.paths", "loop.settings", "loop.slots", "loop.prune", "loop.restore", '
         '"loop.canary", "loop.land", "loop.noise", "loop.sets"):\n'
         '    importlib.import_module(m)\n'
         'bad = [k for k in sys.modules if k == "benchmarks" or k.startswith("benchmarks.") '

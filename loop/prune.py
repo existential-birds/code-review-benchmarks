@@ -200,6 +200,86 @@ def _remove(item: dict, root: Path, *, clone_dir: Path | None = None) -> None:
         shutil.rmtree(root / item['path'])
 
 
+def _referenced_snapshot_paths(paths: loop_paths.AgentPaths, root: Path) -> set[Path]:
+    """Return every snapshot directory and file path referenced by any ledger entry."""
+    protected: set[Path] = set()
+    referenced_shas: set[str] = set()
+    runs_dir = paths.runs_dir
+    if not runs_dir.is_dir():
+        return protected
+
+    for run_folder in sorted(runs_dir.iterdir()):
+        if not (run_folder / 'ledger.jsonl').is_file():
+            continue
+        try:
+            entries = ledger.read(run_folder)
+        except ValueError:
+            continue
+        snapshots_root = run_folder / 'snapshots'
+        for raw_entry in entries:
+            body = ledger._body(raw_entry)
+            kind = raw_entry.get('kind')
+            if kind == 'run-start':
+                sha = body.get('baseline_snapshot_sha256')
+                if isinstance(sha, str) and sha:
+                    referenced_shas.add(sha)
+                    base_snap = snapshots_root / 'baseline'
+                    if base_snap.exists():
+                        protected.add(base_snap.resolve())
+            elif kind == 'iteration':
+                n = body.get('iteration')
+                snap = body.get('snapshot')
+                cand = body.get('candidate')
+                has_ref = False
+                if isinstance(snap, dict):
+                    has_ref = True
+                    sha = snap.get('manifest_sha256')
+                    if isinstance(sha, str) and sha:
+                        referenced_shas.add(sha)
+                    for key in ('manifest_path', 'path', 'dir'):
+                        val = snap.get(key)
+                        if isinstance(val, str) and val:
+                            p = Path(val) if Path(val).is_absolute() else (root / val)
+                            if p.exists():
+                                protected.add(p.resolve())
+                    for art in snap.get('artifacts') or ():
+                        if isinstance(art, dict) and isinstance(art.get('path'), str) and art['path']:
+                            raw_art = Path(art['path'])
+                            candidate_art = raw_art if raw_art.is_absolute() else (root / raw_art)
+                            if candidate_art.exists():
+                                protected.add(candidate_art.resolve())
+                if isinstance(cand, dict) and isinstance(cand.get('snapshot_sha256'), str) and cand['snapshot_sha256']:
+                    has_ref = True
+                    referenced_shas.add(cand['snapshot_sha256'])
+                if has_ref and isinstance(n, int):
+                    iter_snap = snapshots_root / f'iter-{n}'
+                    if iter_snap.exists():
+                        protected.add(iter_snap.resolve())
+
+    if referenced_shas:
+        for search_root in (runs_dir, paths.artifacts_dir, paths.cache_dir):
+            if not search_root.is_dir():
+                continue
+            for manifest_path in search_root.rglob('manifest.json'):
+                try:
+                    data = json.loads(manifest_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict) and data.get('manifest_sha256') in referenced_shas:
+                    protected.add(manifest_path.parent.resolve())
+    return protected
+
+
+def _is_protected_snapshot_path(path: Path, protected: set[Path]) -> bool:
+    if not protected:
+        return False
+    resolved = path.resolve()
+    return any(
+        resolved == p or resolved.is_relative_to(p) or p.is_relative_to(resolved)
+        for p in protected
+    )
+
+
 def prune(run: str, loaded: settings.Settings, *, dry_run: bool = False, between_iterations: bool = False,
           root: Path = ROOT) -> dict:
     """Remove, or with dry_run list, what the run's rejected and invalid iterations no longer need."""
@@ -243,9 +323,11 @@ def prune(run: str, loaded: settings.Settings, *, dry_run: bool = False, between
                    if trial.is_dir()]
         if sum(later > n for later in numbers) >= loaded['keep_rejected_jobs']:
             path_items += [(n, 'job', job) for job in jobs]
+    protected = _referenced_snapshot_paths(paths, root)
     # Reported relative to the root; removed at root / path, whatever the working directory.
     items = [dict(iteration=n, kind=kind, path=str(path.relative_to(root)), bytes=size(path))
-             for n, kind, path in path_items if path.exists() or path.is_symlink()]
+             for n, kind, path in path_items
+             if (path.exists() or path.is_symlink()) and not _is_protected_snapshot_path(path, protected)]
     # The images first, since their names come from the jobs' trial folders. Docker failing to list them
     # leaves one error behind, not every other item.
     try:
@@ -344,8 +426,10 @@ def expired(loaded: settings.Settings, *, dry_run: bool = False, root: Path = RO
     path_items += [(str(pack.relative_to(root)), 'evidence', pack) for pack in sorted(packs.iterdir() if packs.is_dir() else [])
               if not (artifacts_dir / pack.name / 'summary.json').exists()
               and (at.timestamp() - pack.stat().st_mtime) / 86400 > loaded['baseline_max_age_days']]
+    protected = _referenced_snapshot_paths(paths, root)
     items = [dict(name=name, kind=kind, path=str(path.relative_to(root)), bytes=size(path))
-             for name, kind, path in path_items if path.exists() or path.is_symlink()]
+             for name, kind, path in path_items
+             if (path.exists() or path.is_symlink()) and not _is_protected_snapshot_path(path, protected)]
     try:
         images = [dict(name=item.pop('iteration'), **item) for item in _images(wanted)]
     except RuntimeError as error:

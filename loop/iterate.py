@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from loop import contract, decide, guard, ledger, paths as loop_paths, propose, rounds, settings, slots
+from loop import contract, decide, guard, ledger, paths as loop_paths, propose, restore, rounds, settings, slots
 
 ROOT = Path(__file__).resolve().parents[1]
 CLONE = Path('.cache/loop/daydream')
@@ -654,6 +654,8 @@ def _steps(
                 metadata={'build_file': str(build_data)},
             )
 
+    work['build_result'] = build_result
+    work['reached_scoring'] = True
     accepted, reasons = _score(
         'climb',
         Path(base['summary']),
@@ -732,6 +734,29 @@ def iterate(
     payload_fields = {k: v for k, v in work['fields'].items() if k != 'gate'}
     if 'gate' in work['fields']:
         payload_fields['agent_payload'] = dict(payload_fields.get('agent_payload') or {}, gate=work['fields']['gate'])
+    if work.get('reached_scoring') and work.get('build_result') is not None:
+        keep_artifacts = verdict == 'accepted-on-dev'
+        role: contract.SnapshotRole = 'winner' if keep_artifacts else 'candidate'
+        try:
+            snap_manifest, _ = restore.store_candidate_snapshot(
+                folder,
+                loaded,
+                base['iteration'],
+                work['build_result'],
+                role=role,
+                keep_artifacts=keep_artifacts,
+                root=root,
+            )
+            payload_fields['snapshot'] = restore.ledger_snapshot_summary(snap_manifest, stored=keep_artifacts)
+            if isinstance(payload_fields.get('candidate'), dict):
+                payload_fields['candidate'] = dict(
+                    payload_fields['candidate'],
+                    snapshot_sha256=snap_manifest.manifest_sha256,
+                )
+        except (OSError, ValueError, RuntimeError, TypeError) as error:
+            if interrupted is None:
+                verdict = 'invalid'
+                reasons = [f'Snapshot verification failed: {error}']
     try:
         entry = ledger.append(
             folder,
