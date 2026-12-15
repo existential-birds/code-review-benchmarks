@@ -1,52 +1,39 @@
-"""Propose one change to Daydream: an agent edits a copy of the baseline, and the loop commits it.
+"""Propose one change to an agent's harness: the proposer edits an isolated copy of the baseline.
 
-    .venv/bin/python -m loop.propose --run <run> --baseline <daydream-commit> --evidence <pack>
+    .venv/bin/python -m loop.propose --run <run> --baseline <commit> --evidence <pack> [--agent <toml>]
 
-The loop keeps its own clone of Daydream in ``.cache/loop/daydream``, never a person's
-working clone: made if absent, then fetched. A baseline given by name resolves as the
-remote has it. The iteration is the next one in ``loop-runs/<run>/ledger.jsonl``; its
-worktree is ``.cache/loop/worktrees/<run>-<n>`` on the branch ``loop/<run>/<n>``, cut
-from the baseline commit.
+The loop keeps its own isolated clone of the harness repository under ``.cache/loop/``:
+created if absent, then fetched. A baseline given by branch or tag name resolves as the
+remote has it; otherwise ``settings.harness.baseline_commit`` is used. The iteration is
+the next one in ``loop-runs/<run>/ledger.jsonl``; its worktree is
+``.cache/loop/worktrees/<run>-<n>`` on branch ``loop/<run>/<n>``, cut from the baseline
+commit.
 
 The proposer never touches that worktree or any Git folder. It runs the ``[proposer]``
-slot's CLI from ``loop/settings.toml`` (#81), through its adapter in ``loop.proposers``, in
-a container of its own and never on the host, with the prompt on stdin, for at most
-``--timeout`` seconds an attempt (two hours by default). The container holds only:
+slot's CLI through ``loop.proposers`` inside an isolated container with the prompt on
+stdin for at most ``--timeout`` seconds per attempt. The container holds only:
 
-- ``/work``: an export of the baseline commit, no Git folder, for it to edit;
-- ``/pack``: a read-only copy of the evidence pack;
-- ``/analysis``, for the trace-analysis skill's files, and ``/out``, for ``proposal.json``;
-- the CLI's login, as its adapter mounts it, or its provider's key, passed by name.
+- ``/work``: a clean export of the harness source at the baseline commit (no ``.git``
+  folder; for ``in_repo_dir``, only the declared harness subdirectory is exported);
+- ``/pack``: a read-only copy of the validated climb-only evidence pack (plus
+  ``proposals.json``);
+- ``/out``: an empty writable directory for ``proposal.json``;
+- the proposer CLI's login mount or provider API key passed by name.
 
-So this repository's ``jobs/``, ``artifacts/``, ``loop-runs/`` and ``confirmations/``, and
-anything held out, are out of its reach: the CLIs' own sandboxes limit only what they write.
-The container reaches the network, for the CLI's model; a hostile proposer could send its
-login elsewhere, as a hostile review case could. Its image, built on first use from the
-reviewer's pinned Node image and Python with the CLI at a pinned version, holds no Daydream.
-The result records the slot.
+Check and held-out case lists, ``loop-runs/``, ``confirmations/``, and non-proposer
+credentials never enter the container.
 
-The loop then copies the edited files into the worktree, refusing a link or special file
-that the baseline doesn't have, a ``.git`` entry, and a path that leaves the worktree,
-and commits them once with the ``message`` from ``proposal.json``. Git runs with hooks
-off, so nothing the proposer wrote runs.
-
-The prompt joins ``loop/proposer.md``, the container's paths, the diff limits and the
-guard's protected paths, ``loop.ledger ideas`` for every run in ``loop-runs/``, and
-``loop/seeds.md``. An attempt is refused when the proposer fails or times out, when it
-changed nothing, when ``proposal.json`` is invalid or doesn't list the commit's files,
-when the commit's ``git patch-id --stable`` equals an earlier iteration's that wasn't
-invalid, or when its
-category and files equal a rejected iteration's that ``differs_from`` doesn't name. A
-refusal resets the worktree and the copy to the baseline and runs the proposer again
-with every refusal so far; after ``max_proposal_attempts`` it gives up. Each attempt's
-prompt and output stay in ``.cache/loop/logs/<run>-<n>/``.
+The loop validates the four-field ``diagnosis`` and all proposal fields, applies the edited
+files into the worktree (refusing symlinks, special files, ``.git`` entries, and path
+escapes), and commits them once with ``proposal['message']``. Git runs with hooks off.
 
 Prints JSON for the ledger and exits 0 with a proposal, 1 without one, or 2 with an
-``error`` when it couldn't set up or run the step.
+``error`` when setup or execution fails.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 import io
 import json
 import os
@@ -58,29 +45,36 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from typing import Any
 
-from loop import evidence, guard, ledger, proposers, settings
+from loop import contract, evidence, guard, ledger, proposers, settings
 
 ROOT = Path(__file__).resolve().parents[1]
-CLONE_URL = 'https://github.com/existential-birds/daydream'
-PROMPT, SEEDS = Path(__file__).with_name('proposer.md'), Path(__file__).with_name('seeds.md')
-SKILL = '.agents/skills/daydream-trace-analysis'
+PROMPT = Path(__file__).with_name('proposer.md')
+SEEDS = Path(__file__).with_name('seeds.md')
 TIMEOUT_SECONDS = 2 * 60 * 60
-# Passed into the container: the proxy the agent reaches its model through.
+# Passed into the container: network proxy variables if configured on the host.
 ENVIRONMENT = ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'NO_PROXY', 'no_proxy')
-# Where the container sees each folder, and the variables naming them.
-PATHS = dict(WORK='/work', PACK='/pack', ANALYSIS='/analysis', PROPOSAL='/out/proposal.json')
+# Where the container sees the two inputs (/work, /pack) and the proposal output (/out).
+PATHS = dict(WORK='/work', PACK='/pack', PROPOSAL='/out/proposal.json')
 # Larger than any source file the harness holds; reading it whole stays cheap.
 MAX_FILE_BYTES = 5 * 1024 * 1024
 # A Conventional Commit's first line.
-MESSAGE = re.compile(r'(build|chore|docs|feat|fix|perf|refactor|style|test)(\([a-z0-9._/-]+\))?!?: \S.*')
-# The trace-analysis skill's categories (scripts/reports.py's CATEGORIES in Daydream 0.37.0).
-CATEGORIES = ('environment_scope', 'investigation_loop', 'handoff_loss', 'verification_gap',
-              'budget_allocation', 'finding_quality', 'backend_lifecycle', 'capture_failure')
-FIELDS = {'hypothesis', 'category', 'change', 'prediction', 'quality_guardrails', 'rejection_criterion',
-          'evidence', 'files', 'message'}
-# The skill's limits on a text and on a pattern name.
-MAX_TEXT, MAX_PATTERN = 2000, 80
+MESSAGE = re.compile(r'(build|chore|docs|feat|perf|refactor|style|test)(\([a-z0-9._/-]+\))?!?: \S.*')
+DIAGNOSIS_FIELDS = ('bottleneck_stage', 'intended_behaviour', 'observed_signal', 'corrective_edit')
+FIELDS = {
+    'hypothesis',
+    'category',
+    'diagnosis',
+    'change',
+    'prediction',
+    'quality_guardrails',
+    'rejection_criterion',
+    'evidence',
+    'files',
+    'message',
+}
+MAX_TEXT, MAX_PATTERN, MAX_STAGE = 2000, 80, 200
 
 
 def _text(value: object, name: str, limit: int = MAX_TEXT) -> str:
@@ -99,10 +93,50 @@ def _texts(value: object, name: str) -> list[str]:
     return value
 
 
-def read_proposal(path: Path, pack: Path) -> dict:
-    """The proposer's proposal.json, checked on its own and against the pack."""
+def _validate_bottleneck_stage(stage: str, declared: Sequence[str]) -> None:
+    declared_set = set(declared)
+    if stage in declared_set:
+        return
+    if '->' in stage:
+        parts = [part.strip() for part in stage.split('->')]
+        if len(parts) == 2 and parts[0] in declared_set and parts[1] in declared_set and parts[0] != parts[1]:
+            return
+    raise ValueError(
+        f'proposal.json: diagnosis.bottleneck_stage {stage!r} must name a declared stage in '
+        f'{list(declared)} or an edge "stage_a->stage_b"'
+    )
+
+
+def _validate_diagnosis(
+    diagnosis: object,
+    pack: Path,
+    loaded: settings.Settings | contract.AgentSettings | None,
+) -> None:
+    if not isinstance(diagnosis, dict):
+        raise ValueError('proposal.json: diagnosis must be a JSON object')
+    if missing := sorted(set(DIAGNOSIS_FIELDS) - set(diagnosis)):
+        raise ValueError(f'proposal.json: diagnosis lacks {missing}')
+    if unknown := sorted(set(diagnosis) - set(DIAGNOSIS_FIELDS)):
+        raise ValueError(f'proposal.json: diagnosis has unknown fields {unknown}')
+    bottleneck = _text(diagnosis['bottleneck_stage'], 'diagnosis.bottleneck_stage', MAX_STAGE)
+    _text(diagnosis['intended_behaviour'], 'diagnosis.intended_behaviour')
+    observed = _text(diagnosis['observed_signal'], 'diagnosis.observed_signal')
+    _text(diagnosis['corrective_edit'], 'diagnosis.corrective_edit')
+    if loaded is not None:
+        _validate_bottleneck_stage(bottleneck, loaded.stage_names)
+    evidence.validate_observed_signal(observed, pack)
+
+
+def read_proposal(
+    path: Path,
+    pack: Path,
+    loaded: settings.Settings | contract.AgentSettings | None = None,
+    *,
+    categories: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Read ``proposal.json`` and validate schema, diagnosis, stage names, and pack evidence IDs."""
     try:
-        proposal = json.loads(path.read_text(), parse_constant=ledger._refuse_constant)
+        proposal = json.loads(path.read_text(encoding='utf-8'), parse_constant=ledger._refuse_constant)
     except FileNotFoundError:
         raise ValueError(f'No proposal.json at {path}') from None
     except (OSError, ValueError) as error:
@@ -111,14 +145,20 @@ def read_proposal(path: Path, pack: Path) -> dict:
         raise ValueError('proposal.json must hold one JSON object')
     if missing := sorted(FIELDS - set(proposal)):
         raise ValueError(f'proposal.json lacks {missing}')
-    if unknown := sorted(set(proposal) - FIELDS - {'differs_from'}):
+    if unknown := sorted(set(proposal) - FIELDS - {'differs_from', 'schema_version'}):
         raise ValueError(f'proposal.json has unknown fields {unknown}')
+    if 'schema_version' in proposal and proposal['schema_version'] != contract.SCHEMA_VERSIONS['proposal']:
+        raise ValueError(
+            f"proposal.json: schema_version must be {contract.SCHEMA_VERSIONS['proposal']!r}"
+        )
     for name in ('hypothesis', 'prediction', 'rejection_criterion'):
         _text(proposal[name], name)
     if not MESSAGE.fullmatch(_text(proposal['message'], 'message').splitlines()[0]):
         raise ValueError('proposal.json: message must start with a Conventional Commit line, type(scope): summary')
-    if proposal['category'] not in CATEGORIES:
-        raise ValueError(f'proposal.json: category must be one of {list(CATEGORIES)}')
+    category = _text(proposal['category'], 'category', MAX_PATTERN)
+    if categories is not None and category not in categories:
+        raise ValueError(f'proposal.json: category must be one of {list(categories)}')
+    _validate_diagnosis(proposal['diagnosis'], pack, loaded)
     change = proposal['change']
     if not isinstance(change, dict) or set(change) != {'pattern', 'description'}:
         raise ValueError('proposal.json: change must be {"pattern": ..., "description": ...}')
@@ -127,15 +167,20 @@ def read_proposal(path: Path, pack: Path) -> dict:
     _text(change['description'], 'change.description')
     _texts(proposal['quality_guardrails'], 'quality_guardrails')
     _texts(proposal['files'], 'files')
+    explicit_ids = evidence.collect_evidence_ids(pack)
     for pointer in _texts(proposal['evidence'], 'evidence'):
-        target = PurePosixPath(pointer.split('#', 1)[0])
-        if target.is_absolute() or '..' in target.parts or not (pack / target).exists():
-            raise ValueError(f'proposal.json: evidence {pointer!r} names no file in the pack')
+        if pointer not in explicit_ids and not evidence.resolve_pointer(pack, pointer):
+            raise ValueError(f'proposal.json: evidence {pointer!r} names no file or evidence_id in the pack')
     differs = proposal.get('differs_from', [])
     if not isinstance(differs, list) or not all(
-            isinstance(item, dict) and set(item) == {'run', 'iteration', 'how'} and isinstance(item['run'], str)
-            and type(item['iteration']) is int and isinstance(item['how'], str) and item['how'].strip()
-            for item in differs):
+        isinstance(item, dict)
+        and set(item) == {'run', 'iteration', 'how'}
+        and isinstance(item['run'], str)
+        and type(item['iteration']) is int
+        and isinstance(item['how'], str)
+        and item['how'].strip()
+        for item in differs
+    ):
         raise ValueError('proposal.json: differs_from must be a list of {"run", "iteration", "how"}')
     return proposal
 
@@ -149,134 +194,310 @@ def patch_id(repository: Path, base: str, commit: str) -> str:
 
 def diff_size(repository: Path, base: str, commit: str) -> tuple[list[str], int]:
     """The files the commit changes and its lines added and deleted, as the guard counts them."""
-    records = [record.split('\t', 2) for record in
-               guard.git(repository, 'diff', '--numstat', '-z', '--text', *guard.DIFF, base, commit).split('\0')
-               if record]
-    return sorted(path for _, _, path in records), sum(int(count) for *counts, _ in records
-                                                        for count in counts if count != '-')
+    records = [
+        record.split('\t', 2)
+        for record in guard.git(repository, 'diff', '--numstat', '-z', '--text', *guard.DIFF, base, commit).split('\0')
+        if record
+    ]
+    return (
+        sorted(path for _, _, path in records),
+        sum(int(count) for *counts, _ in records for count in counts if count != '-'),
+    )
 
 
-def earlier_iterations(runs: list[Path]) -> list[tuple[str, dict]]:
+def earlier_iterations(runs: list[Path]) -> list[tuple[str, dict[str, Any]]]:
     return [(run.name, entry) for run in runs for entry in ledger.read(run) if entry['kind'] == 'iteration']
 
 
-def check_attempt(worktree: Path, base: str, commit: str, proposal: dict, pack: Path,
-                  earlier: list[tuple[str, dict]]) -> dict:
-    """The attempt's commit checked against the proposal and earlier iterations, or a ValueError saying why it is
-    refused."""
+def earlier_proposals_summary(runs: list[Path]) -> list[dict[str, Any]]:
+    """Structured list of earlier proposals with their verdicts (and confirmations) for the pack."""
+    summaries: list[dict[str, Any]] = []
+    for run in runs:
+        entries = ledger.read(run)
+        confirmations = {
+            ledger._body(entry)['iteration']: ledger._body(entry)['verdict']
+            for entry in entries
+            if entry['kind'] == 'confirmation'
+        }
+        for entry in entries:
+            if entry['kind'] != 'iteration':
+                continue
+            body = ledger._body(entry)
+            item: dict[str, Any] = {
+                'run': run.name,
+                'iteration': body['iteration'],
+                'verdict': body['verdict']['verdict'],
+                'reasons': list(body['verdict']['reasons']),
+                'proposal': body.get('proposal'),
+            }
+            if body['iteration'] in confirmations:
+                item['confirmation'] = confirmations[body['iteration']]
+            summaries.append(item)
+    return summaries
+
+
+def check_attempt(
+    worktree: Path,
+    base: str,
+    commit: str,
+    proposal: dict[str, Any],
+    pack: Path,
+    earlier: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """The attempt's commit checked against the proposal and earlier iterations, or a ValueError saying why."""
     files, lines = diff_size(worktree, base, commit)
     patch = patch_id(worktree, base, commit)
-    for run, entry in earlier:
+    for run, raw_entry in earlier:
+        entry = ledger._body(raw_entry)
         # An invalid iteration said nothing about its idea, which may be tried again.
         if entry['verdict']['verdict'] != 'invalid' and (entry.get('candidate') or {}).get('patch_id') == patch:
             raise ValueError(f"The change repeats the patch of {run} #{entry['iteration']}")
     if sorted(proposal['files']) != files:
-        raise ValueError(f"proposal.json: files must list exactly the files the change touches, {files}")
+        raise ValueError(f'proposal.json: files must list exactly the files the change touches, {files}')
     named = {(item['run'], item['iteration']) for item in proposal.get('differs_from', [])}
-    for run, entry in earlier:
+    for run, raw_entry in earlier:
+        entry = ledger._body(raw_entry)
         before = entry.get('proposal') or {}
-        if (entry['verdict']['verdict'] == 'rejected' and before.get('category') == proposal['category']
-                and sorted(before.get('files', [])) == files and (run, entry['iteration']) not in named):
-            raise ValueError(f"Category {proposal['category']} and files {files} are those of rejected "
-                             f"{run} #{entry['iteration']}; change something else, or name it in differs_from "
-                             'and say how this differs')
+        if (
+            entry['verdict']['verdict'] == 'rejected'
+            and before.get('category') == proposal['category']
+            and sorted(before.get('files', [])) == files
+            and (run, entry['iteration']) not in named
+        ):
+            raise ValueError(
+                f"Category {proposal['category']} and files {files} are those of rejected "
+                f'{run} #{entry["iteration"]}; change something else, or name it in differs_from '
+                'and say how this differs'
+            )
     return dict(proposal=proposal, commit=commit, patch_id=patch, diff=dict(files=len(files), lines=lines))
 
 
-def prompt(branch: str, base: str, ideas: list[str], loaded: settings.Settings) -> str:
-    """Everything the proposer is told, except the refusals of earlier attempts."""
-    variables = ''.join(f'    {name}={path}\n' for name, path in (PATHS | dict(SKILL=f"{PATHS['WORK']}/{SKILL}")).items())
-    return f"""{PROMPT.read_text()}
-## This iteration
+def _format_guards(loaded: settings.Settings) -> str:
+    lines: list[str] = []
+    for g in loaded.guards:
+        if g.margin_kind == 'ratio':
+            lines.append(f'  - `{g.name}` ({g.metric}, {g.direction}, ratio <= {g.margin_value}x baseline)')
+        elif g.margin_kind == 'absolute':
+            lines.append(f'  - `{g.name}` ({g.metric}, {g.direction}, margin {g.margin_value})')
+        else:
+            lines.append(f'  - `{g.name}` ({g.metric}, {g.direction}, noise-derived {g.noise_key or g.name})')
+    return '\n'.join(lines)
 
-`$WORK` is a copy of Daydream at the baseline commit `{base}`, which becomes the
-branch `{branch}`. It is not a Git repository: edit the files, and the loop commits
-them. Each shell command starts afresh, so set the variables it uses:
+
+def prompt(
+    branch: str,
+    base: str,
+    ideas: list[str],
+    loaded: settings.Settings,
+    *,
+    agent_prompt: Path | None = None,
+    seeds: Path | None = None,
+) -> str:
+    """Everything the proposer is told, except the refusals of earlier attempts."""
+    core_prompt = PROMPT.read_text(encoding='utf-8').rstrip()
+    resolved_agent_prompt = agent_prompt or (loaded.path.parent / 'proposer.md')
+    agent_section = (
+        '\n\n' + resolved_agent_prompt.read_text(encoding='utf-8').strip()
+        if resolved_agent_prompt.is_file()
+        else ''
+    )
+    resolved_seeds = seeds or (loaded.path.parent / 'seeds.md')
+    if not resolved_seeds.is_file():
+        resolved_seeds = SEEDS
+    seeds_section = resolved_seeds.read_text(encoding='utf-8').strip() if resolved_seeds.is_file() else ''
+
+    variables = ''.join(f'    {name}={path}\n' for name, path in PATHS.items())
+    harness = loaded.harness
+    layout_note = (
+        f'the `{harness.location}` harness directory of `{loaded.name}`'
+        if harness.layout == 'in_repo_dir'
+        else f'the `{loaded.name}` harness'
+    )
+    editable_note = (
+        f"- Only change paths matching: {', '.join(f'`{rule}`' for rule in harness.editable_paths)}.\n"
+        if harness.editable_paths
+        else ''
+    )
+    protected_rules = harness.protected_paths
+    protected_line = (
+        f"- Never change these paths: {', '.join(f'`{rule}`' for rule in protected_rules)}.\n"
+        if protected_rules
+        else ''
+    )
+    stages = ', '.join(f'`{stage}`' for stage in loaded.stage_names)
+    parts = [
+        core_prompt + agent_section,
+        f"""## This iteration
+
+`$WORK` is a clean copy of {layout_note} at the baseline commit `{base}`, which becomes
+branch `{branch}`. It is not a Git repository: edit the files, and the loop commits them.
+Each shell command starts afresh, so set the variables it uses:
 
 {variables}
-`$PACK` is a read-only copy of the evidence pack; `$ANALYSIS` is yours for the skill's
-files; write `proposal.json` at `$PROPOSAL`.
+`$PACK` is a read-only copy of the climb-only evidence pack (check and held-out cases are
+excluded); write `proposal.json` at `$PROPOSAL`.
+
+Declared stages (`diagnosis.bottleneck_stage` must name one of these or `stage_a->stage_b`):
+{stages}
+
+Optimization target: `{loaded.primary_metric.direction}` `{loaded.primary_metric.name}` (target gain {loaded.primary_metric.target_gain}).
+Non-regression guards:
+{_format_guards(loaded)}
 
 Limits:
 
-- At most {loaded['max_diff_files']} files and {loaded['max_diff_lines']} lines changed (added plus deleted), and no binary file.
-- Never change these paths: {', '.join(f'`{rule}`' for rule in guard.PROTECTED)}.
-- Never change these files, in any folder: {', '.join(f'`{name}`' for name in sorted(guard.SETTINGS_FILES))}.
-- Add no link and no `.git` entry.
-- A candidate whose reviews cost more than {loaded['max_cost_ratio']} times the baseline's is held for a person.
+- At most {harness.max_diff_files} files and {harness.max_diff_lines} lines changed (added plus deleted), and no binary file.
+{editable_note}{protected_line}- Never change these files, in any folder: {', '.join(f'`{name}`' for name in sorted(guard.GIT_SETTINGS_FILES))}.
+- Add no link and no `.git` entry.""",
+        f"""## Ideas tried before
 
-## Ideas tried before
+One line each: run and iteration, verdict, category, hypothesis, files and reasons (full records are in `$PACK/proposals.json`).
 
-One line each: run and iteration, verdict, category, hypothesis, files and reasons.
+{chr(10).join(f'- {line}' for line in ideas) or 'None yet.'}""",
+    ]
+    if seeds_section:
+        parts.append(seeds_section)
+    return '\n\n'.join(parts) + '\n'
 
-{chr(10).join(f'- {line}' for line in ideas) or 'None yet.'}
 
-{SEEDS.read_text()}"""
-
-
-def refusal_text(refusals: list[dict]) -> str:
+def refusal_text(refusals: list[dict[str, Any]]) -> str:
     if not refusals:
         return ''
     lines = ''.join(f"- Attempt {refusal['attempt']}: {refusal['reason']}\n" for refusal in refusals)
-    return ('\n## Refused attempts\n\nThese attempts were refused, and `$WORK` is back at the baseline. '
-            f'Fix what was refused:\n\n{lines}')
+    return (
+        '\n## Refused attempts\n\nThese attempts were refused, and `$WORK` is back at the baseline. '
+        f'Fix what was refused:\n\n{lines}'
+    )
 
 
-def clone(root: Path, url: str, baseline: str) -> tuple[Path, str]:
+def clone(root: Path, url: str, baseline: str, *, cache_name: str = 'harness') -> tuple[Path, str]:
     """The loop's own clone, made if absent and fetched, and the baseline commit in it."""
-    repository = root / '.cache/loop/daydream'
+    repository = root / '.cache/loop' / cache_name
     if not (repository / '.git').exists():
         repository.parent.mkdir(parents=True, exist_ok=True)
         guard.git(repository.parent, 'clone', '--quiet', '--no-checkout', url, str(repository))
     guard.git(repository, 'fetch', '--quiet', '--tags', '--force', '--prune', 'origin')
     # A name resolves as the remote has it now, never as the clone first saw it.
-    candidates = [baseline] if re.fullmatch(r'[0-9a-f]{7,64}', baseline) else [f'refs/remotes/origin/{baseline}',
-                                                                               f'refs/tags/{baseline}']
+    candidates = (
+        [baseline]
+        if re.fullmatch(r'[0-9a-f]{7,64}', baseline)
+        else [f'refs/remotes/origin/{baseline}', f'refs/tags/{baseline}']
+    )
     for candidate in candidates:
         try:
-            return repository, guard.git(repository, 'rev-parse', '--verify', '--end-of-options',
-                                         f'{candidate}^{{commit}}').strip()
+            return repository, guard.git(
+                repository, 'rev-parse', '--verify', '--end-of-options', f'{candidate}^{{commit}}'
+            ).strip()
         except RuntimeError:
             continue
     raise ValueError(f'No commit, remote branch or tag {baseline!r} in {url}')
 
 
+def _discover_repo_root(start: Path, fallback: Path) -> str:
+    for probe in (start, fallback):
+        if probe.exists():
+            try:
+                return guard.git(probe, 'rev-parse', '--show-toplevel').strip()
+            except RuntimeError:
+                continue
+    raise ValueError(f'Unable to determine git repository for in_repo_dir harness from {start} or {fallback}')
+
+
+def prepare_repository(
+    loaded: settings.Settings,
+    baseline: str | None,
+    root: Path,
+    *,
+    url: str | None = None,
+) -> tuple[Path, str, str | None]:
+    """Resolve the harness clone, baseline commit, and optional ``in_repo_dir`` subdirectory."""
+    harness = loaded.harness
+    target_rev = baseline or harness.baseline_commit
+    if harness.layout == 'external_repo':
+        source_url = url or harness.location
+        repo_name = PurePosixPath(harness.location.rstrip('/')).name.removesuffix('.git') or loaded.name
+        repository, base = clone(root, source_url, target_rev, cache_name=repo_name)
+        return repository, base, None
+    if harness.layout == 'in_repo_dir':
+        rel = PurePosixPath(harness.location.strip('/'))
+        subdir = rel.as_posix()
+        if not subdir or subdir == '.' or rel.is_absolute() or '..' in rel.parts:
+            raise ValueError(f'Invalid harness.location for in_repo_dir: {harness.location!r}')
+        source_url = url or _discover_repo_root(loaded.path.parent, root)
+        repository, base = clone(root, source_url, target_rev, cache_name=loaded.name)
+        if not guard.git(repository, 'ls-tree', '-d', '--name-only', base, '--', subdir).strip():
+            raise ValueError(f'Harness directory {subdir!r} not found at commit {base}')
+        return repository, base, subdir
+    raise ValueError(f'Unsupported harness.layout: {harness.layout!r}')
+
+
 def image(chosen: proposers.Adapter) -> str:
     """The adapter's image, built from its Dockerfile when absent."""
     if subprocess.run(['docker', 'image', 'inspect', chosen.image], capture_output=True).returncode:
-        subprocess.run(['docker', 'build', '--quiet', '--tag', chosen.image, '-'], input=chosen.dockerfile.encode(),
-                       check=True, capture_output=True)
+        subprocess.run(
+            ['docker', 'build', '--quiet', '--tag', chosen.image, '-'],
+            input=chosen.dockerfile.encode(),
+            check=True,
+            capture_output=True,
+        )
     return chosen.image
 
 
-def container(slot: dict, scratch: Path, name: str) -> list[str]:
-    """The docker command running the slot's CLI with only its folders and its login mounted."""
+def container(slot: dict[str, str], scratch: Path, name: str) -> list[str]:
+    """The docker command running the slot's CLI with only the two inputs, output, and login."""
     chosen = proposers.adapter(slot)
     access = chosen.login(slot, scratch / 'login')
-    mounts = [(scratch / 'work', PATHS['WORK'], 'rw'), (scratch / 'evidence', PATHS['PACK'], 'ro'),
-              (scratch / 'analysis', PATHS['ANALYSIS'], 'rw'), (scratch / 'out', '/out', 'rw'),
-              *[(mount.source, mount.target, mount.mode) for mount in access.mounts]]
-    variables = {name: os.environ[name] for name in ENVIRONMENT if name in os.environ} | dict(
-        HOME='/tmp', **PATHS) | dict(access.variables)
-    return ['docker', 'run', '--rm', '--interactive', '--init', '--name', name, '--workdir', PATHS['WORK'],
-            # As the operator, so every file it leaves can be removed; with no privileges to gain.
-            '--user', f'{os.getuid()}:{os.getgid()}', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--pids-limit', '1024', '--memory', '8g',
-            *[part for source, target, mode in mounts for part in ('--volume', f'{source}:{target}:{mode}')],
-            *[part for key, value in variables.items() for part in ('--env', f'{key}={value}')],
-            *[part for key in access.passed for part in ('--env', key)],
-            image(chosen), *chosen.command(slot)]
+    mounts = [
+        (scratch / 'work', PATHS['WORK'], 'rw'),
+        (scratch / 'evidence', PATHS['PACK'], 'ro'),
+        (scratch / 'out', '/out', 'rw'),
+        *[(mount.source, mount.target, mount.mode) for mount in access.mounts],
+    ]
+    variables = (
+        {key: os.environ[key] for key in ENVIRONMENT if key in os.environ}
+        | dict(HOME='/tmp', **PATHS)
+        | dict(access.variables)
+    )
+    return [
+        'docker',
+        'run',
+        '--rm',
+        '--interactive',
+        '--init',
+        '--name',
+        name,
+        '--workdir',
+        PATHS['WORK'],
+        # As the operator, so every file it leaves can be removed; with no privileges to gain.
+        '--user',
+        f'{os.getuid()}:{os.getgid()}',
+        '--cap-drop',
+        'ALL',
+        '--security-opt',
+        'no-new-privileges',
+        '--pids-limit',
+        '1024',
+        '--memory',
+        '8g',
+        *[part for source, target, mode in mounts for part in ('--volume', f'{source}:{target}:{mode}')],
+        *[part for key, value in variables.items() for part in ('--env', f'{key}={value}')],
+        *[part for key in access.passed for part in ('--env', key)],
+        image(chosen),
+        *chosen.command(slot),
+    ]
 
 
 def stop(name: str) -> None:
     subprocess.run(['docker', 'rm', '--force', name], capture_output=True)
 
 
-def export(repository: Path, base: str, target: Path) -> None:
-    """The baseline's tracked files, with no Git folder, for the proposer to edit."""
+def export(repository: Path, base: str, target: Path, *, subdir: str | None = None) -> None:
+    """The baseline's tracked harness files, with no Git folder, for the proposer to edit."""
     target.mkdir()
-    archive = subprocess.run([guard.GIT, *guard.GIT_OPTIONS, '-C', str(repository), 'archive', '--format=tar', base],
-                             capture_output=True, check=True, env=os.environ | guard.ISOLATED).stdout
+    cmd = [guard.GIT, *guard.GIT_OPTIONS, '-C', str(repository), 'archive', '--format=tar', base]
+    if subdir is not None:
+        cmd.extend(['--', subdir])
+    archive = subprocess.run(cmd, capture_output=True, check=True, env=os.environ | guard.ISOLATED).stdout
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(target, filter='tar')
 
@@ -295,12 +516,24 @@ def _entries(folder: Path) -> dict[str, os.stat_result]:
     return found
 
 
-def apply(work: Path, worktree: Path) -> None:
-    """Make the worktree's files the proposer's edited copy, refusing what a review change can't be."""
+def _under_subdir(path: str, subdir: str | None) -> bool:
+    if subdir is None:
+        return True
+    return path == subdir or path.startswith(f'{subdir}/')
+
+
+def apply(work: Path, worktree: Path, *, subdir: str | None = None) -> None:
+    """Make the worktree's harness files the proposer's edited copy, refusing unsafe paths."""
     edited, current = _entries(work), _entries(worktree)
     # The worktree's own .git file is Git's, not part of the change.
-    current = {path: info for path, info in current.items() if path != '.git' and not path.startswith('.git/')}
+    current = {
+        path: info
+        for path, info in current.items()
+        if path != '.git' and not path.startswith('.git/') and _under_subdir(path, subdir)
+    }
     for path, info in edited.items():
+        if subdir is not None and not _under_subdir(path, subdir):
+            raise ValueError(f'The change writes outside harness directory {subdir}: {path}')
         # Casefolded: on a disk that ignores case, as macOS's does by default, .GIT is .git.
         if '.git' in (part.casefold() for part in PurePosixPath(path).parts):
             raise ValueError(f'The change adds a .git entry: {path}')
@@ -313,7 +546,7 @@ def apply(work: Path, worktree: Path) -> None:
             raise ValueError(f'The change adds a special file: {path}')
         elif path in current and stat.S_ISLNK(current[path].st_mode):
             raise ValueError(f'The change replaces a link with a file: {path}')
-    for path, info in current.items():
+    for path in current:
         if path not in edited:
             (worktree / path).unlink()
     for path, info in edited.items():
@@ -323,7 +556,7 @@ def apply(work: Path, worktree: Path) -> None:
         if not target.parent.resolve().is_relative_to(worktree.resolve()):
             raise ValueError(f'The change writes outside the worktree: {path}')
         if target.exists() and os.path.samefile(target, worktree / '.git'):
-            raise ValueError(f'The change writes over the worktree\'s Git file: {path}')
+            raise ValueError("The change writes over the worktree's Git file: " + path)
         if target.is_dir() and not target.is_symlink():
             # A folder of the baseline replaced by a file; its files were deleted above.
             shutil.rmtree(target)
@@ -340,20 +573,39 @@ def commit_change(worktree: Path, message: str) -> str:
     if not guard.git(worktree, 'status', '--porcelain'):
         raise ValueError('The proposer changed nothing; change one thing in $WORK')
     # Set as variables, which outrank any identity in the operator's environment or configuration.
-    identity = {f'GIT_{role}_{key}': value for role in ('AUTHOR', 'COMMITTER')
-                for key, value in (('NAME', 'Daydream loop proposer'), ('EMAIL', 'proposer@daydream-loop.invalid'))}
-    guard.git(worktree, 'commit', '--quiet', '--no-verify', '--file=-', input=message.rstrip('\n') + '\n',
-              environment=identity)
+    identity = {
+        f'GIT_{role}_{key}': value
+        for role in ('AUTHOR', 'COMMITTER')
+        for key, value in (('NAME', 'Loop proposer'), ('EMAIL', 'proposer@loop.invalid'))
+    }
+    guard.git(
+        worktree,
+        'commit',
+        '--quiet',
+        '--no-verify',
+        '--file=-',
+        input=message.rstrip('\n') + '\n',
+        environment=identity,
+    )
     return guard.git(worktree, 'rev-parse', 'HEAD').strip()
 
 
-def copy_pack(pack: Path, target: Path) -> None:
-    """A read-only copy of the evidence pack, refusing links and anything that isn't one."""
-    if not (pack / 'index.json').is_file() or not (pack / 'labels.jsonl').is_file():
-        raise ValueError(f'{pack} is not an evidence pack from python -m loop.evidence')
-    if links := [path for path in pack.rglob('*') if path.is_symlink()]:
-        raise ValueError(f'Refusing an evidence pack with links: {links[0]}')
+def copy_pack(
+    pack: Path,
+    target: Path,
+    loaded: settings.Settings | contract.AgentSettings,
+    *,
+    earlier_proposals: Sequence[Mapping[str, Any]] | None = None,
+) -> None:
+    """A validated, climb-only, read-only copy of the evidence pack, refusing links and non-climb cases."""
+    evidence.validate_pack(pack, loaded)
     shutil.copytree(pack, target)
+    if earlier_proposals is not None or not (target / 'proposals.json').exists():
+        proposals_path = target / 'proposals.json'
+        if proposals_path.exists():
+            proposals_path.chmod(0o644)
+        target.chmod(0o755)
+        evidence._write_json(proposals_path, list(earlier_proposals or ()))
     evidence._set_mode(target, 0o444, 0o555)
 
 
@@ -365,45 +617,84 @@ def _remove(folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
-def propose(run: str, baseline: str, pack: Path, loaded: settings.Settings, *, root: Path = ROOT,
-            url: str = CLONE_URL, timeout: float = TIMEOUT_SECONDS) -> dict:
+def propose(
+    run: str,
+    baseline: str,
+    pack: Path,
+    loaded: settings.Settings,
+    *,
+    root: Path = ROOT,
+    url: str | None = None,
+    timeout: float = TIMEOUT_SECONDS,
+    agent_prompt: Path | None = None,
+    seeds: Path | None = None,
+    categories: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Run the proposer until it makes an acceptable change or uses up its attempts."""
     runs = sorted(path.parent for path in (root / 'loop-runs').glob('*/ledger.jsonl'))
     earlier = earlier_iterations(runs)
-    n = 1 + max((entry['iteration'] for name, entry in earlier if name == run), default=0)
+    n = 1 + max((ledger._body(entry)['iteration'] for name, entry in earlier if name == run), default=0)
     slot = loaded['proposer']
     proposers.adapter(slot)
-    repository, base = clone(root, url, baseline)
+    repository, base, subdir = prepare_repository(loaded, baseline, root, url=url)
     branch, worktree = f'loop/{run}/{n}', root / '.cache/loop/worktrees' / f'{run}-{n}'
     guard.git(repository, 'worktree', 'prune')
     if worktree.exists() or guard.git(repository, 'branch', '--list', branch).strip():
-        raise ValueError(f'{worktree} or the branch {branch} already exists: iteration {n} was proposed '
-                         'without a ledger entry. Record it, or remove both')
+        raise ValueError(
+            f'{worktree} or the branch {branch} already exists: iteration {n} was proposed '
+            'without a ledger entry. Record it, or remove both'
+        )
     logs = root / '.cache/loop/logs' / f'{run}-{n}'
     scratch, made = Path(tempfile.mkdtemp(prefix='loop-propose-')), False
     try:
-        copy_pack(Path(pack), scratch / 'evidence')
+        copy_pack(
+            Path(pack),
+            scratch / 'evidence',
+            loaded,
+            earlier_proposals=earlier_proposals_summary(runs),
+        )
         guard.git(repository, 'worktree', 'add', '--quiet', '-b', branch, str(worktree), base)
         made = True
         logs.mkdir(parents=True, exist_ok=True)
         ideas = ledger.ideas(runs)
-        result = dict(run=run, iteration=n, proposer=slot, baseline=base, branch=branch, worktree=str(worktree),
-                      logs=str(logs),
-                      proposal=None, commit=None, patch_id=None, diff=None, attempts=0, refusals=[])
+        result: dict[str, Any] = dict(
+            run=run,
+            iteration=n,
+            proposer=slot,
+            baseline=base,
+            branch=branch,
+            worktree=str(worktree),
+            logs=str(logs),
+            proposal=None,
+            commit=None,
+            patch_id=None,
+            diff=None,
+            attempts=0,
+            refusals=[],
+        )
         for attempt in range(1, loaded['max_proposal_attempts'] + 1):
             result['attempts'] = attempt
-            for folder in ('work', 'analysis', 'out', 'login'):
+            for folder in ('work', 'out', 'login'):
                 _remove(scratch / folder)
-            export(repository, base, scratch / 'work')
-            for folder in ('analysis', 'out', 'login'):
+            export(repository, base, scratch / 'work', subdir=subdir)
+            for folder in ('out', 'login'):
                 (scratch / folder).mkdir()
             stdin = logs / f'attempt-{attempt}.prompt.md'
-            stdin.write_text(prompt(branch, base, ideas, loaded) + refusal_text(result['refusals']))
+            stdin.write_text(
+                prompt(branch, base, ideas, loaded, agent_prompt=agent_prompt, seeds=seeds)
+                + refusal_text(result['refusals']),
+                encoding='utf-8',
+            )
             name = f'loop-propose-{run}-{n}-{attempt}'
             try:
-                returncode, _ = guard.run_bounded(launch(slot, scratch, name), scratch,
-                                                  dict(os.environ), logs / f'attempt-{attempt}.log', timeout,
-                                                  stdin=stdin)
+                returncode, _ = guard.run_bounded(
+                    launch(slot, scratch, name),
+                    scratch,
+                    dict(os.environ),
+                    logs / f'attempt-{attempt}.log',
+                    timeout,
+                    stdin=stdin,
+                )
             finally:
                 stop(name)
             try:
@@ -411,8 +702,13 @@ def propose(run: str, baseline: str, pack: Path, loaded: settings.Settings, *, r
                     raise ValueError(f'The proposer ran past {timeout} seconds')
                 if returncode:
                     raise ValueError(f'The proposer exited {returncode}')
-                proposal = read_proposal(scratch / 'out/proposal.json', scratch / 'evidence')
-                apply(scratch / 'work', worktree)
+                proposal = read_proposal(
+                    scratch / 'out/proposal.json',
+                    scratch / 'evidence',
+                    loaded,
+                    categories=categories,
+                )
+                apply(scratch / 'work', worktree, subdir=subdir)
                 commit = commit_change(worktree, proposal['message'])
                 return result | check_attempt(worktree, base, commit, proposal, scratch / 'evidence', earlier)
             except (ValueError, RuntimeError, OSError, MemoryError) as error:
@@ -437,15 +733,22 @@ launch = container
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--run', required=True, type=ledger._run_name, help='The run, a folder name under loop-runs/')
-    parser.add_argument('--baseline', required=True, help='The Daydream commit to change')
-    parser.add_argument('--evidence', required=True, type=Path, help='The evidence pack from python -m loop.evidence')
+    parser.add_argument('--baseline', default=None, help='The baseline commit to change (defaults to harness.baseline_commit)')
+    parser.add_argument('--evidence', required=True, type=Path, help='The climb evidence pack folder')
     parser.add_argument('--timeout', type=float, default=TIMEOUT_SECONDS, help='Seconds each proposer attempt may run')
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
         loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
-        result = propose(arguments.run, arguments.baseline, arguments.evidence, loaded,
-                         root=ROOT, url=CLONE_URL, timeout=arguments.timeout)
+        baseline = arguments.baseline or loaded.harness.baseline_commit
+        result = propose(
+            arguments.run,
+            baseline,
+            arguments.evidence,
+            loaded,
+            root=ROOT,
+            timeout=arguments.timeout,
+        )
     except Exception as error:
         print(json.dumps(dict(error=f'{type(error).__name__}: {error}'), indent=2))
         return 2
