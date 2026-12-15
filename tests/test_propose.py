@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from adapters.review import evidence as review_evidence
+from benchmarks.daydream import build as daydream_build
 from loop import evidence, ledger, propose, proposers, settings
 from real_git import commit
 
@@ -534,7 +535,7 @@ def test_the_container_mounts_only_the_proposers_folders_and_the_codex_login(tmp
     assert '--rm' in command and 'CODEX_HOME=/codex' in command and not any('GITHUB' in part for part in command)
     # The image is the reviewer's pinned Node and Python with the pinned Codex CLI, and no Daydream.
     dockerfile = proposers.ADAPTERS['codex'].dockerfile
-    assert proposers.build.NODE_IMAGE in dockerfile and f"@openai/codex@{proposers.build.BUILD['codex_cli']}" in dockerfile
+    assert daydream_build.NODE_IMAGE in dockerfile and f"@openai/codex@{daydream_build.BUILD['codex_cli']}" in dockerfile
     # Defaults pass no model or effort, so the CLI's own apply.
     assert proposers.ADAPTERS['codex'].command(dict(CODEX, model='default', effort='default'))[-1] == '--skip-git-repo-check'
     (login / 'auth.json').unlink()
@@ -643,7 +644,7 @@ def test_each_proposer_adapter_builds_its_command_and_container(tmp_path, monkey
         '--no-session',
     ]
     assert '--env' in command and 'OPENROUTER_API_KEY' in command and not any('secret-value' in part for part in command)
-    assert f"@earendil-works/pi-coding-agent@{proposers.build.BUILD['pi_cli']}" in proposers.ADAPTERS['pi'].dockerfile
+    assert f"@earendil-works/pi-coding-agent@{daydream_build.BUILD['pi_cli']}" in proposers.ADAPTERS['pi'].dockerfile
     # Every CLI's image differs, and none holds Daydream.
     assert len({adapter.image for adapter in proposers.ADAPTERS.values()}) == len(proposers.ADAPTERS)
 

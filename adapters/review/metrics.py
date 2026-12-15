@@ -20,8 +20,8 @@ METRICS: tuple[str, ...] = (
     'augmented_f1',
 )
 
-# Catalog identity keys allowed to differ between baseline and candidate builds.
-DIFFERING_IDENTITY_KEYS: tuple[str, ...] = ('daydream',)
+# Catalog/summary identity keys allowed to differ between baseline and candidate builds.
+DIFFERING_IDENTITY_KEYS: tuple[str, ...] = ('daydream', 'build_id')
 
 # Display label and candidate-undefined reason template preserving review's exact reason texts.
 PRIMARY_METRIC_LABEL = 'grounded F1'

@@ -27,12 +27,12 @@ and the loop uses that cautious figure:
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 from pathlib import Path
 import statistics
 
-from benchmarks.reviewbench.metric import compute
 from loop import sets, settings, slots
 
 METRICS = ('grounded_precision', 'grounded_recall', 'grounded_f1',
@@ -72,6 +72,7 @@ def spread(values: list[float]) -> dict:
 
 def pooled(summary: dict, cases: list[str]) -> list[dict]:
     """Each round's pooled ratios over ``cases`` only, from the per-case counts."""
+    compute = importlib.import_module('benchmarks.reviewbench.metric').compute
     rounds = []
     for number in range(len(summary['rounds'])):
         rewards = [None if summary['cases'][case][number] is None else

@@ -63,13 +63,28 @@ import shutil
 import subprocess
 import sys
 
-from loop import confirm, evidence, guard, iterate, ledger, rounds, settings
+from loop import confirm, evidence, guard, ledger, paths as loop_paths, rounds, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 # benchmarks.daydream.build's CANDIDATES and loop.propose's folders, under the root.
 CANDIDATES = Path('.cache/daydream-candidates')
 WORKTREES, LOGS = Path('.cache/loop/worktrees'), Path('.cache/loop/logs')
 STAGES = ('climb', 'check')
+
+
+def _paths_for(loaded: settings.Settings | None, root: Path) -> loop_paths.AgentPaths:
+    agent = loaded.name if loaded is not None else 'review'
+    return loop_paths.agent_paths(root, agent)
+
+
+def _clone_dir(loaded: settings.Settings | None, paths: loop_paths.AgentPaths) -> Path:
+    if loaded is None or loaded.name == 'review':
+        return paths.cache_dir / 'daydream'
+    harness = loaded.agent.harness
+    if harness.layout == 'external_repo':
+        repo_name = harness.location.rstrip('/').split('/')[-1].removesuffix('.git') or loaded.name
+        return paths.cache_dir / repo_name
+    return paths.cache_dir / 'repo'
 
 
 def docker(*arguments: str) -> subprocess.CompletedProcess:
@@ -90,17 +105,54 @@ def image(trial: str) -> str:
     return f'{project if re.match("[a-z0-9]", project) else "0" + project}-main'
 
 
-def started(run: str, numbers: set[int], root: Path) -> list[int]:
+def started(run: str, numbers: set[int], root: Path, *, paths: loop_paths.AgentPaths | None = None) -> list[int]:
     """Iterations of the run with a log folder, worktree or rounds but no ledger entry."""
+    active = paths or loop_paths.agent_paths(root, 'review')
     pattern = re.compile(rf'{re.escape(run)}-(\d+)(-climb|-check)?')
-    found = {int(match[1]) for folder in (root / LOGS, root / WORKTREES, root / rounds.ARTIFACTS) if folder.is_dir()
+    found = {int(match[1]) for folder in (active.logs_dir, active.worktrees_dir, active.artifacts_dir) if folder.is_dir()
              for path in folder.iterdir() if (match := pattern.fullmatch(path.name))}
     return sorted(found - numbers)
 
 
-def _jobs(name: str, root: Path) -> list[str]:
-    path = root / rounds.ARTIFACTS / name / 'summary.json'
-    return [entry['job'] for entry in json.loads(path.read_text())['jobs']] if path.exists() else []
+def _job_names_from_eval(eval_dir: Path) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    summary_path = eval_dir / 'summary.json'
+    if summary_path.exists():
+        data = json.loads(summary_path.read_text())
+        for entry in data.get('jobs', []):
+            job = entry.get('job')
+            if isinstance(job, str) and job and job not in seen:
+                seen.add(job)
+                names.append(job)
+        for entry in data.get('rounds', []):
+            job = entry.get('job') or entry.get('job_id')
+            if isinstance(job, str) and job and job not in seen:
+                seen.add(job)
+                names.append(job)
+    state_path = eval_dir / 'state.json'
+    if state_path.exists():
+        data = json.loads(state_path.read_text())
+        for entry in data.get('jobs', []):
+            job = entry.get('job')
+            if isinstance(job, str) and job and job not in seen:
+                seen.add(job)
+                names.append(job)
+    return names
+
+
+def _jobs(name: str, root: Path, *, paths: loop_paths.AgentPaths | None = None) -> list[Path]:
+    active = paths or loop_paths.agent_paths(root, 'review')
+    eval_dir = active.artifacts_dir / name
+    found: list[Path] = []
+    for job in _job_names_from_eval(eval_dir):
+        for candidate in (eval_dir / 'jobs' / job, active.jobs_dir / job):
+            if candidate.exists() or candidate.is_symlink():
+                found.append(candidate)
+                break
+        else:
+            found.append(active.jobs_dir / job)
+    return found
 
 
 def _images(wanted: list[tuple[int, str]]) -> list[dict]:
@@ -120,7 +172,7 @@ def _images(wanted: list[tuple[int, str]]) -> list[dict]:
             for (n, name), bytes_ in zip(found, sizes.stdout.split(), strict=True)]
 
 
-def _remove(item: dict, root: Path) -> None:
+def _remove(item: dict, root: Path, *, clone_dir: Path | None = None) -> None:
     if item['kind'] == 'image':
         # Harbor removes a trial's image when the trial stops; one left behind belongs to a trial whose Harbor
         # died, and its Compose project's containers still hold it. Take the project down, then the image.
@@ -135,7 +187,15 @@ def _remove(item: dict, root: Path) -> None:
         evidence._set_mode(root / item['path'], 0o644, 0o755)
         shutil.rmtree(root / item['path'])
     elif item['kind'] == 'worktree':
-        guard.git(root / iterate.CLONE, 'worktree', 'remove', '--force', str(root / item['path']))
+        wt = root / item['path']
+        repo = clone_dir or (root / '.cache/loop/daydream')
+        if not (repo / '.git').exists() and wt.exists():
+            try:
+                common = guard.git(wt, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip()
+                repo = Path(common).parent
+            except RuntimeError:
+                pass
+        guard.git(repo, 'worktree', 'remove', '--force', str(wt))
     else:
         shutil.rmtree(root / item['path'])
 
@@ -143,68 +203,96 @@ def _remove(item: dict, root: Path) -> None:
 def prune(run: str, loaded: settings.Settings, *, dry_run: bool = False, between_iterations: bool = False,
           root: Path = ROOT) -> dict:
     """Remove, or with dry_run list, what the run's rejected and invalid iterations no longer need."""
-    entries = ledger.read(root / 'loop-runs' / run)
+    paths = _paths_for(loaded, root)
+    run_folder = paths.run_dir(run)
+    entries = ledger.read(run_folder)
     if not entries:
-        raise ValueError(f'No ledger at {root / "loop-runs" / run / "ledger.jsonl"}')
-    iterations = [entry for entry in entries if entry['kind'] == 'iteration']
+        raise ValueError(f'No ledger at {run_folder / "ledger.jsonl"}')
+    start_body = ledger._body(entries[0])
+    baseline_commit = start_body.get('baseline_commit') or (
+        start_body.get('baseline', {}).get('commit') if isinstance(start_body.get('baseline'), dict) else None
+    )
+    iterations = [ledger._body(entry) for entry in entries if entry['kind'] == 'iteration']
     numbers = {entry['iteration'] for entry in iterations}
-    if not between_iterations and (running := started(run, numbers, root)):
+    if not between_iterations and (running := started(run, numbers, root, paths=paths)):
         raise RuntimeError(f'Iteration {running[0]} of {run} has started and has no ledger entry: wait for it '
                            'to finish, or record it if it died')
-    paths, wanted = [], []
+    candidates_dir = paths.builds_dir
+    if loaded.name == 'review' and CANDIDATES != Path('.cache/daydream-candidates'):
+        candidates_dir = root / CANDIDATES
+    worktrees_dir = paths.worktrees_dir
+    if loaded.name == 'review' and WORKTREES != Path('.cache/loop/worktrees'):
+        worktrees_dir = root / WORKTREES
+    artifacts_dir = paths.artifacts_dir
+    if loaded.name == 'review' and rounds.ARTIFACTS != Path('artifacts/loop'):
+        artifacts_dir = root / rounds.ARTIFACTS
+
+    path_items, wanted = [], []
     for entry in iterations:
         n = entry['iteration']
         if entry['verdict']['verdict'] == 'accepted-on-dev':
             continue
         names = [f'{run}-{n}-{stage}' for stage in STAGES]
-        jobs = [root / rounds.JOBS / job for name in names for job in _jobs(name, root)]
-        paths += [(n, 'catalog', root / rounds.ARTIFACTS / name / 'catalog') for name in names]
-        commit = entry.get('candidate', {}).get('commit')
-        if commit and commit != entries[0]['baseline_commit']:
-            paths.append((n, 'candidate build', root / CANDIDATES / commit))
-        paths.append((n, 'worktree', root / WORKTREES / f'{run}-{n}'))
+        jobs = [job for name in names for job in _jobs(name, root, paths=paths)]
+        path_items += [(n, 'catalog', artifacts_dir / name / 'catalog') for name in names]
+        commit = (entry.get('candidate') or {}).get('commit')
+        if commit and commit != baseline_commit:
+            path_items.append((n, 'candidate build', candidates_dir / commit))
+        path_items.append((n, 'worktree', worktrees_dir / f'{run}-{n}'))
         wanted += [(n, image(trial.name)) for job in jobs if job.is_dir() for trial in sorted(job.iterdir())
                    if trial.is_dir()]
         if sum(later > n for later in numbers) >= loaded['keep_rejected_jobs']:
-            paths += [(n, 'job', job) for job in jobs]
+            path_items += [(n, 'job', job) for job in jobs]
     # Reported relative to the root; removed at root / path, whatever the working directory.
     items = [dict(iteration=n, kind=kind, path=str(path.relative_to(root)), bytes=size(path))
-             for n, kind, path in paths if path.exists() or path.is_symlink()]
+             for n, kind, path in path_items if path.exists() or path.is_symlink()]
     # The images first, since their names come from the jobs' trial folders. Docker failing to list them
     # leaves one error behind, not every other item.
     try:
         images = _images(wanted)
     except RuntimeError as error:
         images = [dict(iteration=None, kind='image', image=None, bytes=0, error=str(error))]
-    return dict(run=run) | _apply(images + items, dry_run, root)
+    return dict(run=run) | _apply(images + items, dry_run, root, clone_dir=_clone_dir(loaded, paths))
 
 
-def _in_use(root: Path, resuming: str | None) -> tuple[set[Path], set[str]]:
+def _in_use(root: Path, resuming: str | None, *, paths: loop_paths.AgentPaths | None = None) -> tuple[set[Path], set[str]]:
     """What a run whose ledger doesn't end in a stop, or the one being resumed, may still use: its ``loop.rounds``
     folders and its baseline's, and its baseline commits, whose held-out rounds ``loop.confirm`` reuses."""
-    folders, commits, runs = set(), set(), root / 'loop-runs'
+    active = paths or loop_paths.agent_paths(root, 'review')
+    folders, commits, runs = set(), set(), active.runs_dir
     summaries = {hashlib.sha256(path.read_bytes()).hexdigest(): path.parent
-                 for path in (root / rounds.ARTIFACTS).glob('*/summary.json')}
+                 for path in active.artifacts_dir.glob('*/summary.json')}
     for folder in sorted(runs.iterdir()) if runs.is_dir() else []:
         entries = ledger.read(folder) if (folder / 'ledger.jsonl').is_file() else []
         if not entries or entries[-1]['kind'] == 'stop' and folder.name != resuming:
             continue
-        start = entries[0]
-        folders |= set((root / rounds.ARTIFACTS).glob(f'{glob.escape(start["run"])}-*'))
-        if base := summaries.get(start['baseline_summary_sha256']):
-            folders |= {base, base.with_name(f'{base.name}-check')}
-        commits.add(start['baseline_commit'])
+        start = ledger._body(entries[0])
+        run_name = entries[0].get('run') or start.get('run') or folder.name
+        folders |= set(active.artifacts_dir.glob(f'{glob.escape(run_name)}-*'))
+        if base_sha := start.get('baseline_summary_sha256'):
+            if base := summaries.get(base_sha):
+                folders |= {base, base.with_name(f'{base.name}-check')}
+        if base_commit := (start.get('baseline_commit') or (
+            start.get('baseline', {}).get('commit') if isinstance(start.get('baseline'), dict) else None
+        )):
+            commits.add(base_commit)
     return folders, commits
 
 
 def _needed(folder: Path, jobs_dir: Path, in_use: tuple[set[Path], set[str]], age_days: float, at: datetime,
-            root: Path) -> bool:
+            root: Path, *, held_out_root: Path | None = None) -> bool:
     """Whether a ``loop.rounds`` folder may still be scored or read: in use, started, unconfirmed or recent."""
     folders, commits = in_use
     summary = json.loads((folder / 'summary.json').read_text())
     if folder in folders or any(entry['state'] == 'started' for entry in summary.get('jobs', [])):
         return True
-    if folder.is_relative_to(root / confirm.CONFIRMATIONS):
+    state_path = folder / 'state.json'
+    if state_path.exists():
+        state = json.loads(state_path.read_text())
+        if any(entry.get('state') == 'started' for entry in state.get('jobs', [])):
+            return True
+    held_out = held_out_root or (root / confirm.CONFIRMATIONS)
+    if folder.is_relative_to(held_out):
         # <candidate>/<benchmark> or baselines/<commit>/<benchmark>, under pilots/<N>/ for a pilot.
         side = folder.parent
         if side.parent.name == 'baselines' and side.name in commits:
@@ -218,47 +306,61 @@ def expired(loaded: settings.Settings, *, dry_run: bool = False, root: Path = RO
             resuming: str | None = None) -> dict:
     """Remove, or with dry_run list, the catalogs, jobs, images and evidence packs of every ``loop.rounds``
     folder older than ``baseline_max_age_days`` that nothing still needs, keeping every record."""
-    at, in_use, held_out = at or datetime.now(timezone.utc), _in_use(root, resuming), root / confirm.CONFIRMATIONS
-    found = [(path.parent, root / rounds.JOBS) for path in sorted((root / rounds.ARTIFACTS).glob('*/summary.json'))]
+    paths = _paths_for(loaded, root)
+    at = at or datetime.now(timezone.utc)
+    in_use = _in_use(root, resuming, paths=paths)
+    held_out = paths.confirmations_dir
+    if loaded.name == 'review' and confirm.CONFIRMATIONS != Path('confirmations'):
+        held_out = root / confirm.CONFIRMATIONS
+    artifacts_dir = paths.artifacts_dir
+    if loaded.name == 'review' and rounds.ARTIFACTS != Path('artifacts/loop'):
+        artifacts_dir = root / rounds.ARTIFACTS
+    jobs_dir_root = paths.jobs_dir
+    if loaded.name == 'review' and rounds.JOBS != Path('jobs'):
+        jobs_dir_root = root / rounds.JOBS
+    evidence_dir = paths.evidence_dir
+
+    found = [(path.parent, (path.parent / 'jobs') if (path.parent / 'jobs').is_dir() else jobs_dir_root)
+             for path in sorted(artifacts_dir.glob('*/summary.json'))]
     found += [(path.parent, path.parent / 'jobs') for path in sorted(held_out.rglob('summary.json'))
               if 'jobs' not in path.relative_to(held_out).parts]
-    paths, wanted = [], []
+    path_items, wanted = [], []
     for folder, jobs_dir in found:
-        if _needed(folder, jobs_dir, in_use, loaded['baseline_max_age_days'], at, root):
+        if _needed(folder, jobs_dir, in_use, loaded['baseline_max_age_days'], at, root, held_out_root=held_out):
             continue
         name = str(folder.relative_to(root))
-        jobs = [jobs_dir / entry['job'] for entry in json.loads((folder / 'summary.json').read_text())['jobs']]
+        jobs = [jobs_dir / job for job in _job_names_from_eval(folder)]
         wanted += [(name, image(trial.name)) for job in jobs if job.is_dir() for trial in sorted(job.iterdir())
                    if trial.is_dir()]
-        paths.append((name, 'catalog', folder / 'catalog'))
+        path_items.append((name, 'catalog', folder / 'catalog'))
         if folder.is_relative_to(held_out):
             # A confirmation's jobs folder is its own.
-            paths.append((name, 'job', jobs_dir))
+            path_items.append((name, 'job', jobs_dir))
         else:
-            paths += [(name, 'job', job) for job in jobs]
-            paths.append((name, 'evidence', root / iterate.EVIDENCE / folder.name))
+            path_items += [(name, 'job', job) for job in jobs]
+            path_items.append((name, 'evidence', evidence_dir / folder.name))
     # A pack whose baseline's summary is gone can't be used again.
-    packs = root / iterate.EVIDENCE
-    paths += [(str(pack.relative_to(root)), 'evidence', pack) for pack in sorted(packs.iterdir() if packs.is_dir() else [])
-              if not (root / rounds.ARTIFACTS / pack.name / 'summary.json').exists()
+    packs = evidence_dir
+    path_items += [(str(pack.relative_to(root)), 'evidence', pack) for pack in sorted(packs.iterdir() if packs.is_dir() else [])
+              if not (artifacts_dir / pack.name / 'summary.json').exists()
               and (at.timestamp() - pack.stat().st_mtime) / 86400 > loaded['baseline_max_age_days']]
     items = [dict(name=name, kind=kind, path=str(path.relative_to(root)), bytes=size(path))
-             for name, kind, path in paths if path.exists() or path.is_symlink()]
+             for name, kind, path in path_items if path.exists() or path.is_symlink()]
     try:
         images = [dict(name=item.pop('iteration'), **item) for item in _images(wanted)]
     except RuntimeError as error:
         images = [dict(name=None, kind='image', image=None, bytes=0, error=str(error))]
-    return _apply(images + items, dry_run, root)
+    return _apply(images + items, dry_run, root, clone_dir=_clone_dir(loaded, paths))
 
 
-def _apply(items: list[dict], dry_run: bool, root: Path) -> dict:
+def _apply(items: list[dict], dry_run: bool, root: Path, *, clone_dir: Path | None = None) -> dict:
     """Remove the items, unless dry_run, recording each one's error; the totals."""
     if not dry_run:
         for item in items:
             if 'error' in item:
                 continue
             try:
-                _remove(item, root)
+                _remove(item, root, clone_dir=clone_dir)
             except (OSError, RuntimeError) as error:
                 item['error'] = str(error)
     total = sum(item['bytes'] for item in items)
@@ -275,16 +377,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
     try:
+        base_loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
         if arguments.expired:
-            loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
-            result = expired(loaded, dry_run=arguments.dry_run, root=ROOT)
+            result = expired(base_loaded, dry_run=arguments.dry_run, root=ROOT)
             print(json.dumps(result, indent=2))
             return 1 if any('error' in item for item in result['items']) else 0
         # The run's own settings, as it recorded them at its start.
-        entries = ledger.read(ROOT / 'loop-runs' / arguments.run)
-        recorded = (entries[0].get('settings', {}) if entries else {})
+        paths = _paths_for(base_loaded, ROOT)
+        entries = ledger.read(paths.run_dir(arguments.run))
+        recorded = (ledger._body(entries[0]).get('settings', {}) if entries else {})
         overrides = {key: value for key, value in recorded.items()
-                     if key in settings.SETTINGS or key in settings.DERIVED}
+                     if (key in settings.SETTINGS or key in settings.DERIVED)
+                     and key not in ('climb_set_size', 'check_set_size')}
         loaded = (
             settings.load(allow_holdout_overrides=True, **overrides)
             if arguments.agent is None

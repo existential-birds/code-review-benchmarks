@@ -1,79 +1,24 @@
-"""Run the loop: repeat iterations within a budget, and stop for a stated reason.
+"""Run the loop over the ``AgentAdapter`` contract: repeat iterations within a budget, and stop for a stated reason.
 
+    .venv/bin/python -m loop run --agent <path> [--run <run>] [--baseline-name <name>] [--set key=value]...
+    .venv/bin/python -m loop run --agent <path> --resume <run> [--set key=value]...
     .venv/bin/python -m loop.run [--run <run>] [--baseline-name <name>] [--set key=value]...
-    .venv/bin/python -m loop.run --resume <run> [--set key=value]...
 
-Run it from the repository root, as ``loop.iterate``. ``--set`` overrides a setting of
-``loop/settings.toml`` for this run, typed as TOML (``--set auto_open_pr=false``).
-
-Start: checks Docker and the configured logins or keys (``make prereqs``), a clean working tree and the
-derived settings (#45), then takes the machine's loop lock, so two loops can't run on one
-machine. Runs the judge canary (``loop.canary``) as ``<run>-canary-0``: if it drifts, or
-gives no verdict, the run doesn't start and nothing goes in the ledger. The baseline's
-climb-set rounds are ``--baseline-name``'s ``loop.rounds`` summary, of the pinned build
-on ``loop/climb.txt`` with ``rounds`` rounds, while it is younger than
-``baseline_max_age_days``; otherwise they are measured again as ``<run>-baseline``. A
-summary's age is its newest round's: the ``finished_at`` Harbor wrote in that job's
-``result.json``, or the summary's modification time when no job folder is left. Then the
-run-start entry, with the effective settings and the reviewer and judge slots. The first
-run on a new pin first reports any gap beyond the noise between its baseline and the last
-merged winner's dev scores.
-
-It first removes, with ``loop.prune --expired``, what no run can use again, so old
-catalogs, jobs and evidence packs never pile up; every record stays.
-
-Repeat: before each iteration, the stop rules below; every ``canary_every`` iterations,
-the canary again; then one iteration with ``loop.iterate``, and ``loop.prune`` between
-iterations. After ``accepted-on-dev``, ``loop.confirm`` runs as a
-separate process against the run's baseline, and the loop reads only its word, from its
-``verdict.json``, into a confirmation entry: ``confirmed`` is a winner, which ``loop.land``
-lands: its draft pull request opens when ``auto_open_pr`` is on, and otherwise its branch
-and body are written locally, a dry run; ``not-confirmed`` goes on; ``regressed`` stops. One iteration runs at a time, and every
-Harbor job runs with ``-n`` ``concurrency``.
-
-Each stop is a ``stop`` entry, with its reason and a detail:
-
-- ``plateau``: ``plateau_iterations`` iterations in a row with nothing accepted on dev;
-- ``budget``: ``run_max_iterations`` iterations, ``run_max_cost_usd_equiv`` spent on them
-  (their rounds' API-equivalent cost; the canary's, the run's baseline's and the
-  confirmations' aren't counted) or ``run_max_wall_hours`` since the run-start entry;
-- ``held-out-regression``: a confirmation said ``regressed``;
-- ``judge-drift``: the canary drifted;
-- ``winner-awaiting-merge``: ``max_unmerged_winners`` winners in the run with no ``merge``
-  entry (``loop.land --merged``);
-- ``winner-merged``: a winner merged into Daydream, so the run's baseline is stale; the merge
-  becomes the baseline through the pin bump, and a new run measures it;
-- ``held-out-worn``: ``loop.confirm`` refused, since its held-out sets' uses are spent (#58);
-- ``infrastructure``: ``invalid_streak_stop`` invalid iterations in a row, a subscription
-  limit still there after one wait of ``limit_backoff_minutes``, a canary or confirmation
-  that gave no verdict, or an error that stopped the loop itself.
-
-A subscription limit or provider quota is Codex's "You've hit your usage limit", OpenRouter's
-"requires more credits" / "openrouter_key_limit" / "openrouter_credits" / "rate limit exceeded",
-or agy's "Individual quota reached" in an invalid iteration's reasons, its proposer logs or its
-rounds' trial logs, or in a canary's or confirmation's error. The loop waits once, then tries
-again; a limit met again stops it.
-
-Resume: ``--resume`` continues a run from its ledger after a crash or a stop, with the
-run-start's settings and any new ``--set``, kept with the suite's commit in
-``loop-runs/<run>/resumes.jsonl``. It checks as at the start and runs the canary again,
-whose drift is now a stop; confirms an iteration accepted on dev and not yet confirmed;
-and ``loop.iterate`` redoes an iteration that has no entry from its last finished round.
-The streaks, plateau and invalid iterations, count from the last stop; the budgets and
-winners count the whole run, so raise one with ``--set`` to go past it.
-
-At the end it prints the run: each iteration's verdict, the best gain on dev, the spend
-and the stop. Exits 0 once the run stopped with a reason, 1 when the canary drifted
-before the run started, and 2 when the run couldn't start or resume.
+One run per agent: concurrency locking is keyed by ``settings.name`` so different agents
+run concurrently on one host while a second concurrent run of the same agent refuses and
+names the holder. Builds, worktrees, caches, ledgers, and logs sit under per-agent roots.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -82,127 +27,373 @@ import subprocess
 import sys
 import time
 import tomllib
+from typing import Any
 
-from benchmarks.daydream import build
-from loop import canary, confirm as confirmation, guard, iterate as iteration, land as landing, ledger, rounds, sets, \
-    settings, slots
+from loop import (
+    confirm as confirmation,
+    contract,
+    decide,
+    guard,
+    iterate as iteration,
+    ledger,
+    paths as loop_paths,
+    proposers,
+    rounds,
+    settings,
+    slots,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
-# One loop per machine: its Docker and both subscriptions are shared.
-# A fixed path, not $TMPDIR, which differs between users and sandboxed shells on one machine.
-LOCK = Path('/tmp/code-review-benchmarks-loop.lock')
-# What Codex, OpenRouter (Pi reviewer/proposer) or agy prints when a usage limit or quota is reached.
+DEFAULT_LOCK = Path('/tmp/code-review-benchmarks-loop.lock')
+LOCK = DEFAULT_LOCK
+# Fallback quota/limit pattern when no adapter or proposer CLI patterns are available.
 LIMIT = re.compile(
     r'hit your usage limit|requires more credits|openrouter_key_limit|openrouter_credits|'
     r'rate limit exceeded|individual quota reached',
     re.IGNORECASE,
 )
 
+_ACTIVE_ADAPTER: ContextVar[contract.AgentAdapter | None] = ContextVar('_ACTIVE_RUN_ADAPTER', default=None)
+_EXPLICIT_ADAPTER: ContextVar[bool] = ContextVar('_EXPLICIT_RUN_ADAPTER', default=False)
+_ACTIVE_ROOT: ContextVar[Path | None] = ContextVar('_ACTIVE_RUN_ROOT', default=None)
+
 
 class Stop(Exception):
     """Ends the run: a reason from ``ledger.STOPS`` and its detail."""
 
 
-# The steps below are what the tests stand in for.
+def _paths(loaded: settings.Settings | contract.AgentSettings, root: Path | None = None) -> loop_paths.AgentPaths:
+    return loop_paths.agent_paths(root or _ACTIVE_ROOT.get() or ROOT, loaded.name)
 
 
-def spend(cost: dict) -> float:
-    """An iteration's API-equivalent cost, with the baseline's check-set rounds it made, which its own budget
-    leaves out."""
-    return cost.get('cost_usd_equiv', 0) + cost.get('baseline_check', {}).get('cost_usd_equiv', 0)
+def _adapter(loaded: settings.Settings | contract.AgentSettings) -> contract.AgentAdapter:
+    active = _ACTIVE_ADAPTER.get()
+    if active is not None:
+        return active
+    return loop_paths.resolve_adapter(loaded)
 
-def prereqs(loaded: settings.Settings) -> None:
-    """Docker and the configured logins or keys, as ``make prereqs`` checks them, and the login folders the rounds mount."""
-    # The Makefile's defaults, which loop.rounds needs set.
-    os.environ.setdefault('REVIEWER_CODEX_AUTH_DIR', os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
-    os.environ.setdefault('JUDGE_PI_AUTH_DIR', os.environ.get('PI_CODING_AGENT_DIR') or str(Path.home() / '.pi/agent'))
-    result = subprocess.run(['make', '--no-print-directory', 'prereqs'], cwd=ROOT, capture_output=True, text=True,
-                            check=False)
-    if result.returncode:
-        raise RuntimeError(f'make prereqs failed: {(result.stdout + result.stderr).strip()}')
-    rounds.check_logins(loaded['reviewer'])
+
+def lock_path(agent_name: str) -> Path:
+    """Return the per-agent lock file path, preserving test monkeypatches to ``LOCK``."""
+    if LOCK != DEFAULT_LOCK:
+        if agent_name == 'review':
+            return LOCK
+        return LOCK.with_name(f'{LOCK.stem}-{agent_name}{LOCK.suffix}')
+    return Path(f'/tmp/code-review-benchmarks-loop-{agent_name}.lock')
+
+
+def spend(cost: Mapping[str, Any]) -> float:
+    """An iteration's API-equivalent cost, with the baseline's check-set rounds it made."""
+    return float(cost.get('cost_usd_equiv', 0) or 0) + float(
+        (cost.get('baseline_check') or {}).get('cost_usd_equiv', 0) or 0
+    )
+
+
+def prereqs(loaded: settings.Settings, *, adapter: contract.AgentAdapter | None = None) -> None:
+    """Verify host logins, API keys, containers, and local tooling via ``adapter.check_prerequisites``."""
+    active = adapter or _adapter(loaded)
+    active.check_prerequisites(loaded.agent)
 
 
 def repository() -> str:
     """The suite's commit, refusing uncommitted changes, so the run records what it ran."""
-    if changes := guard.git(ROOT, 'status', '--porcelain').strip():
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    if changes := guard.git(active_root, 'status', '--porcelain').strip():
         raise RuntimeError(f'Commit or remove these changes first:\n{changes}')
-    return guard.git(ROOT, 'rev-parse', 'HEAD').strip()
+    return guard.git(active_root, 'rev-parse', 'HEAD').strip()
 
 
-def canary_round(name: str, loaded: settings.Settings) -> dict:
-    """``python -m loop.canary --name <name>``'s result: one oracle round of the canary cases."""
+def canary_round(
+    name: str,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> dict[str, Any]:
+    """Run the optional adapter canary hook, or skip when the adapter declares none."""
+    active = adapter or _adapter(loaded)
+    hook = getattr(active, 'run_canary', None)
+    if not callable(hook):
+        return dict(verdict='skipped')
+    out_dir = _paths(loaded).artifacts_dir / name
+    return dict(hook(loaded.agent, name, out_dir))
+
+
+def iterate(
+    run: str,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+    run_started_at: datetime | None = None,
+    run_prior_cost_usd: float | None = None,
+) -> dict[str, Any]:
+    active = adapter or _adapter(loaded)
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    return iteration.iterate(
+        run,
+        loaded,
+        adapter=active,
+        root=active_root,
+        run_started_at=run_started_at,
+        run_prior_cost_usd=run_prior_cost_usd,
+    )
+
+
+def confirm(
+    baseline_ref: str,
+    candidate_ref: str,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> tuple[str | None, str]:
+    """Confirm the candidate in an isolated boundary and read only its one word."""
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    paths = _paths(loaded, active_root)
+    folder = paths.confirmations_dir
     try:
-        block = canary.canary_block(canary.NOISE)
-        return canary.compare(block, rounds.run('oracle', canary.CASES, 1, name, loaded=loaded,
-                                                concurrency=loaded['concurrency']))
-    except canary.NoReference as error:
-        return dict(verdict='no-reference', error=str(error))
-    except (ValueError, RuntimeError, OSError) as error:
-        return dict(verdict='invalid', error=str(error))
-
-
-def iterate(run: str, loaded: settings.Settings) -> dict:
-    return iteration.iterate(run, loaded, root=ROOT)
-
-
-def confirm(baseline: str, candidate: str, loaded: settings.Settings) -> tuple[str | None, str]:
-    """Confirm the candidate in a process of its own and read only its word: (word, '') or (None, why not)."""
-    folder = ROOT / confirmation.CONFIRMATIONS
-    try:
-        # A verdict given before a crash, not yet in the ledger, is read rather than refused again.
-        word = confirmation.verdict(candidate, root=folder)
-        if word is None:
-            command = [sys.executable, '-m', 'loop.confirm', '--baseline', baseline, '--candidate', candidate,
-                       '--concurrency', str(loaded['concurrency'])]
-            if loaded.path != settings.FILE:
-                command += ['--agent', str(loaded.path)]
-            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
-            if result.returncode:
-                return None, result.stderr.strip() or f'loop.confirm exited {result.returncode}'
-            word = confirmation.verdict(candidate, root=folder)
+        word = confirmation.verdict(candidate_ref, root=folder)
+        if word is not None:
+            return word, ''
     except ValueError as error:
         return None, str(error)
-    return (word, '') if word else (None, 'loop.confirm exited 0 and wrote no verdict')
 
+    # Preserve test hooks that monkeypatch looprun.subprocess.
+    if subprocess is not sys.modules['subprocess']:
+        command = [
+            sys.executable,
+            '-m',
+            'loop.confirm',
+            '--baseline',
+            baseline_ref,
+            '--candidate',
+            candidate_ref,
+            '--concurrency',
+            str(loaded['concurrency']),
+        ]
+        if loaded.path != settings.FILE:
+            command += ['--agent', str(loaded.path)]
+        if folder != active_root / confirmation.CONFIRMATIONS:
+            command += ['--root', str(folder)]
+        result = subprocess.run(command, cwd=active_root, capture_output=True, text=True, check=False)
+        if result.returncode:
+            return None, result.stderr.strip() or f'loop.confirm exited {result.returncode}'
+        try:
+            word = confirmation.verdict(candidate_ref, root=folder)
+        except ValueError as error:
+            return None, str(error)
+        return (word, '') if word else (None, 'loop.confirm exited 0 and wrote no verdict')
 
-def prune(run: str, loaded: settings.Settings, *, expired: bool = False) -> dict | None:
-    """``loop.prune`` between iterations, ``prune(run, loaded, between_iterations=True)``, or as the run starts or
-    resumes, ``expired(loaded, resuming=run)``. A failed prune is reported and the run goes on."""
-    pruning = importlib.import_module('loop.prune')
+    active = adapter or _ACTIVE_ADAPTER.get()
+    spec = loop_paths.adapter_spec_for(active, loaded.name) if active is not None else None
+    if _EXPLICIT_ADAPTER.get():
+        slug = loaded.name.replace('-', '_')
+        try:
+            importlib.import_module(f'adapters.{slug}.confirm')
+            can_subprocess = True
+        except ModuleNotFoundError:
+            can_subprocess = False
+    else:
+        can_subprocess = active is None or spec is not None
+        if not can_subprocess:
+            slug = loaded.name.replace('-', '_')
+            try:
+                importlib.import_module(f'adapters.{slug}.confirm')
+                can_subprocess = True
+            except ModuleNotFoundError:
+                can_subprocess = False
+
+    if can_subprocess:
+        try:
+            word = confirmation.confirm_isolated(
+                baseline_ref,
+                candidate_ref,
+                limits=loaded,
+                agent_path=loaded.path,
+                adapter_spec=spec,
+                root=folder,
+                cwd=active_root,
+            )
+            return word, ''
+        except confirmation.HeldOutWornError as error:
+            return None, str(error)
+        except (OSError, LookupError, ValueError, RuntimeError) as error:
+            return None, str(error)
+
     try:
-        result = (pruning.expired(loaded, root=ROOT, resuming=run) if expired
-                  else pruning.prune(run, loaded, between_iterations=True, root=ROOT))
+        log_path = confirmation.home(candidate_ref, root=folder) / 'confirm.log'
+        with confirmation._quiet(log_path):
+            word = confirmation.confirm(
+                baseline_ref,
+                candidate_ref,
+                limits=loaded,
+                concurrency=loaded['concurrency'],
+                root=folder,
+                adapter=active,
+            )
+        return word, ''
+    except confirmation.HeldOutWornError as error:
+        return None, str(error)
+    except (OSError, LookupError, ValueError, RuntimeError, TypeError) as error:
+        return None, str(error)
+
+
+def prune(run: str, loaded: settings.Settings, *, expired: bool = False) -> dict[str, Any] | None:
+    """Prune transient artifacts via ``loop.prune``; errors are reported without stopping the run."""
+    pruning = importlib.import_module('loop.prune')
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    try:
+        result = (
+            pruning.expired(loaded, root=active_root, resuming=run)
+            if expired
+            else pruning.prune(run, loaded, between_iterations=True, root=active_root)
+        )
     except (OSError, RuntimeError, ValueError) as error:
         print(f'loop.prune failed, and the run goes on: {error}', file=sys.stderr)
         return None
     for item in result.get('items', []):
         if 'error' in item:
-            print(f"loop.prune could not remove {item.get('path') or item.get('image')}: {item['error']}",
-                  file=sys.stderr)
+            print(
+                f"loop.prune could not remove {item.get('path') or item.get('image')}: {item['error']}",
+                file=sys.stderr,
+            )
+    return dict(result)
+
+
+def _proposal_from_dict(raw: Mapping[str, Any]) -> contract.Proposal:
+    diag = raw.get('diagnosis') or {}
+    change = raw.get('change') or {}
+    return contract.Proposal(
+        schema_version=str(raw.get('schema_version') or contract.SCHEMA_VERSIONS['proposal']),
+        hypothesis=str(raw.get('hypothesis') or ''),
+        category=str(raw.get('category') or ''),
+        diagnosis=contract.FailureDiagnosis(
+            bottleneck_stage=str(diag.get('bottleneck_stage') or ''),
+            intended_behaviour=str(diag.get('intended_behaviour') or ''),
+            observed_signal=str(diag.get('observed_signal') or ''),
+            corrective_edit=str(diag.get('corrective_edit') or ''),
+        ),
+        change=contract.ProposalChange(
+            pattern=str(change.get('pattern') or ''),
+            description=str(change.get('description') or ''),
+        ),
+        prediction=str(raw.get('prediction') or ''),
+        quality_guardrails=tuple(str(item) for item in (raw.get('quality_guardrails') or ())),
+        rejection_criterion=str(raw.get('rejection_criterion') or ''),
+        evidence=tuple(str(item) for item in (raw.get('evidence') or ())),
+        files=tuple(str(item) for item in (raw.get('files') or ())),
+        message=str(raw.get('message') or ''),
+        differs_from=tuple(
+            contract.DiffersFromRef(run=str(d['run']), iteration=int(d['iteration']), how=str(d['how']))
+            for d in (raw.get('differs_from') or ())
+        ),
+    )
+
+
+def _build_from_candidate(cand: Mapping[str, Any], loaded: settings.Settings) -> contract.BuildResult:
+    build_data = cand.get('build')
+    if isinstance(build_data, Mapping):
+        artifacts = tuple(
+            contract.ArtifactEntry(
+                path=str(a['path']),
+                sha256=str(a['sha256']),
+                size_bytes=int(a['size_bytes']),
+                kind=str(a['kind']),
+            )
+            for a in (build_data.get('artifacts') or ())
+        )
+        return contract.BuildResult(
+            build_id=str(build_data.get('build_id') or cand.get('build_id') or cand['commit']),
+            commit=str(build_data.get('commit') or cand['commit']),
+            harness_layout=build_data.get('harness_layout') or loaded.agent.harness.layout,
+            artifacts=artifacts,
+            metadata=dict(build_data.get('metadata') or {}),
+        )
+    return contract.BuildResult(
+        build_id=str(cand.get('build_id') or cand['commit']),
+        commit=str(cand['commit']),
+        harness_layout=loaded.agent.harness.layout,
+        artifacts=(),
+        metadata={'build_file': str(build_data)} if isinstance(build_data, str) and build_data else {},
+    )
+
+
+def land(
+    run: str,
+    n: int,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> contract.LandingResult | dict[str, Any] | None:
+    """Land a confirmed winner via ``adapter.land_winner``; failures are reported without stopping the run."""
+    active = adapter or _adapter(loaded)
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    paths = _paths(loaded, active_root)
+    folder = paths.run_dir(run)
+    entries = ledger.read(folder)
+    iter_body = next(
+        (ledger._body(e) for e in entries if e['kind'] == 'iteration' and ledger._body(e).get('iteration') == n),
+        {},
+    )
+    proposal = _proposal_from_dict(iter_body.get('proposal') or {})
+    cand = _build_from_candidate(iter_body.get('candidate') or {'commit': ''}, loaded)
+    scores = iter_body.get('scores') or {}
+    dry_run = not loaded['auto_open_pr']
+    try:
+        result = active.land_winner(
+            loaded.agent,
+            run,
+            n,
+            proposal,
+            cand,
+            scores,
+            folder / 'land',
+            dry_run=dry_run,
+        )
+    except Exception as error:
+        print(
+            f'#{n} is a winner, but loop.land stopped: {error}\nLand it by hand: '
+            f'python -m loop.land --run {run} --iteration {n}',
+            file=sys.stderr,
+        )
+        return None
+
+    if not dry_run:
+        url = result.url if isinstance(result, contract.LandingResult) else result.get('url')
+        branch = result.branch if isinstance(result, contract.LandingResult) else result.get('branch')
+        commit = result.commit if isinstance(result, contract.LandingResult) else result.get('commit')
+        if url and branch and commit:
+            already = any(
+                e['kind'] == 'landing' and ledger._body(e).get('iteration') == n
+                for e in ledger.read(folder)
+            )
+            if not already:
+                ledger.append(
+                    folder,
+                    'landing',
+                    dict(iteration=n, url=url, branch=branch, commit=commit),
+                    agent=loaded.name,
+                )
     return result
 
 
-def land(run: str, n: int, loaded: settings.Settings) -> dict | None:
-    """Land a winner with ``loop.land``: its draft pull request with ``auto_open_pr`` on, otherwise a dry run that
-    writes its branch and body locally and pushes nothing. A landing that stops is reported, and the run goes on."""
+def pin_gap(
+    summary: Path,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> None:
+    """Run optional adapter baseline-vs-merged-winner gap reporting on a new baseline."""
+    active = adapter or _adapter(loaded)
+    hook = getattr(active, 'pin_gap', None)
+    if not callable(hook):
+        return
+    active_root = _ACTIVE_ROOT.get() or ROOT
     try:
-        return landing.land(run, n, loaded=loaded, dry_run=not loaded['auto_open_pr'], root=ROOT)
-    except (landing.Stop, OSError, LookupError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
-        print(f'#{n} is a winner, but loop.land stopped: {error}\nLand it by hand: '
-              f'python -m loop.land --run {run} --iteration {n}', file=sys.stderr)
-        return None
-
-
-def pin_gap(summary: Path, loaded: settings.Settings) -> None:
-    """On the first run on a new pin, report its baseline against the merged winner's recorded dev scores."""
-    try:
-        gap = landing.pin_gap(summary, loaded, root=ROOT)
+        text = hook(summary, loaded.agent, active_root)
     except (OSError, LookupError, ValueError, StopIteration) as error:
         print(f'Could not compare the new pin with the merged winner: {error}', file=sys.stderr)
         return
-    if gap:
-        print(landing.gap_text(gap), file=sys.stderr)
+    if text:
+        print(text, file=sys.stderr)
 
 
 def sleep(seconds: float) -> None:
@@ -213,62 +404,141 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-# The run itself.
-
 def _derived(loaded: settings.Settings) -> None:
-    """Refuse to start before the noise measurement (#45) derived its settings."""
-    for name in settings.DERIVED:
-        loaded[name]
-    loaded.accept_threshold()
+    """Verify noise settings (``[derived]`` or ``noise_record_path``) before starting or resuming."""
+    if loaded._derived or loaded._measured:
+        for name in settings.DERIVED:
+            loaded[name]
+        loaded.check_measured()
+    noise_record = decide._load_noise_record(loaded)
+    planned = decide._resolve_planned_rounds(loaded, None, noise_record)
+    sigma = decide._resolve_sigma(loaded, noise_record)
+    if planned < 1 or sigma <= 0:
+        raise LookupError('Noise measurement parameters (sigma, rounds) must be positive')
+    for g in loaded.guards:
+        if g.margin_kind == 'noise_derived':
+            decide._resolve_noise_margin(g, loaded, None, noise_record)
 
 
-def effective(loaded: settings.Settings) -> dict:
+def effective(loaded: settings.Settings) -> dict[str, Any]:
     return loaded.effective()
 
 
 @contextmanager
-def lock(run: str):
-    """The machine's loop lock, held until the run stops; the kernel drops it if the process dies."""
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
-    with open(LOCK, 'a+') as file:
+def lock(run: str, agent_name: str = 'review') -> Iterator[None]:
+    """Per-agent lock held until the run stops; the kernel drops it if the process dies."""
+    target = lock_path(agent_name)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, 'a+') as file:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             file.seek(0)
-            raise RuntimeError(f'Another loop is running on this machine ({file.read().strip() or LOCK}); '
-                               'one at a time') from None
+            holder = file.read().strip() or str(target)
+            raise RuntimeError(
+                f'Another loop is running on this machine ({holder}); one at a time for agent {agent_name!r}'
+            ) from None
         file.truncate(0)
-        file.write(f'run {run}, process {os.getpid()}\n')
+        file.write(f'agent {agent_name}, run {run}, process {os.getpid()}\n')
         file.flush()
         yield
 
 
-def _unusable(path: Path, loaded: settings.Settings) -> str | None:
+def _baseline_build_result(
+    adapter: contract.AgentAdapter,
+    loaded: settings.Settings,
+) -> contract.BuildResult:
+    hook = getattr(adapter, 'baseline_build', None)
+    if callable(hook):
+        built = hook(loaded.agent)
+        if isinstance(built, contract.BuildResult):
+            return built
+    return contract.BuildResult(
+        build_id=loaded.harness.baseline_commit,
+        commit=loaded.harness.baseline_commit,
+        harness_layout=loaded.agent.harness.layout,
+        artifacts=(),
+    )
+
+
+def _unusable(
+    path: Path,
+    loaded: settings.Settings,
+    expected_commit: str,
+    expected_build_id: str,
+) -> str | None:
     """Why a baseline summary can't serve this run, or None."""
     if not path.is_file():
         return f'there is no {path}'
-    summary = json.loads(path.read_text())
-    if summary.get('request') != dict(build='pinned', cases=sets.read(sets.CLIMB)) or summary.get(
-            'side') != build.BUILD['source_commit']:
-        return f"{path} is not the pinned build {build.BUILD['source_commit']} on {sets.CLIMB}"
-    if len(summary.get('rounds', [])) != loaded['rounds']:
-        return f'{path} has {len(summary.get("rounds", []))} rounds, not {loaded["rounds"]}'
-    age = (now() - rounds.finished_at(path)).total_seconds() / 86400
+    summary = json.loads(path.read_text(encoding='utf-8'))
+    noise_record = decide._load_noise_record(loaded)
+    planned = decide._resolve_planned_rounds(loaded, None, noise_record)
+
+    if summary.get('schema_version') == contract.SCHEMA_VERSIONS['round_summary']:
+        if summary.get('agent') != loaded.name:
+            return f'{path} is for agent {summary.get("agent")!r}, not {loaded.name!r}'
+        if summary.get('split') != 'climb':
+            return f'{path} is for split {summary.get("split")!r}, not climb'
+        if summary.get('corpus_version') != loaded.splits.corpus_version:
+            return f'{path} corpus_version {summary.get("corpus_version")!r} != {loaded.splits.corpus_version!r}'
+        if set(summary.get('cases', {})) != set(loaded.splits.climb_cases):
+            return f'{path} cases do not match climb_cases'
+        if summary.get('build_id') not in {expected_commit, expected_build_id}:
+            return f'{path} is build {summary.get("build_id")!r}, not {expected_commit!r}'
+        if summary.get('comparable_slots') != loaded.comparable_slots():
+            return f'{path} comparable_slots differ from configured slots'
+    else:
+        if summary.get('request') != dict(build='pinned', cases=list(loaded.splits.climb_cases)) or summary.get(
+            'side'
+        ) != expected_commit:
+            return f'{path} is not the pinned build {expected_commit} on climb_cases'
+
+    if len(summary.get('rounds', [])) != planned:
+        return f'{path} has {len(summary.get("rounds", []))} rounds, not {planned}'
+    age = (now() - rounds.finished_at(path, _paths(loaded).jobs_dir)).total_seconds() / 86400
     if age > loaded['baseline_max_age_days']:
         return f'{path} is {age:.1f} days old, past baseline_max_age_days {loaded["baseline_max_age_days"]:g}'
     return None
 
 
-def baseline(run: str, name: str | None, loaded: settings.Settings) -> Path:
-    """The pinned build's climb-set summary: ``name``'s while it can serve, else measured again."""
+def baseline(
+    run: str,
+    name: str | None,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> Path:
+    """The baseline's climb-set summary: ``name``'s while it can serve, else measured again."""
+    active = adapter or _adapter(loaded)
+    paths = _paths(loaded)
+    base_build = _baseline_build_result(active, loaded)
+    expected_commit = base_build.commit or loaded.harness.baseline_commit
     if name:
-        path = rounds.ARTIFACTS / name / 'summary.json'
-        if not (why := _unusable(path, loaded)):
+        path = paths.artifacts_dir / name / 'summary.json'
+        if not (why := _unusable(path, loaded, expected_commit, base_build.build_id)):
             return path
         print(f'Measuring the baseline again as {run}-baseline: {why}', file=sys.stderr)
-    rounds.run('pinned', sets.CLIMB, loaded['rounds'], f'{run}-baseline', loaded=loaded,
-               concurrency=loaded['concurrency'])
-    return rounds.ARTIFACTS / f'{run}-baseline' / 'summary.json'
+
+    noise_record = decide._load_noise_record(loaded)
+    planned = decide._resolve_planned_rounds(loaded, None, noise_record)
+    base_name = f'{run}-baseline'
+    eval_dir = paths.artifacts_dir / base_name
+    sched = rounds.schedule_rounds(
+        active,
+        loaded,
+        base_build,
+        loaded.splits.climb_cases,
+        'climb',
+        planned,
+        paths.artifacts_dir,
+        name=base_name,
+        run_id=base_name,
+        iteration=0,
+        stage='climb',
+    )
+    if sched.status != 'finished' or sched.summary_path is None:
+        raise RuntimeError(sched.stop_detail or f'Baseline measurement in {eval_dir} did not finish')
+    return sched.summary_path
 
 
 def _tail(path: Path, size: int = 1 << 20) -> str:
@@ -277,79 +547,198 @@ def _tail(path: Path, size: int = 1 << 20) -> str:
         return file.read().decode(errors='replace')
 
 
-def limited(texts: list[str], names: list[str] = (), logs: Path | None = None) -> bool:
-    """Whether a subscription limit shows in the texts, the trial logs of these ``loop.rounds`` names, or ``logs``."""
-    if any(LIMIT.search(text) for text in texts):
+def _limit_patterns(
+    loaded: settings.Settings | None,
+    adapter: contract.AgentAdapter | None,
+) -> tuple[re.Pattern[str], ...]:
+    patterns: list[re.Pattern[str]] = []
+    if adapter is not None and loaded is not None:
+        patterns.extend(adapter.usage_limit_patterns(loaded.agent))
+    if loaded is not None:
+        patterns.extend(proposers.usage_limit_patterns(loaded['proposer']))
+    if not patterns:
+        patterns.append(LIMIT)
+    return tuple(patterns)
+
+
+def _matches_any(text: str, patterns: Sequence[re.Pattern[str]]) -> bool:
+    return any(pattern.search(text) for pattern in patterns)
+
+
+def limited(
+    texts: Sequence[str],
+    names: Sequence[str] = (),
+    logs: Path | None = None,
+    *,
+    patterns: Sequence[re.Pattern[str]] | None = None,
+    paths: loop_paths.AgentPaths | None = None,
+) -> bool:
+    """Whether a usage limit or quota error shows in texts, proposer logs, or round trial logs."""
+    active_patterns = tuple(patterns) if patterns is not None else (LIMIT,)
+    if any(_matches_any(text, active_patterns) for text in texts):
         return True
+    active_paths = paths or loop_paths.agent_paths(_ACTIVE_ROOT.get() or ROOT, 'review')
     files = sorted(logs.glob('*.log')) if logs and logs.is_dir() else []
     for name in names:
-        path = rounds.ARTIFACTS / name / 'summary.json'
-        jobs = json.loads(path.read_text()).get('jobs', []) if path.is_file() else []
-        files += [file for entry in jobs for file in sorted((rounds.JOBS / entry['job']).rglob('*'))
-                  if file.suffix in ('.log', '.txt') and file.is_file()]
-    return any(LIMIT.search(_tail(file)) for file in files)
+        eval_dir = active_paths.artifacts_dir / name
+        summary_path = eval_dir / 'summary.json'
+        jobs = json.loads(summary_path.read_text(encoding='utf-8')).get('jobs', []) if summary_path.is_file() else []
+        for entry in jobs:
+            job_name = entry.get('job')
+            if not job_name:
+                continue
+            for job_root in (eval_dir / 'jobs' / job_name, active_paths.jobs_dir / job_name):
+                if job_root.is_dir():
+                    files += [
+                        file
+                        for file in sorted(job_root.rglob('*'))
+                        if file.suffix in ('.log', '.txt') and file.is_file()
+                    ]
+        if (eval_dir / 'jobs').is_dir():
+            files += [
+                file
+                for file in sorted((eval_dir / 'jobs').rglob('*'))
+                if file.suffix in ('.log', '.txt') and file.is_file() and file not in files
+            ]
+        if (eval_dir / 'trials').is_dir():
+            files += [
+                file
+                for file in sorted((eval_dir / 'trials').rglob('*.json'))
+                if file.is_file()
+            ]
+    return any(_matches_any(_tail(file), active_patterns) for file in files)
 
 
-def confirmation_limited(commit: str, error: str) -> bool:
-    """Whether loop.confirm stopped on a subscription limit. It keeps Harbor's output in its own log and its
-    trials under confirmations/, so those are searched for the limit alone; nothing else in them is read."""
-    folder = confirmation.CONFIRMATIONS / commit
-    files = [folder / 'confirm.log'] + sorted(file for file in folder.glob('*/jobs/**/*')
-                                              if file.suffix in ('.log', '.txt') and file.is_file())
-    return bool(LIMIT.search(error)) or any(LIMIT.search(_tail(file)) for file in files if file.is_file())
+def confirmation_limited(
+    commit: str,
+    error: str,
+    *,
+    patterns: Sequence[re.Pattern[str]] | None = None,
+    confirmations_dir: Path | None = None,
+) -> bool:
+    """Whether confirmation stopped on a usage limit, checking only error text and logs."""
+    active_patterns = tuple(patterns) if patterns is not None else (LIMIT,)
+    if _matches_any(error, active_patterns):
+        return True
+    base_dir = confirmations_dir or ((_ACTIVE_ROOT.get() or ROOT) / confirmation.CONFIRMATIONS)
+    folder = base_dir / commit
+    files = [folder / 'confirm.log'] + sorted(
+        file for file in folder.glob('*/jobs/**/*') if file.suffix in ('.log', '.txt') and file.is_file()
+    )
+    return any(_matches_any(_tail(file), active_patterns) for file in files if file.is_file())
 
 
 def canary_name(run: str, entries: int) -> str:
-    """A fresh loop.rounds name for a canary: stamped, so a resume runs a new round rather than reading an old one."""
+    """A fresh rounds name for a canary, stamped so resumes never reuse an old round."""
     return f'{run}-canary-{entries}-{datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")}'
 
 
-def _wait(state: dict, loaded: settings.Settings, what: str) -> None:
+def _wait(state: dict[str, Any], loaded: settings.Settings, what: str) -> None:
     """One wait for a subscription limit to clear; a limit met again right after stops the run."""
     minutes = loaded['limit_backoff_minutes']
     if state['waited']:
-        raise Stop('infrastructure', f'{what} hit a subscription limit, still there after waiting {minutes:g} '
-                                     'minutes (limit_backoff_minutes)')
+        raise Stop(
+            'infrastructure',
+            f'{what} hit a subscription limit, still there after waiting {minutes:g} '
+            'minutes (limit_backoff_minutes)',
+        )
     print(f'{what} hit a subscription limit; waiting {minutes:g} minutes, once', file=sys.stderr)
     sleep(minutes * 60)
     state['waited'] = True
 
 
-def _canary(name: str, loaded: settings.Settings, state: dict) -> dict:
-    """The canary's result, stable or drifted, waiting once for a subscription limit."""
+def _call_canary(name: str, loaded: settings.Settings, adapter: contract.AgentAdapter) -> dict[str, Any]:
+    sig = inspect.signature(canary_round)
+    if 'adapter' in sig.parameters:
+        return canary_round(name, loaded, adapter=adapter)
+    return canary_round(name, loaded)
+
+
+def _canary(
+    name: str,
+    loaded: settings.Settings,
+    state: dict[str, Any],
+    *,
+    adapter: contract.AgentAdapter,
+    patterns: Sequence[re.Pattern[str]],
+    paths: loop_paths.AgentPaths,
+) -> dict[str, Any]:
+    """The canary's result, stable, skipped, or drifted, waiting once for a subscription limit."""
     while True:
-        result = canary_round(name, loaded)
-        if result['verdict'] in ('stable', 'drifted'):
-            # The oracle uses only the judge's login, so a stable canary says nothing of the reviewer's limit.
+        result = _call_canary(name, loaded, adapter)
+        if result['verdict'] in ('stable', 'drifted', 'skipped'):
             return result
-        if not limited([result.get('error', '')], [name]):
-            raise Stop('infrastructure', f'The canary {name} gave no verdict, {result["verdict"]}: '
-                                         f'{result.get("error")}')
+        if not limited([result.get('error', '')], [name], patterns=patterns, paths=paths):
+            raise Stop(
+                'infrastructure',
+                f'The canary {name} gave no verdict, {result["verdict"]}: {result.get("error")}',
+            )
         _wait(state, loaded, f'The canary {name}')
 
 
-def _confirm(folder: Path, start: dict, entry: dict, loaded: settings.Settings, state: dict) -> None:
-    """Confirm an iteration accepted on dev, record the word, and land a winner or stop on a regression."""
-    n, commit = entry['iteration'], entry['candidate']['commit']
+def _call_confirm(
+    baseline_ref: str,
+    candidate_ref: str,
+    loaded: settings.Settings,
+    adapter: contract.AgentAdapter,
+) -> tuple[str | None, str]:
+    sig = inspect.signature(confirm)
+    if 'adapter' in sig.parameters:
+        return confirm(baseline_ref, candidate_ref, loaded, adapter=adapter)
+    return confirm(baseline_ref, candidate_ref, loaded)
+
+
+def _call_land(
+    run: str,
+    n: int,
+    loaded: settings.Settings,
+    adapter: contract.AgentAdapter,
+) -> Any:
+    sig = inspect.signature(land)
+    if 'adapter' in sig.parameters:
+        return land(run, n, loaded, adapter=adapter)
+    return land(run, n, loaded)
+
+
+def _confirm(
+    folder: Path,
+    start: Mapping[str, Any],
+    entry: Mapping[str, Any],
+    loaded: settings.Settings,
+    state: dict[str, Any],
+    *,
+    adapter: contract.AgentAdapter,
+    patterns: Sequence[re.Pattern[str]],
+    paths: loop_paths.AgentPaths,
+) -> None:
+    """Confirm an iteration accepted on dev, record the word, and land a winner or stop on regression."""
+    n = int(entry['iteration'])
+    cand = entry['candidate']
+    commit = str(cand['commit'])
+    base_ref = str(
+        start.get('baseline_commit')
+        or (start.get('baseline') or {}).get('commit')
+        or loaded.harness.baseline_commit
+    )
     while True:
-        word, error = confirm(start['baseline_commit'], commit, loaded)
+        word, error = _call_confirm(base_ref, commit, loaded, adapter)
         if word:
             break
-        if confirmation.FRESH_CASES_ISSUE in error:
+        if confirmation.FRESH_CASES_ISSUE in error or 'held-out-worn' in error or 'held_out_worn' in error:
             raise Stop('held-out-worn', f'#{n} was not confirmed: {error}')
-        if not confirmation_limited(commit, error):
+        if not confirmation_limited(commit, error, patterns=patterns, confirmations_dir=paths.confirmations_dir):
             raise Stop('infrastructure', f'loop.confirm gave #{n} no verdict: {error}')
         _wait(state, loaded, f'The confirmation of #{n}')
     state['waited'] = False
-    ledger.append(folder, 'confirmation', dict(iteration=n, verdict=word))
+    ledger.append(folder, 'confirmation', dict(iteration=n, verdict=word), agent=loaded.name)
     print(f'#{n} {word} on held-out', file=sys.stderr)
     if word == 'regressed':
         raise Stop('held-out-regression', f'#{n} regressed on held-out')
     if word == 'confirmed':
-        land(folder.name, n, loaded)
+        _call_land(folder.name, n, loaded, adapter)
 
 
-def _streak(verdicts: list[str], counted) -> int:
+def _streak(verdicts: Sequence[str], counted: Any) -> int:
     count = 0
     for verdict in reversed(verdicts):
         if not counted(verdict):
@@ -358,25 +747,36 @@ def _streak(verdicts: list[str], counted) -> int:
     return count
 
 
-def due(entries: list[dict], loaded: settings.Settings, at: datetime) -> tuple[str, str] | None:
-    """The first stop rule the ledger meets, as (reason, detail), or None."""
-    iterations = [entry for entry in entries if entry['kind'] == 'iteration']
-    last_stop = max((number for number, entry in enumerate(entries) if entry['kind'] == 'stop'), default=-1)
-    # The streaks start again after a stop, when a person resumed the run.
-    recent = [entry['verdict']['verdict'] for entry in entries[last_stop + 1:] if entry['kind'] == 'iteration']
+def due(entries: Sequence[Mapping[str, Any]], loaded: settings.Settings, at: datetime) -> tuple[str, str] | None:
+    """The first stop rule the ledger meets, as ``(reason, detail)``, or ``None``."""
+    bodies = [(entry['kind'], ledger._body(entry)) for entry in entries]
+    iterations = [body for kind, body in bodies if kind == 'iteration']
+    last_stop = max((number for number, (kind, _) in enumerate(bodies) if kind == 'stop'), default=-1)
+    recent = [body['verdict']['verdict'] for kind, body in bodies[last_stop + 1:] if kind == 'iteration']
+
     if (invalid := _streak(recent, lambda verdict: verdict == 'invalid')) >= loaded['invalid_streak_stop']:
         return 'infrastructure', f'{invalid} invalid iterations in a row (invalid_streak_stop)'
-    merged = {entry['iteration'] for entry in entries if entry['kind'] == 'merge'}
+
+    merged = {body['iteration'] for kind, body in bodies if kind == 'merge'}
     if merged:
-        # Daydream's main now holds a winner, so this run's baseline is stale. The merge becomes the baseline
-        # through the pin bump (python -m loop.land --bump <tag>) after Daydream releases; a new run measures it.
-        return 'winner-merged', (f'#{", #".join(map(str, sorted(merged)))} merged into Daydream; start a new run '
-                                 'once the pin moves to a release holding it (python -m loop.land --bump)')
-    winners = [entry['iteration'] for entry in entries
-               if entry['kind'] == 'confirmation' and entry['verdict'] == 'confirmed']
+        return (
+            'winner-merged',
+            f'#{", #".join(map(str, sorted(merged)))} merged into {loaded.name}; start a new run '
+            'once the baseline updates (python -m loop.land --bump)',
+        )
+
+    winners = [
+        body['iteration']
+        for kind, body in bodies
+        if kind == 'confirmation' and body['verdict'] == 'confirmed'
+    ]
     if len(winners) >= loaded['max_unmerged_winners']:
-        return 'winner-awaiting-merge', (f'{len(winners)} confirmed and not merged, max_unmerged_winners: '
-                                         f'{", ".join(f"#{n}" for n in winners)}')
+        return (
+            'winner-awaiting-merge',
+            f'{len(winners)} confirmed and not merged, max_unmerged_winners: '
+            f'{", ".join(f"#{n}" for n in winners)}',
+        )
+
     if (flat := _streak(recent, lambda verdict: verdict != 'accepted-on-dev')) >= loaded['plateau_iterations']:
         return 'plateau', f'{flat} iterations in a row with nothing accepted on dev (plateau_iterations)'
     if len(iterations) >= loaded['run_max_iterations']:
@@ -390,137 +790,325 @@ def due(entries: list[dict], loaded: settings.Settings, at: datetime) -> tuple[s
     return None
 
 
-def drive(run: str, loaded: settings.Settings, state: dict, resumed: bool) -> tuple[str, str]:
+def _call_iterate(
+    run: str,
+    loaded: settings.Settings,
+    adapter: contract.AgentAdapter,
+    *,
+    run_started_at: datetime,
+    run_prior_cost_usd: float,
+) -> Mapping[str, Any]:
+    sig = inspect.signature(iterate)
+    if 'adapter' in sig.parameters:
+        return iterate(
+            run,
+            loaded,
+            adapter=adapter,
+            run_started_at=run_started_at,
+            run_prior_cost_usd=run_prior_cost_usd,
+        )
+    return iterate(run, loaded)
+
+
+def drive(
+    run: str,
+    loaded: settings.Settings,
+    state: dict[str, Any],
+    resumed: bool,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> tuple[str, str]:
     """Repeat iterations until a stop rule says why not; return the reason and its detail."""
-    folder = ROOT / 'loop-runs' / run
-    canaried = None
+    active = adapter or _adapter(loaded)
+    paths = _paths(loaded)
+    folder = paths.run_dir(run)
+    patterns = _limit_patterns(loaded, active)
+    canaried: int | None = None
     if resumed:
         entries = ledger.read(folder)
-        result = _canary(canary_name(run, len(entries)), loaded, state)
+        result = _canary(canary_name(run, len(entries)), loaded, state, adapter=active, patterns=patterns, paths=paths)
         if result['verdict'] == 'drifted':
             raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
         canaried = sum(entry['kind'] == 'iteration' for entry in entries)
+
     while True:
         entries = ledger.read(folder)
-        iterations = [entry for entry in entries if entry['kind'] == 'iteration']
-        confirmed = {entry['iteration'] for entry in entries if entry['kind'] == 'confirmation'}
-        if iterations and iterations[-1]['verdict']['verdict'] == 'accepted-on-dev' and (
-                iterations[-1]['iteration'] not in confirmed):
-            _confirm(folder, entries[0], iterations[-1], loaded, state)
+        start_body = ledger._body(entries[0])
+        iterations = [ledger._body(entry) for entry in entries if entry['kind'] == 'iteration']
+        confirmed = {ledger._body(entry)['iteration'] for entry in entries if entry['kind'] == 'confirmation'}
+        if (
+            iterations
+            and iterations[-1]['verdict']['verdict'] == 'accepted-on-dev'
+            and iterations[-1]['iteration'] not in confirmed
+        ):
+            _confirm(folder, start_body, iterations[-1], loaded, state, adapter=active, patterns=patterns, paths=paths)
             continue
         if stop := due(entries, loaded, now()):
             return stop
-        if iterations and len(iterations) % loaded['canary_every'] == 0 and canaried != len(iterations):
+        if (
+            loaded['canary_every'] > 0
+            and iterations
+            and len(iterations) % loaded['canary_every'] == 0
+            and canaried != len(iterations)
+        ):
             canaried = len(iterations)
-            result = _canary(canary_name(run, len(entries)), loaded, state)
+            result = _canary(
+                canary_name(run, len(entries)),
+                loaded,
+                state,
+                adapter=active,
+                patterns=patterns,
+                paths=paths,
+            )
             if result['verdict'] == 'drifted':
                 raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
-        entry = iterate(run, loaded)
+
+        run_started_at = datetime.fromisoformat(entries[0]['time'])
+        prior_cost = sum(spend(item.get('cost', {})) for item in iterations)
+        raw_entry = _call_iterate(
+            run,
+            loaded,
+            active,
+            run_started_at=run_started_at,
+            run_prior_cost_usd=prior_cost,
+        )
+        entry = ledger._body(raw_entry)
         n = entry['iteration']
         print(f'#{n} {entry["verdict"]["verdict"]}: {"; ".join(entry["verdict"]["reasons"])}', file=sys.stderr)
         if entry['verdict']['verdict'] == 'invalid' and limited(
-                entry['verdict']['reasons'], [f'{run}-{n}-{stage}' for stage in ('climb', 'check')],
-                ROOT / iteration.LOGS / f'{run}-{n}'):
+            entry['verdict']['reasons'],
+            [f'{run}-{n}-{stage}' for stage in ('climb', 'check')],
+            paths.logs_dir / f'{run}-{n}',
+            patterns=patterns,
+            paths=paths,
+        ):
             _wait(state, loaded, f'#{n}')
         else:
             state['waited'] = False
-        # After the limit check, which reads the iteration's trial logs that pruning may remove.
         prune(run, loaded)
 
 
-def finish(run: str, loaded: settings.Settings, resumed: bool) -> int:
-    """Drive the run to a stop, record it and print the run."""
-    folder = ROOT / 'loop-runs' / run
+def finish(
+    run: str,
+    loaded: settings.Settings,
+    resumed: bool,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+) -> int:
+    """Drive the run to a stop, record it and print the run report."""
+    active = adapter or _adapter(loaded)
+    folder = _paths(loaded).run_dir(run)
     try:
-        reason, detail = drive(run, loaded, dict(waited=False), resumed)
+        reason, detail = drive(run, loaded, dict(waited=False), resumed, adapter=active)
     except Stop as stop:
         reason, detail = stop.args
-    except (OSError, LookupError, RuntimeError, ValueError) as error:
+    except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
         reason, detail = 'infrastructure', f'{type(error).__name__}: {error}'
-    ledger.append(folder, 'stop', dict(reason=reason, detail=detail))
-    print(report(ledger.read(folder)))
+    ledger.append(folder, 'stop', dict(reason=reason, detail=detail), agent=loaded.name)
+    label = getattr(active, 'primary_metric_label', None)
+    print(
+        report(
+            ledger.read(folder),
+            primary_metric=loaded.primary_metric.name,
+            primary_metric_label=label,
+        )
+    )
     return 0
 
 
-def report(entries: list[dict]) -> str:
+def report(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    primary_metric: str | None = None,
+    primary_metric_label: str | None = None,
+) -> str:
     """The run in a few lines: each iteration's verdict, the best gain on dev, the spend and the stop."""
-    start = entries[0]
-    iterations = [entry for entry in entries if entry['kind'] == 'iteration']
-    held_out = {entry['iteration']: entry['verdict'] for entry in entries if entry['kind'] == 'confirmation'}
-    lines = [f'Run {start["run"]}: {len(iterations)} iterations against the pinned build {start["baseline_commit"]}']
+    start_env = entries[0]
+    start = ledger._body(start_env)
+    run_name = start_env.get('run') or start.get('run') or ''
+    base_commit = start.get('baseline_commit') or (
+        start.get('baseline', {}).get('commit') if isinstance(start.get('baseline'), Mapping) else ''
+    )
+    metric = primary_metric or (start.get('settings') or {}).get('primary_metric') or 'grounded_f1'
+    label = primary_metric_label or ('grounded F1' if metric == 'grounded_f1' else metric)
+
+    bodies = [(entry['kind'], ledger._body(entry)) for entry in entries]
+    iterations = [body for kind, body in bodies if kind == 'iteration']
+    held_out = {body['iteration']: body['verdict'] for kind, body in bodies if kind == 'confirmation'}
+    lines = [f'Run {run_name}: {len(iterations)} iterations against baseline {base_commit}']
     for entry in iterations:
         n, verdict = entry['iteration'], entry['verdict']
-        lines.append(f'  #{n} {verdict["verdict"]}' + (f', {held_out[n]} on held-out' if n in held_out else '')
-                     + (f': {verdict["reasons"][0]}' if verdict['reasons'] else ''))
-    gains = []
+        lines.append(
+            f'  #{n} {verdict["verdict"]}'
+            + (f', {held_out[n]} on held-out' if n in held_out else '')
+            + (f': {verdict["reasons"][0]}' if verdict['reasons'] else '')
+        )
+
+    gains: list[tuple[float, int, float | None]] = []
     for entry in iterations:
         scores = entry.get('scores', {})
-        if 'gain' in scores.get('climb', {}):
-            check = scores.get('check', {}).get('gain', {}).get('grounded_f1')
-            gains.append((scores['climb']['gain']['grounded_f1'], entry['iteration'], check))
+        climb_gain = scores.get('climb', {}).get('gain', {})
+        if metric in climb_gain and climb_gain[metric] is not None:
+            check_val = scores.get('check', {}).get('gain', {}).get(metric)
+            gains.append((float(climb_gain[metric]), int(entry['iteration']), check_val))
     if gains:
         gain, n, check = max(gains)
-        lines.append(f'Best grounded F1 gain on dev: {gain:+.4f} on the climb set, #{n}'
-                     + ('' if check is None else f' ({check:+.4f} on the check set)'))
+        lines.append(
+            f'Best {label} gain on dev: {gain:+.4f} on the climb set, #{n}'
+            + ('' if check is None else f' ({check:+.4f} on the check set)')
+        )
     else:
-        lines.append('Best grounded F1 gain on dev: none scored')
+        lines.append(f'Best {label} gain on dev: none scored')
+
     costs = [entry.get('cost', {}) for entry in iterations]
-    hours = (datetime.fromisoformat(entries[-1]['time']) - datetime.fromisoformat(start['time'])).total_seconds()
-    lines.append(f'Spend: {sum(spend(cost) for cost in costs):.2f} USD-equivalent, '
-                 f'{sum(cost.get("trials", 0) for cost in costs)} trials, '
-                 f'{sum(cost.get("reviewer_seconds", 0) for cost in costs) / 3600:.1f} reviewer-hours, '
-                 f'{hours / 3600:.1f} hours from the run-start to the last entry')
-    if entries[-1]['kind'] == 'stop':
-        lines.append(f'Stopped: {entries[-1]["reason"]}: {entries[-1].get("detail", "")}')
+    hours = (datetime.fromisoformat(entries[-1]['time']) - datetime.fromisoformat(start_env['time'])).total_seconds()
+    lines.append(
+        f'Spend: {sum(spend(cost) for cost in costs):.2f} USD-equivalent, '
+        f'{sum(cost.get("trials", 0) for cost in costs)} trials, '
+        f'{sum(cost.get("reviewer_seconds", 0) for cost in costs) / 3600:.1f} reviewer-hours, '
+        f'{hours / 3600:.1f} hours from the run-start to the last entry'
+    )
+    last_kind, last_body = bodies[-1]
+    if last_kind == 'stop':
+        lines.append(f'Stopped: {last_body["reason"]}: {last_body.get("detail", "")}')
     else:
-        lines.append(f'Not stopped; continue with python -m loop.run --resume {start["run"]}')
+        lines.append(f'Not stopped; continue with python -m loop run --resume {run_name}')
     return '\n'.join(lines)
 
 
-def start(run: str, baseline_name: str | None, loaded: settings.Settings) -> int:
-    _derived(loaded)
-    prereqs(loaded)
-    commit = repository()
-    folder = ROOT / 'loop-runs' / run
-    with lock(run):
-        if (folder / 'ledger.jsonl').exists():
-            raise ValueError(f'{run} has a ledger already; continue it with --resume {run}, or choose a new name')
-        prune(run, loaded, expired=True)
-        try:
-            result = _canary(canary_name(run, 0), loaded, dict(waited=False))
-        except Stop as stop:
-            raise RuntimeError(f'The run did not start: {stop.args[1]}') from None
-        if result['verdict'] == 'drifted':
-            print(json.dumps(result, indent=2, allow_nan=False))
-            print(f'The judge drifted on {", ".join(result["moved"])}, so the run did not start. A person decides '
-                  'whether the judge changed: python -m loop.canary --record', file=sys.stderr)
-            return 1
-        summary = baseline(run, baseline_name, loaded)
-        pin_gap(summary, loaded)
-        ledger.append(folder, 'run-start', dict(
-            settings=effective(loaded), slots=loaded.comparable_slots(),
-            suite_commit=commit, judge=result['judge'], baseline_commit=build.BUILD['source_commit'],
-            baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(), canary=result))
-        return finish(run, loaded, resumed=False)
+def start(
+    run: str,
+    baseline_name: str | None,
+    loaded: settings.Settings,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+    adapter_spec: str | None = None,
+    root: Path | None = None,
+) -> int:
+    active = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
+    active_root = root or ROOT
+    token_adapter = _ACTIVE_ADAPTER.set(active)
+    token_explicit = _EXPLICIT_ADAPTER.set(adapter is not None and adapter_spec is None)
+    token_root = _ACTIVE_ROOT.set(active_root)
+    try:
+        _derived(loaded)
+        sig_p = inspect.signature(prereqs)
+        prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
+        commit = repository()
+        paths = loop_paths.agent_paths(active_root, loaded.name)
+        folder = paths.run_dir(run)
+        patterns = _limit_patterns(loaded, active)
+        with lock(run, loaded.name):
+            if (folder / 'ledger.jsonl').exists():
+                raise ValueError(
+                    f'{run} has a ledger already; continue it with --resume {run}, or choose a new name'
+                )
+            prune(run, loaded, expired=True)
+            try:
+                result = _canary(
+                    canary_name(run, 0),
+                    loaded,
+                    dict(waited=False),
+                    adapter=active,
+                    patterns=patterns,
+                    paths=paths,
+                )
+            except Stop as stop:
+                raise RuntimeError(f'The run did not start: {stop.args[1]}') from None
+            if result['verdict'] == 'drifted':
+                print(json.dumps(result, indent=2, allow_nan=False))
+                print(
+                    f'The judge drifted on {", ".join(result["moved"])}, so the run did not start. A person decides '
+                    'whether the judge changed: python -m loop.canary --record',
+                    file=sys.stderr,
+                )
+                return 1
+            sig_b = inspect.signature(baseline)
+            summary = (
+                baseline(run, baseline_name, loaded, adapter=active)
+                if 'adapter' in sig_b.parameters
+                else baseline(run, baseline_name, loaded)
+            )
+            sig_g = inspect.signature(pin_gap)
+            pin_gap(summary, loaded, adapter=active) if 'adapter' in sig_g.parameters else pin_gap(summary, loaded)
+            base_build = _baseline_build_result(active, loaded)
+            base_commit = base_build.commit or loaded.harness.baseline_commit
+            agent_payload: dict[str, Any] = {'canary': result}
+            if 'judge' in result:
+                agent_payload['judge'] = result['judge']
+            ledger.append(
+                folder,
+                'run-start',
+                dict(
+                    settings=effective(loaded),
+                    comparable_slots=loaded.comparable_slots(),
+                    slots=loaded.comparable_slots(),
+                    suite_commit=commit,
+                    baseline={'commit': base_commit, 'build_id': base_build.build_id},
+                    baseline_commit=base_commit,
+                    baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
+                    agent_payload=agent_payload,
+                ),
+                agent=loaded.name,
+            )
+            return finish(run, loaded, resumed=False, adapter=active)
+    finally:
+        _ACTIVE_ROOT.reset(token_root)
+        _EXPLICIT_ADAPTER.reset(token_explicit)
+        _ACTIVE_ADAPTER.reset(token_adapter)
 
 
-def resume(run: str, loaded: settings.Settings, overrides: dict, entries: list[dict]) -> int:
-    folder = ROOT / 'loop-runs' / run
-    configured = loaded.comparable_slots()
-    if 'slots' in entries[0] and slots.recorded_slots(entries[0]['slots']) != configured:
-        raise ValueError(f"The run started under the slots {entries[0]['slots']}, not the configured {configured}")
-    _derived(loaded)
-    prereqs(loaded)
-    commit = repository()
-    with lock(run):
-        if commit != entries[0]['suite_commit']:
-            print(f'The suite is at {commit}, not the {entries[0]["suite_commit"]} the run started at',
-                  file=sys.stderr)
-        with open(folder / 'resumes.jsonl', 'a') as file:
-            file.write(json.dumps(dict(time=now().isoformat(timespec='seconds'), suite_commit=commit,
-                                       overrides=overrides), allow_nan=False) + '\n')
-        prune(run, loaded, expired=True)
-        return finish(run, loaded, resumed=True)
+def resume(
+    run: str,
+    loaded: settings.Settings,
+    overrides: Mapping[str, Any],
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    adapter: contract.AgentAdapter | None = None,
+    adapter_spec: str | None = None,
+    root: Path | None = None,
+) -> int:
+    active = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
+    active_root = root or ROOT
+    token_adapter = _ACTIVE_ADAPTER.set(active)
+    token_explicit = _EXPLICIT_ADAPTER.set(adapter is not None and adapter_spec is None)
+    token_root = _ACTIVE_ROOT.set(active_root)
+    try:
+        paths = loop_paths.agent_paths(active_root, loaded.name)
+        folder = paths.run_dir(run)
+        start_body = ledger._body(entries[0])
+        configured = loaded.comparable_slots()
+        recorded = start_body.get('comparable_slots') if 'comparable_slots' in start_body else start_body.get('slots')
+        if recorded is not None and slots.recorded_slots(recorded) != configured:
+            raise ValueError(f'The run started under the slots {recorded}, not the configured {configured}')
+        _derived(loaded)
+        sig_p = inspect.signature(prereqs)
+        prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
+        commit = repository()
+        with lock(run, loaded.name):
+            if commit != start_body['suite_commit']:
+                print(
+                    f'The suite is at {commit}, not the {start_body["suite_commit"]} the run started at',
+                    file=sys.stderr,
+                )
+            with open(folder / 'resumes.jsonl', 'a', encoding='utf-8') as file:
+                file.write(
+                    json.dumps(
+                        dict(
+                            time=now().isoformat(timespec='seconds'),
+                            suite_commit=commit,
+                            overrides=dict(overrides),
+                        ),
+                        allow_nan=False,
+                    )
+                    + '\n'
+                )
+            prune(run, loaded, expired=True)
+            return finish(run, loaded, resumed=True, adapter=active)
+    finally:
+        _ACTIVE_ROOT.reset(token_root)
+        _EXPLICIT_ADAPTER.reset(token_explicit)
+        _ACTIVE_ADAPTER.reset(token_adapter)
 
 
 def _setting(text: str) -> tuple[str, object]:
@@ -534,37 +1122,71 @@ def _setting(text: str) -> tuple[str, object]:
         return key.strip(), value
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    adapter: contract.AgentAdapter | None = None,
+    root: Path | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     which = parser.add_mutually_exclusive_group()
-    which.add_argument('--run', type=ledger._run_name, help='A new run, a folder name under loop-runs/ '
-                                                            '(default run-<UTC date and time>)')
+    which.add_argument(
+        '--run',
+        type=ledger._run_name,
+        help='A new run, a folder name under loop-runs/ (default run-<UTC date and time>)',
+    )
     which.add_argument('--resume', type=ledger._run_name, metavar='RUN', help='Continue this run from its ledger')
-    parser.add_argument('--baseline-name', help="A loop.rounds name holding the pinned build's climb-set rounds")
-    parser.add_argument('--set', type=_setting, action='append', default=[], dest='overrides', metavar='KEY=VALUE',
-                        help='Override a loop setting for this run; repeatable')
+    parser.add_argument('--baseline-name', help="A loop.rounds name holding the baseline's climb-set rounds")
+    parser.add_argument(
+        '--set',
+        type=_setting,
+        action='append',
+        default=[],
+        dest='overrides',
+        metavar='KEY=VALUE',
+        help='Override a loop setting for this run; repeatable',
+    )
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
+    parser.add_argument('--adapter', default=None, help='Optional adapter module[:attr] specification')
     arguments = parser.parse_args(argv)
     if arguments.resume and arguments.baseline_name:
         parser.error('--baseline-name starts a run; a resumed run keeps its baseline')
     overrides = dict(arguments.overrides)
+    active_root = root or ROOT
     try:
         settings.reject_holdout_overrides(overrides)
         if arguments.resume:
-            folder = ROOT / 'loop-runs' / arguments.resume
-            entries = ledger.read(folder)
-            if not entries:
-                raise ValueError(f'No ledger at {folder / "ledger.jsonl"}; start a run without --resume')
-            combined = entries[0]['settings'] | overrides
+            base_loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
+            folder = loop_paths.agent_paths(active_root, base_loaded.name).run_dir(arguments.resume)
+            entries = ledger.read_for_resume(folder, agent=base_loaded.name)
+            recorded_settings = dict(ledger._body(entries[0])['settings'])
+            recorded_settings.pop('climb_set_size', None)
+            recorded_settings.pop('check_set_size', None)
+            combined = recorded_settings | overrides
             loaded = (
                 settings.load(allow_holdout_overrides=True, **combined)
                 if arguments.agent is None
                 else settings.load(arguments.agent, allow_holdout_overrides=True, **combined)
             )
-            return resume(arguments.resume, loaded, overrides, entries)
+            return resume(
+                arguments.resume,
+                loaded,
+                overrides,
+                entries,
+                adapter=adapter,
+                adapter_spec=arguments.adapter,
+                root=active_root,
+            )
         loaded = settings.load(**overrides) if arguments.agent is None else settings.load(arguments.agent, **overrides)
-        return start(arguments.run or now().strftime('run-%Y%m%d-%H%M%S'), arguments.baseline_name, loaded)
-    except (OSError, LookupError, RuntimeError, ValueError) as error:
+        return start(
+            arguments.run or now().strftime('run-%Y%m%d-%H%M%S'),
+            arguments.baseline_name,
+            loaded,
+            adapter=adapter,
+            adapter_spec=arguments.adapter,
+            root=active_root,
+        )
+    except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
         print(error, file=sys.stderr)
         return 2
 

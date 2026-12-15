@@ -17,8 +17,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from adapters.review import ReviewAdapter, rounds as review_rounds
 from benchmarks.daydream import build
-from loop import confirm as confirmation, land as landing, ledger, rounds, run as looprun, sets, settings, slots
+from loop import confirm as confirmation, land as landing, ledger, rounds, run as looprun, settings, slots
+from test_loop_rounds import counts, write_job
 
 PIN = build.BUILD['source_commit']
 DERIVED = dict(sigma=0.02, rounds=2, precision_margin=0.03, wrong_findings_margin=0.2, incomplete_margin=0.5)
@@ -96,7 +98,11 @@ def loop(tmp_path, monkeypatch):
             raise Killed
         return (planned, '') if planned in ledger.CONFIRMATIONS else (None, planned)
     monkeypatch.setattr(looprun, 'confirm', confirm)
-    monkeypatch.setattr(landing, 'land', lambda run, n, dry_run, root, **_: done.landed.append((run, n, dry_run, root)))
+    def fake_land(run, n, dry_run, root, **_):
+        done.landed.append((run, n, dry_run, root))
+        return dict(branch=f'loop/{run}-{n}', commit=f'{n:x}' * 40, body='body.md', title=f'iter {n}')
+
+    monkeypatch.setattr(landing, 'land', fake_land)
     monkeypatch.setattr(looprun, 'sleep', done.sleeps.append)
     real_now = looprun.now
     monkeypatch.setattr(looprun, 'now', lambda: done.clock or real_now())
@@ -112,9 +118,17 @@ def loop(tmp_path, monkeypatch):
 
 
 def kinds(entries):
-    return [entry['kind'] if entry['kind'] in ('run-start', 'stop') else
-            f'{entry["kind"]} {entry["iteration"]} {entry["verdict"]}' if entry['kind'] == 'confirmation' else
-            f'#{entry["iteration"]} {entry["verdict"]["verdict"]}' for entry in entries]
+    out = []
+    for entry in entries:
+        body = ledger._body(entry)
+        kind = entry['kind']
+        if kind in ('run-start', 'stop'):
+            out.append(kind)
+        elif kind == 'confirmation':
+            out.append(f'{kind} {body["iteration"]} {body["verdict"]}')
+        else:
+            out.append(f'#{body["iteration"]} {body["verdict"]["verdict"]}')
+    return out
 
 
 def test_a_run_starts_with_the_effective_settings_and_stops_on_a_plateau(loop, capsys):
@@ -122,12 +136,13 @@ def test_a_run_starts_with_the_effective_settings_and_stops_on_a_plateau(loop, c
                     iterations=['rejected', 'invalid']) == 0
     entries = loop.entries()
     assert kinds(entries) == ['run-start', '#1 rejected', '#2 invalid', 'stop']
-    start, stop = entries[0], entries[-1]
+    assert entries[0]['schema_version'] == ledger.SCHEMA_VERSION and entries[0]['agent'] == 'review'
+    start, stop = ledger._body(entries[0]), ledger._body(entries[-1])
     assert start['settings'] == looprun.effective(settings.load(plateau_iterations=2, auto_open_pr=False))
     assert start['settings']['plateau_iterations'] == 2 and start['settings']['sigma'] == 0.02
     assert start['slots'] == dict(reviewer=settings.load()['reviewer'], judge=settings.load()['judge'])
-    assert (start['baseline_commit'], start['suite_commit'], start['judge'], start['canary']) == (
-        PIN, 's' * 40, 'pi/judge', STABLE)
+    assert (start['baseline_commit'], start['suite_commit'],
+            start['agent_payload']['judge'], start['agent_payload']['canary']) == (PIN, 's' * 40, 'pi/judge', STABLE)
     assert stop == stop | dict(reason='plateau', detail='2 iterations in a row with nothing accepted on dev '
                                                         '(plateau_iterations)')
     assert loop.prereqs == 1 and loop.canary_names == ['run-a-canary-0']
@@ -145,7 +160,7 @@ def test_a_run_starts_with_the_effective_settings_and_stops_on_a_plateau(loop, c
 def test_each_budget_stops_the_run(loop, overrides, iterations, detail):
     arguments = [part for override in overrides for part in ('--set', override)]
     assert loop.run('--run', 'run-a', *arguments, iterations=iterations) == 0
-    stop = loop.entries()[-1]
+    stop = ledger._body(loop.entries()[-1])
     assert stop['reason'] == 'budget' and detail in stop['detail']
     assert len(loop.entries()) == 2 + len(iterations)
 
@@ -155,7 +170,7 @@ def test_a_winner_is_landed_when_auto_open_pr_is_on_and_stops_the_run_awaiting_m
                     confirms=['not-confirmed', 'confirmed']) == 0
     assert kinds(loop.entries()) == ['run-start', '#1 accepted-on-dev', 'confirmation 1 not-confirmed',
                                      '#2 accepted-on-dev', 'confirmation 2 confirmed', 'stop']
-    assert loop.entries()[-1]['reason'] == 'winner-awaiting-merge'
+    assert ledger._body(loop.entries()[-1])['reason'] == 'winner-awaiting-merge'
     assert loop.confirmed == ['1' * 40, '2' * 40]
     assert loop.landed == [('run-a', 2, False, loop.root)]
 
@@ -163,7 +178,7 @@ def test_a_winner_is_landed_when_auto_open_pr_is_on_and_stops_the_run_awaiting_m
 def test_with_auto_open_pr_off_a_winner_is_landed_as_a_dry_run(loop):
     assert loop.run('--run', 'run-a', '--set', 'auto_open_pr=false', iterations=['accepted'],
                     confirms=['confirmed']) == 0
-    assert loop.entries()[-1]['reason'] == 'winner-awaiting-merge'
+    assert ledger._body(loop.entries()[-1])['reason'] == 'winner-awaiting-merge'
     assert loop.landed == [('run-a', 1, True, loop.root)]
 
 
@@ -172,7 +187,7 @@ def test_a_landing_that_stops_is_reported_and_the_run_goes_on_to_its_stop(loop, 
         raise landing.Stop('No signing key')
     monkeypatch.setattr(landing, 'land', stopped)
     assert loop.run('--run', 'run-a', iterations=['accepted'], confirms=['confirmed']) == 0
-    assert loop.entries()[-1]['reason'] == 'winner-awaiting-merge'
+    assert ledger._body(loop.entries()[-1])['reason'] == 'winner-awaiting-merge'
     assert ('#1 is a winner, but loop.land stopped: No signing key\nLand it by hand: python -m loop.land --run '
             'run-a --iteration 1') in capsys.readouterr().err
 
@@ -185,7 +200,8 @@ def test_a_merged_winner_ends_the_run_since_its_baseline_is_stale(loop):
     ledger.append(folder, 'merge', dict(iteration=1, url=url, merge_commit='m' * 40))
     # No more iterations against the old baseline: the merge reaches the next run through the pin bump.
     assert loop.run('--resume', 'run-a', iterations=[]) == 0
-    assert loop.entries()[-1]['reason'] == 'winner-merged' and 'loop.land --bump' in loop.entries()[-1]['detail']
+    stop = ledger._body(loop.entries()[-1])
+    assert stop['reason'] == 'winner-merged' and 'loop.land --bump' in stop['detail']
 
 
 def test_the_first_run_on_a_new_pin_reports_its_gap_from_the_merged_winner(loop, monkeypatch, capsys):
@@ -206,15 +222,15 @@ def test_the_first_run_on_a_new_pin_reports_its_gap_from_the_merged_winner(loop,
 def test_a_confirmation_that_regressed_or_was_refused_stops_the_run(loop, word, reason, kinds_after):
     assert loop.run('--run', 'run-a', iterations=['accepted'], confirms=[word]) == 0
     assert kinds(loop.entries()) == ['run-start', '#1 accepted-on-dev', *kinds_after, 'stop']
-    assert loop.entries()[-1]['reason'] == reason
+    assert ledger._body(loop.entries()[-1])['reason'] == reason
 
 
 def test_the_canary_runs_every_canary_every_iterations_and_its_drift_stops_the_run(loop):
     assert loop.run('--run', 'run-a', '--set', 'canary_every=2', iterations=['rejected'] * 4,
                     canaries=[STABLE, STABLE, DRIFTED]) == 0
     assert kinds(loop.entries())[-2:] == ['#4 rejected', 'stop']
-    assert loop.entries()[-1] == loop.entries()[-1] | dict(reason='judge-drift',
-                                                           detail='The canary canary-job moved case-a')
+    stop = ledger._body(loop.entries()[-1])
+    assert stop == stop | dict(reason='judge-drift', detail='The canary canary-job moved case-a')
     # Named by the ledger's length, so each is a fresh round.
     assert loop.canary_names == ['run-a-canary-0', 'run-a-canary-3', 'run-a-canary-5']
 
@@ -230,7 +246,8 @@ def test_a_drifted_or_unscored_canary_keeps_the_run_from_starting(loop, capsys):
 
 def test_invalid_iterations_in_a_row_stop_the_run_for_infrastructure(loop):
     assert loop.run('--run', 'run-a', iterations=['invalid', 'rejected', 'invalid', 'invalid', 'invalid']) == 0
-    assert loop.entries()[-1] == loop.entries()[-1] | dict(
+    stop = ledger._body(loop.entries()[-1])
+    assert stop == stop | dict(
         reason='infrastructure', detail='3 invalid iterations in a row (invalid_streak_stop)')
     assert loop.sleeps == []
 
@@ -240,7 +257,7 @@ def test_a_subscription_limit_gets_one_wait_and_stops_the_run_when_still_there(l
     assert loop.run('--run', 'run-a', '--set', 'run_max_iterations=4',
                     iterations=['limit', 'rejected', 'limit', 'limit']) == 0
     assert loop.sleeps == [3600, 3600]
-    stop = loop.entries()[-1]
+    stop = ledger._body(loop.entries()[-1])
     assert stop['reason'] == 'infrastructure'
     assert stop['detail'] == ('#4 hit a subscription limit, still there after waiting 60 minutes '
                               '(limit_backoff_minutes)')
@@ -289,7 +306,7 @@ def test_provider_quota_and_rate_limit_messages_are_detected_in_logs(loop, messa
 def test_a_confirmation_limit_gets_one_wait_too(loop):
     assert loop.run('--run', 'run-a', '--set', 'auto_open_pr=false', iterations=['accepted'],
                     confirms=[LIMIT, 'confirmed']) == 0
-    assert loop.sleeps == [3600] and loop.entries()[-1]['reason'] == 'winner-awaiting-merge'
+    assert loop.sleeps == [3600] and ledger._body(loop.entries()[-1])['reason'] == 'winner-awaiting-merge'
 
 
 def test_resume_after_a_stop_starts_the_streaks_again_and_keeps_the_budgets(loop, capsys):
@@ -297,7 +314,8 @@ def test_resume_after_a_stop_starts_the_streaks_again_and_keeps_the_budgets(loop
     # The run-start's settings, with what this resumption sets.
     assert loop.run('--resume', 'run-a', '--set', 'run_max_iterations=3', iterations=['rejected']) == 0
     assert kinds(loop.entries()) == ['run-start', '#1 rejected', '#2 rejected', 'stop', '#3 rejected', 'stop']
-    assert [entry['reason'] for entry in loop.entries() if entry['kind'] == 'stop'] == ['plateau', 'budget']
+    assert [ledger._body(entry)['reason'] for entry in loop.entries() if entry['kind'] == 'stop'] == [
+        'plateau', 'budget']
     resumes = [json.loads(line) for line in (loop.root / 'loop-runs/run-a/resumes.jsonl').read_text().splitlines()]
     assert [(entry['overrides'], entry['suite_commit']) for entry in resumes] == [({'run_max_iterations': 3},
                                                                                    's' * 40)]
@@ -323,7 +341,7 @@ def test_a_drifted_canary_at_resumption_is_a_stop(loop):
         loop.run('--run', 'run-a', iterations=['rejected', 'kill'])
     assert loop.run('--resume', 'run-a', canaries=[DRIFTED]) == 0
     assert kinds(loop.entries()) == ['run-start', '#1 rejected', 'stop']
-    assert loop.entries()[-1]['reason'] == 'judge-drift'
+    assert ledger._body(loop.entries()[-1])['reason'] == 'judge-drift'
 
 
 def test_an_error_inside_the_loop_is_an_infrastructure_stop(loop, monkeypatch):
@@ -331,7 +349,9 @@ def test_an_error_inside_the_loop_is_an_infrastructure_stop(loop, monkeypatch):
         raise ValueError('Expected one summary in artifacts/loop with the SHA-256 x, found 0')
     monkeypatch.setattr(looprun, 'iterate', broken)
     assert loop.run('--run', 'run-a') == 0
-    assert loop.entries()[-1]['detail'] == 'ValueError: Expected one summary in artifacts/loop with the SHA-256 x, found 0'
+    assert ledger._body(loop.entries()[-1])['detail'] == (
+        'ValueError: Expected one summary in artifacts/loop with the SHA-256 x, found 0'
+    )
 
 
 def test_one_loop_per_machine(loop, capsys):
@@ -348,7 +368,7 @@ def test_one_loop_per_machine(loop, capsys):
 def test_resume_refuses_mismatched_reviewer_or_judge_slots_before_canary(loop, capsys):
     with pytest.raises(Killed):
         loop.run('--run', 'run-a', iterations=['kill'])
-    started = loop.entries()[0]['slots']
+    started = ledger._body(loop.entries()[0])['slots']
     proposer = settings.load()['proposer']
     original = (loop.root / 'settings.toml').read_text()
     loop.prereqs, loop.canary_names[:] = 0, []
@@ -464,7 +484,8 @@ def test_the_run_prunes_after_the_limit_check_has_read_the_trial_logs(loop, monk
 
     def iterate(run, loaded):
         entry = stand_in(run, loaded)
-        n, job = entry['iteration'], f'{run}-{entry["iteration"]}-climb-round-1-attempt-1'
+        n = ledger._body(entry)['iteration']
+        job = f'{run}-{n}-climb-round-1-attempt-1'
         summary = loop.root / f'artifacts/loop/{run}-{n}-climb/summary.json'
         summary.parent.mkdir(parents=True)
         summary.write_text(json.dumps(dict(jobs=[dict(job=job)])))
@@ -489,11 +510,27 @@ def test_the_run_prunes_after_the_limit_check_has_read_the_trial_logs(loop, monk
 def summaries(loop, monkeypatch):
     """A baseline summary of the pinned build on the climb set, and a stand-in for measuring one."""
     monkeypatch.setattr(looprun, 'baseline', loop.real['baseline'])
-    (loop.root / 'climb.txt').write_text('case-a\ncase-b\n')
-    monkeypatch.setattr(sets, 'CLIMB', loop.root / 'climb.txt')
     measured = []
-    monkeypatch.setattr(rounds, 'run', lambda build, cases, count, name, **options: measured.append(
-        (build, cases, count, name, options)))
+    base_load = settings.load
+    monkeypatch.setattr(
+        settings,
+        'load',
+        lambda *args, **kwargs: base_load(
+            *args,
+            **({'splits.climb_cases': ['case-a', 'case-b'], 'splits.check_cases': ['case-b', 'case-a'],
+                'harness.smoke_case': 'case-a'} | kwargs),
+        ),
+    )
+
+    def schedule_rounds(adapter, loaded, build_result, cases, split, planned, artifacts_dir, **kwargs):
+        measured.append((build_result.build_id, list(cases), planned, kwargs['name'], loaded))
+        eval_dir = artifacts_dir / kwargs['name']
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        summary_path = eval_dir / 'summary.json'
+        summary_path.write_text(json.dumps(dict(request=dict(build=build_result.build_id, cases=list(cases)), side=PIN)))
+        return SimpleNamespace(status='finished', summary_path=summary_path, stop_detail=None)
+
+    monkeypatch.setattr(rounds, 'schedule_rounds', schedule_rounds)
 
     def write(name, rounds_done=2, finished=None, side=PIN):
         path = loop.root / 'artifacts/loop' / name / 'summary.json'
@@ -514,25 +551,25 @@ def test_a_young_baseline_is_used_and_an_old_or_unfit_one_measured_again(loop, s
     loaded = settings.load()
     loop.clock = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
     young = summaries.write('young', finished=loop.clock - timedelta(days=13))
-    assert looprun.baseline('run-a', 'young', loaded) == Path('artifacts/loop/young/summary.json') and young.exists()
+    assert looprun.baseline('run-a', 'young', loaded) == loop.root / 'artifacts/loop/young/summary.json' and young.exists()
     summaries.write('old', finished=loop.clock - timedelta(days=15))
     summaries.write('short', rounds_done=1, finished=loop.clock)
     summaries.write('other', side='o' * 40, finished=loop.clock)
     for name, why in (('old', 'is 15.0 days old, past baseline_max_age_days 14'), ('short', 'has 1 rounds, not 2'),
                       ('other', 'is not the pinned build'), ('missing', 'there is no')):
-        assert looprun.baseline('run-a', name, loaded) == Path('artifacts/loop/run-a-baseline/summary.json')
+        assert looprun.baseline('run-a', name, loaded) == loop.root / 'artifacts/loop/run-a-baseline/summary.json'
         assert why in capsys.readouterr().err
-    assert summaries.measured == [('pinned', sets.CLIMB, 2, 'run-a-baseline', dict(loaded=loaded, concurrency=2))] * 4
+    assert summaries.measured == [('pinned', ['case-a', 'case-b'], 2, 'run-a-baseline', loaded)] * 4
     # Without its jobs, a summary is as old as its file.
     (loop.root / 'jobs').rename(loop.root / 'gone')
     loop.clock = None
-    assert looprun.baseline('run-a', 'old', loaded) == Path('artifacts/loop/old/summary.json')
+    assert looprun.baseline('run-a', 'old', loaded) == loop.root / 'artifacts/loop/old/summary.json'
 
 
 def test_the_run_start_records_the_summary_iterate_finds(loop, summaries):
     summaries.write('young', finished=datetime.now(timezone.utc))
     assert loop.run('--run', 'run-a', '--baseline-name', 'young', '--set', 'run_max_iterations=0') == 0
-    assert loop.entries()[0]['baseline_summary_sha256'] == hashlib.sha256(
+    assert ledger._body(loop.entries()[0])['baseline_summary_sha256'] == hashlib.sha256(
         (loop.root / 'artifacts/loop/young/summary.json').read_bytes()).hexdigest()
     assert summaries.measured == []
 
@@ -576,29 +613,58 @@ def test_set_concurrency_and_trial_retries_reach_the_round_runner_and_agent_flag
     custom = tmp_path / 'custom-agent.toml'
     custom.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n'
                       + ''.join(f'{k} = {v}\n' for k, v in DERIVED.items()) + MEASURED)
-    (tmp_path / 'cases.txt').write_text('case-a\n')
-    monkeypatch.setattr(sets, 'CLIMB', tmp_path / 'cases.txt')
     seen_commands = []
     monkeypatch.setattr(looprun, 'prereqs', lambda loaded: None)
     monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
     monkeypatch.setattr(looprun, 'canary_round', lambda name, loaded: STABLE)
     monkeypatch.setattr(looprun, 'prune', lambda *args, **kwargs: None)
     monkeypatch.setattr(looprun, 'pin_gap', lambda *args, **kwargs: None)
-    monkeypatch.setattr(rounds, 'check_logins', lambda *args, **kwargs: None)
-    monkeypatch.setattr(rounds, '_generate', lambda *args, **kwargs: (tmp_path / 'artifacts/loop/run-b-baseline/catalog').mkdir(
-        parents=True, exist_ok=True
-    ))
-    monkeypatch.setattr(rounds, 'outcome', lambda *args, **kwargs: 'finished')
-    monkeypatch.setattr(rounds, 'summarise', lambda *args, **kwargs: {'side': PIN, 'rounds': [{}, {}], 'scores': {}})
-    monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=lambda cmd, check=False: seen_commands.append(cmd)))
+    monkeypatch.setattr(review_rounds, 'check_logins', lambda *args, **kwargs: None)
+
+    def fake_generate(bench, upstream, catalog, request, split, build_file=None):
+        del bench, upstream, split, build_file
+        catalog.mkdir(parents=True, exist_ok=True)
+        for index, case in enumerate(request['cases'], 1):
+            (catalog / case / 'tests').mkdir(parents=True, exist_ok=True)
+            (catalog / case / 'tests/task.json').write_text(json.dumps({'task_id': index, 'evaluation_id': index}))
+        (catalog / 'catalog.json').write_text(json.dumps({
+            'reviewbench_revision': 'rev-1',
+            'split': 'dev',
+            'judge': 'openai/gpt-6.1-sol',
+            'daydream': {'source_commit': PIN},
+            'reviewer': settings.load()['reviewer'],
+            'tasks': request['cases'],
+        }))
+
+    def harbor(cmd, check=False):
+        del check
+        seen_commands.append(cmd)
+        job = cmd[cmd.index('--job-name') + 1]
+        catalog = Path(cmd[cmd.index('-p') + 1])
+        jobs_out = Path(cmd[cmd.index('-o') + 1])
+        write_job(jobs_out / job, catalog, {'case-a': counts(1, 1, 1, 0, 1, 1)}, build=PIN)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(review_rounds, '_generate', fake_generate)
+    monkeypatch.setattr(
+        ReviewAdapter,
+        '_round_adapter',
+        lambda self, run_id='review', iteration=0: review_rounds.ReviewRoundAdapter(
+            benchmark=self.benchmark,
+            subprocess_run=harbor,
+            run_id=run_id,
+            iteration=iteration,
+        ),
+    )
 
     assert looprun.main([
         '--run', 'run-b', '--agent', str(custom),
+        '--set', 'splits.climb_cases=["case-a"]',
         '--set', 'concurrency=4', '--set', 'trial_retries=3', '--set', 'run_max_iterations=0',
     ]) == 0
     assert len(seen_commands) == 2
     for cmd in seen_commands:
         assert cmd[cmd.index('-n') + 1] == '4'
         assert cmd[cmd.index('-r') + 1] == '3'
-    start = ledger.read(tmp_path / 'loop-runs/run-b')[0]
+    start = ledger._body(ledger.read(tmp_path / 'loop-runs/run-b')[0])
     assert start['settings']['concurrency'] == 4 and start['settings']['trial_retries'] == 3

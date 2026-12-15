@@ -650,6 +650,8 @@ class Settings:
         """Return a flat JSON-serializable snapshot of effective settings for run-start recording."""
         snapshot: dict[str, Any] = {}
         for key in SETTINGS:
+            if key in ('holdout_rule', 'gate_deselect_macos') and key not in self._extra:
+                continue
             if key in self._extra or key not in GUARD_RATIO_TO_GUARD:
                 value = self[key]
                 snapshot[key] = list(value) if isinstance(value, tuple) else value
