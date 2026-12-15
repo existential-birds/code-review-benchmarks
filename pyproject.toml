@@ -13,6 +13,9 @@ dependencies = ["typing-extensions==4.16.0", "huggingface-hub==2.7.0"]
 [project.optional-dependencies]
 test = ["pytest==9.0.3", "jsonschema==4.26.0", "mypy==2.4.1"]
 
+[project.entry-points.pytest11]
+loop_conformance = "loop.conformance_plugin"
+
 [tool.setuptools.packages.find]
 include = ["adapters*", "benchmarks*", "loop*", "loop_spec*"]
 

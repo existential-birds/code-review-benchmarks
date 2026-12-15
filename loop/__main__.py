@@ -17,6 +17,7 @@ _IMPLEMENTED = {
     'land': 'loop.land',
     'ledger': 'loop.ledger',
     'prune': 'loop.prune',
+    'conformance': 'loop.conformance',
 }
 
 

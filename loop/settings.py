@@ -842,7 +842,7 @@ def _apply_override(
     raise ValueError(f'Unknown loop settings in overrides: {[key]}')
 
 
-def load(
+def _load_file(
     path: Path = FILE,
     *,
     allow_holdout_overrides: bool = False,
@@ -931,6 +931,21 @@ def load(
         noise_overrides=noise_overrides,
         overridden=frozenset(overridden),
     )
+
+
+def validate_file(path: Path = FILE) -> Settings:
+    """Validate an agent settings TOML file without overrides (for conformance and fixture checks)."""
+    return _load_file(path)
+
+
+def load(
+    path: Path = FILE,
+    *,
+    allow_holdout_overrides: bool = False,
+    **overrides: object,
+) -> Settings:
+    """Read an agent settings TOML file, apply overrides, and validate every contract field."""
+    return _load_file(path, allow_holdout_overrides=allow_holdout_overrides, **overrides)
 
 
 def _agent_to_raw(agent: contract.AgentSettings) -> dict[str, Any]:

@@ -416,6 +416,174 @@ class ReviewAdapter:
             gap = land.pin_gap(summary_path, loaded, root=root)
         return land.gap_text(gap) if gap else None
 
+    def conformance_fixtures(
+        self,
+        settings: contract.AgentSettings,
+        work_dir: Path,
+    ) -> contract.ConformanceFixtures:
+        """Supply strictly offline fixtures for ``python -m loop conformance``."""
+        del work_dir
+        from adapters.review import canary as review_canary
+
+        run_dir = self.root / 'tests/fixtures/loop-replay/replay-fixture-1'
+        trials_path = run_dir / 'artifacts/baseline/trials.jsonl'
+        trial_records: list[contract.TrialRecord] = []
+        if trials_path.is_file():
+            for raw_line in trials_path.read_text(encoding='utf-8').splitlines():
+                if not raw_line.strip():
+                    continue
+                row = json.loads(raw_line)
+                usage = row.get('usage') or {}
+                in_tok = int(usage.get('prompt_tokens') or 0)
+                cache_tok = int(usage.get('cached_tokens') or 0)
+                out_tok = int(usage.get('completion_tokens') or 0)
+                reward = row.get('reward')
+                ratios = row.get('ratios') or {}
+                trial_records.append(
+                    contract.TrialRecord(
+                        schema_version=contract.SCHEMA_VERSIONS['trial_record'],
+                        trial_id=str(row['trial']),
+                        run_id=run_dir.name,
+                        iteration=0,
+                        round_number=int(row['round']),
+                        stage='climb',
+                        case_id=str(row['task']),
+                        build_id=str(row.get('side') or settings.harness.baseline_commit),
+                        status=cast(contract.TrialStatus, str(row.get('status') or 'complete')),
+                        scored=reward is not None,
+                        usage=contract.TrialUsage(
+                            cost_usd=float(usage['cost_usd']) if usage.get('cost_usd') is not None else None,
+                            seconds=float(row['elapsed_seconds']) if row.get('elapsed_seconds') is not None else None,
+                            tokens=contract.TokenUsage(
+                                input_tokens=in_tok,
+                                cache_tokens=cache_tok,
+                                output_tokens=out_tok,
+                                total_tokens=in_tok + out_tok,
+                            ),
+                        ),
+                        metrics={str(k): (float(v) if v is not None else None) for k, v in ratios.items()},
+                        started_at='2026-12-10T10:00:00Z',
+                        finished_at='2026-12-10T10:02:00Z',
+                        agent_payload={
+                            'benchmark': self.benchmark,
+                            'job_id': str(row.get('job') or ''),
+                            'side': row.get('side'),
+                            'reward': reward,
+                            'omitted_findings': int(row.get('omitted_findings') or 0),
+                            'review_summary': None,
+                        },
+                    )
+                )
+
+        malformed = contract.MalformedCandidateFixture(
+            base_files={
+                'Makefile': 'check:\n\t@echo ok\n',
+                'daydream/__init__.py': '__version__ = "0.0.1"\n',
+                'tests/test_ok.py': 'def test_ok() -> None:\n    assert True\n',
+            },
+            candidate_files={
+                'Makefile': 'check:\n\t@echo "malformed candidate: gate failed" >&2; exit 1\n',
+                'daydream/__init__.py': 'def broken(:\n',
+            },
+        )
+
+        offline_policy = review_guard.review_policy(
+            settings,
+            names=frozenset(settings.splits.climb_cases) | frozenset(settings.splits.check_cases),
+        )
+
+        def offline_confirm(
+            agent_settings: contract.AgentSettings,
+            baseline: contract.BuildResult,
+            candidate: contract.BuildResult,
+            out_dir: Path,
+        ) -> contract.ConfirmationVerdict:
+            del baseline, candidate, out_dir
+            loaded = _to_settings(agent_settings)
+            rb_base_case = {
+                'candidate_count': 4,
+                'golden_tp_count': 4,
+                'matched_count': 3,
+                'matched_tp_count': 2,
+                'unmatched_count': 1,
+                'unmatched_tp_count': 1,
+                'unmatched_fp_count': 0,
+                'golden_covered_count': 2,
+            }
+            rb_cand_case = {
+                'candidate_count': 4,
+                'golden_tp_count': 4,
+                'matched_count': 3,
+                'matched_tp_count': 3,
+                'unmatched_count': 1,
+                'unmatched_tp_count': 1,
+                'unmatched_fp_count': 0,
+                'golden_covered_count': 3,
+            }
+            round_meta = [
+                {
+                    'round': n,
+                    'failed': 0,
+                    'incomplete': 0,
+                    'missing': 0,
+                    'cost_usd': 2.0,
+                    'cost_trials': 1,
+                    'elapsed_seconds': 10.0,
+                    'expected': 1,
+                }
+                for n in range(1, 4)
+            ]
+            rb_base = {'agent': 'review', 'rounds': round_meta, 'cases': {'conformance-rb-1': [rb_base_case] * 3}}
+            rb_cand = {'agent': 'review', 'rounds': round_meta, 'cases': {'conformance-rb-1': [rb_cand_case] * 3}}
+            aacr_case = {
+                'expected_notes': 4,
+                'generated_notes': 2,
+                'matched_generated_notes': 2,
+                'matched_file_semantic_notes': 2,
+            }
+            aacr_rounds = [{'round': n} for n in range(1, 4)]
+            aacr_base = {'rounds': aacr_rounds, 'cases': {'conformance-aacr-1': [aacr_case] * 3}}
+            aacr_cand = {'rounds': aacr_rounds, 'cases': {'conformance-aacr-1': [aacr_case] * 3}}
+            comparisons = {
+                'reviewbench': review_confirm.compare(rb_base, rb_cand, 'reviewbench', loaded),
+                'aacr': review_confirm.compare(aacr_base, aacr_cand, 'aacr', loaded),
+            }
+            return cast(contract.ConfirmationVerdict, review_confirm.rule(comparisons))
+
+        def offline_strength(agent_settings: contract.AgentSettings, out_dir: Path) -> contract.StrengthReport:
+            target_noise = self._noise_path if self._noise_path is not None else review_canary.NOISE
+            raw_noise = json.loads(Path(target_noise).read_text(encoding='utf-8'))
+            block = review_canary.canary_block(target_noise)
+            catalog = raw_noise.get('catalog') or {}
+            offline_summary = {
+                'request': {'build': 'oracle'},
+                'catalog_identity': {
+                    'reviewbench_revision': catalog.get('reviewbench_revision'),
+                    'split': catalog.get('split', 'dev'),
+                    'judge': block.get('judge'),
+                },
+                'rounds': [{'job': 'conformance-canary-round-1'}],
+                'cases': {case: [dict(block['reference'][case])] for case in block['cases']},
+            }
+            return review_strength.check_judge_strength(
+                agent_settings,
+                out_dir,
+                noise_path=target_noise,
+                summary=offline_summary,
+            )
+
+        return contract.ConformanceFixtures(
+            run_dir=run_dir,
+            trial_records=tuple(trial_records),
+            trial_split='climb',
+            climb_records=tuple(trial_records),
+            malformed_candidate=malformed,
+            guard_policy=offline_policy,
+            confirm_fn=offline_confirm,
+            strength_fn=offline_strength,
+            run_root=self.root,
+        )
+
 
 def get_adapter(agent_settings: contract.AgentSettings | None = None) -> ReviewAdapter:
     """Adapter factory discovered by ``loop.paths.resolve_adapter``."""

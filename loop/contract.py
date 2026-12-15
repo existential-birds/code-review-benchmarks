@@ -6,7 +6,7 @@ loop behavior and imports nothing from ``benchmarks/``.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -646,4 +646,70 @@ class JudgeStrengthChecker(Protocol):
 
     def check_judge_strength(self, settings: AgentSettings, out_dir: Path) -> StrengthReport:
         """Verify judge strength against the agent's canary/mutation fixture."""
+        ...
+
+
+# ---------------------------------------------------------------------------
+# Conformance kit fixtures and reporting
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class MalformedCandidateFixture:
+    """Offline malformed candidate git fixture that ``validate_candidate`` must refuse."""
+
+    base_files: Mapping[str, str] = field(default_factory=dict)
+    candidate_files: Mapping[str, str] = field(default_factory=dict)
+    worktree: Path | None = None
+    base_commit: str | None = None
+    candidate_commit: str | None = None
+    smoke_case: str | None = None
+
+
+@dataclass(frozen=True)
+class ConformanceFixtures:
+    """Offline fixtures supplied by an adapter for ``python -m loop conformance``."""
+
+    run_dir: Path
+    trial_records: Sequence[TrialRecord] = ()
+    trial_split: SplitName = 'climb'
+    climb_records: Sequence[TrialRecord] = ()
+    malformed_candidate: MalformedCandidateFixture | None = None
+    guard_policy: Any = None
+    confirm_baseline: BuildResult | None = None
+    confirm_candidate: BuildResult | None = None
+    confirm_fn: Callable[[AgentSettings, BuildResult, BuildResult, Path], ConfirmationVerdict] | None = None
+    strength_fn: Callable[[AgentSettings, Path], StrengthReport] | None = None
+    heldout_cases: Sequence[str] = ()
+    run_root: Path | None = None
+    runs_dir: Path | None = None
+
+
+@dataclass(frozen=True)
+class ConformanceCheckResult:
+    """Result of one check executed by ``python -m loop conformance``."""
+
+    number: int
+    name: str
+    passed: bool
+    contract_section: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ConformanceReport:
+    """Aggregate report emitted by ``python -m loop conformance``."""
+
+    agent: str
+    agent_path: str
+    passed: bool
+    checks: tuple[ConformanceCheckResult, ...]
+
+
+@runtime_checkable
+class ConformanceAdapter(Protocol):
+    """Optional adapter hook providing offline fixtures for ``python -m loop conformance``."""
+
+    def conformance_fixtures(self, settings: AgentSettings, work_dir: Path) -> ConformanceFixtures:
+        """Return offline fixtures for conformance verification."""
         ...
