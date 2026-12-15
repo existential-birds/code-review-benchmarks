@@ -26,14 +26,16 @@ refuses to run a task generated for a different pin. To score an unreleased comm
 without changing the pin, build it with `--candidate <commit>` and pass the
 `build.json` it prints to a converter's `--build`.
 
-Who reviews, who judges and who proposes changes for the [loop](loop/) are three
-**slots** in [`loop/settings.toml`](loop/settings.toml): `[reviewer]`, `[judge]` and
-`[proposer]`. The reviewer is a harness, backend, provider, model and effort; the judge a
-harness, provider, model and effort; the proposer a CLI, model and effort. By default Daydream reviews on
-its Pi backend through OpenRouter with `deepseek/deepseek-v4.1-flash-1017`, `gpt-6.1-sol`
-judges through Pi on a ChatGPT subscription, and Codex with `gpt-6.2-sol` proposes. The
-converters bake the reviewer and judge slots into each catalog, so regenerate a catalog
-after changing them, and the loop compares only scores made under the same two.
+Who reviews, who judges and who proposes changes for the code-review [loop](loop/) are
+three **slots** in [`adapters/review/agent.toml`](adapters/review/agent.toml):
+`[slots.reviewer.config]`, `[slots.judge.config]` and `[slots.proposer.config]`. The
+reviewer is a harness, backend, provider, model and effort (plus `system1`); the judge a
+harness, provider, model and effort; the proposer a CLI, model and effort. By default
+Daydream reviews on its Pi backend through OpenRouter with
+`deepseek/deepseek-v4.1-flash-1017`, `gpt-6.1-sol` judges through Pi on a ChatGPT
+subscription, and Codex with `gpt-6.2-sol` proposes. The converters bake the reviewer
+and judge slots into each catalog, so regenerate a catalog after changing them, and the
+loop compares only scores made under the same comparable slots.
 
 ## Quick start
 
@@ -67,8 +69,10 @@ The [AACR guide](benchmarks/aacr/README.md) covers full runs, reruns and reading
 results. The [ReviewBench guide](benchmarks/reviewbench/README.md) runs the same
 reviewer and logins on ReviewBench's pull requests.
 
-To tune Daydream with the loop, which proposes changes, scores them on dev cases and
-confirms kept ones on held-out, see [Run the loop](docs/loop.md).
+To tune Daydream or any other adapter with the general loop, which proposes changes,
+scores them on dev cases and confirms kept ones on held-out, see [Run the loop](docs/loop.md).
+To plug a new agent into the loop behind the [plug-in contract](docs/loop-contract.md),
+see [Add an agent](docs/loop-add-an-agent.md).
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes and [CONTRIBUTING.md](CONTRIBUTING.md)
 for contribution, versioning and release conventions.
