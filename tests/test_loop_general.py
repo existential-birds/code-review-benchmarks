@@ -605,7 +605,7 @@ def test_nothing_under_loop_imports_benchmarks_or_adapters():
         'for m in ("loop", "loop.__main__", "loop.run", "loop.iterate", "loop.decide", '
         '"loop.guard", "loop.rounds", "loop.confirm", "loop.propose", "loop.proposers", '
         '"loop.ledger", "loop.paths", "loop.settings", "loop.slots", "loop.prune", "loop.restore", '
-        '"loop.canary", "loop.land", "loop.noise", "loop.sets"):\n'
+        '"loop.strength", "loop.canary", "loop.land", "loop.noise", "loop.sets"):\n'
         '    importlib.import_module(m)\n'
         'bad = [k for k in sys.modules if k == "benchmarks" or k.startswith("benchmarks.") '
         'or k == "adapters" or k.startswith("adapters.")]\n'

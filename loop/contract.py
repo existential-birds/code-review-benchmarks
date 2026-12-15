@@ -56,7 +56,9 @@ LedgerKind = Literal[
     'landing',
     'merge',
     'refusal',
+    'override',
     'forced-run',
+    'strength',
 ]
 RefusalGate = Literal['strength', 'noise', 'prerequisites', 'validation']
 
@@ -98,6 +100,7 @@ class MetricSpec:
     name: str
     direction: Direction
     target_gain: float
+    judged: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,6 +113,7 @@ class GuardSpec:
     margin_kind: MarginKind
     margin_value: float | None = None
     noise_key: str | None = None
+    judged: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,15 @@ class HarnessSpec:
 
 
 @dataclass(frozen=True)
+class StrengthSpec:
+    """Thresholds and cadence for the judge strength gate."""
+
+    min_agreement: float | None = None
+    max_false_admit_rate: float | None = None
+    strength_every: int = 0
+
+
+@dataclass(frozen=True)
 class AgentSettings:
     """Top-level agent settings loaded once at run start from TOML."""
 
@@ -190,6 +203,7 @@ class AgentSettings:
     judge_slot: str | None = None
     auto_open_pr: bool = True
     max_proposal_attempts: int = 3
+    strength: StrengthSpec = field(default_factory=StrengthSpec)
 
     def comparable_slots(self) -> dict[str, dict[str, str]]:
         """Return only slots whose identity governs score comparability."""
