@@ -27,14 +27,13 @@ adapter needs one.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
 import re
-from typing import Callable
 
-from benchmarks.daydream import build
 from loop import slots
 
 DEFAULT = slots.DEFAULT
@@ -53,13 +52,29 @@ AGY_BUILDS = {
 CLAUDE_VERSION = '2.1.331'
 # Daydream's Pi backend knows these providers' key variables; the proposer reuses them.
 PI_KEYS = {'openrouter': 'OPENROUTER_API_KEY', 'zai': 'ZAI_API_KEY', 'nous': 'NOUS_API_KEY'}
-BASE = f'''FROM {build.NODE_IMAGE}
+NODE_IMAGE = 'node:24.18.1-trixie-slim@sha256:ac39e4b5fcb2b1b34b20364fd58b2e898f3bb80731ee6f62a7536f9df3d6aadc'
+UV_IMAGE = 'ghcr.io/astral-sh/uv:0.11.29@sha256:eb2843a1e56fd9e30c7276ce1a52cba86e64c7b385f5e3279a0e08e02dd058fc'
+PYTHON = '3.14.3'
+CODEX_CLI = '0.171.0'
+PI_CLI = '1.10.0'
+BASE = f'''FROM {NODE_IMAGE}
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep \\
     && rm -rf /var/lib/apt/lists/*
-COPY --from={build.UV_IMAGE} /uv /usr/local/bin/uv
+COPY --from={UV_IMAGE} /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_LINK_MODE=copy UV_NO_CACHE=1
-RUN uv python install {build.PYTHON} && ln -s "$(uv python find {build.PYTHON})" /usr/local/bin/python3
+RUN uv python install {PYTHON} && ln -s "$(uv python find {PYTHON})" /usr/local/bin/python3
 '''
+USAGE_LIMIT_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    'codex': (re.compile(r'hit your usage limit', re.IGNORECASE),),
+    'agy': (re.compile(r'individual quota reached', re.IGNORECASE),),
+    'claude': (re.compile(r'hit your usage limit|rate limit exceeded|usage limit', re.IGNORECASE),),
+    'pi': (
+        re.compile(
+            r'requires more credits|openrouter_key_limit|openrouter_credits|rate limit exceeded',
+            re.IGNORECASE,
+        ),
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -204,14 +219,20 @@ def _agy_install() -> str:
 
 
 ADAPTERS = {
-    'codex': Adapter('codex', f'RUN npm install --global --ignore-scripts @openai/codex@{build.BUILD["codex_cli"]}\n'
+    'codex': Adapter('codex', f'RUN npm install --global --ignore-scripts @openai/codex@{CODEX_CLI}\n'
                               'RUN codex --version\n', _codex_command, _codex_login),
     'agy': Adapter('agy', _agy_install(), _agy_command, _agy_login),
     'claude': Adapter('claude', f'RUN npm install --global @anthropic-ai/claude-code@{CLAUDE_VERSION}\n'
                                 'RUN claude --version\n', _claude_command, _claude_login),
-    'pi': Adapter('pi', f'RUN npm install --global --ignore-scripts @earendil-works/pi-coding-agent@{build.BUILD["pi_cli"]}\n'
+    'pi': Adapter('pi', f'RUN npm install --global --ignore-scripts @earendil-works/pi-coding-agent@{PI_CLI}\n'
                         'RUN pi --version\n', _pi_command, _pi_login),
 }
+
+
+def usage_limit_patterns(slot: Mapping[str, str]) -> tuple[re.Pattern[str], ...]:
+    """Return provider quota / subscription limit regexes for the configured proposer CLI."""
+    cli = slot.get('cli', '')
+    return USAGE_LIMIT_PATTERNS.get(cli, ())
 
 
 def adapter(slot: dict) -> Adapter:

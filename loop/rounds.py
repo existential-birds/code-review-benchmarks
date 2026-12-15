@@ -826,13 +826,16 @@ def finished_at(path: Path, jobs_dir: Path | None = None) -> datetime:
     """When the summary at ``path``'s newest round finished, by Harbor's job result, or else mtime."""
     times = []
     for entry in json.loads(path.read_text()).get('rounds', []):
-        try:
-            when = datetime.fromisoformat(
-                json.loads(((jobs_dir or JOBS) / entry['job'] / 'result.json').read_text())['finished_at']
-            )
-        except (OSError, ValueError, KeyError, TypeError):
+        job_name = entry.get('job') or entry.get('job_id')
+        if not job_name:
             continue
-        times.append(when.astimezone() if when.tzinfo is None else when)
+        for candidate in ((jobs_dir or JOBS) / job_name / 'result.json', path.parent / 'jobs' / job_name / 'result.json'):
+            try:
+                when = datetime.fromisoformat(json.loads(candidate.read_text())['finished_at'])
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            times.append(when.astimezone() if when.tzinfo is None else when)
+            break
     return max(times, default=None) or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
 
 

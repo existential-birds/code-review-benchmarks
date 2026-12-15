@@ -67,7 +67,7 @@ def test_a_rejected_or_invalid_iterations_files_go_and_everything_else_stays(loo
     accepted = loop.run(['win'] * 4)
     invalid = loop.run(build_fails=True)
     fourth = loop.run(['base'])
-    assert [entry['verdict']['verdict'] for entry in (first, accepted, invalid, fourth)] == [
+    assert [ledger._body(entry)['verdict']['verdict'] for entry in (first, accepted, invalid, fourth)] == [
         'rejected', 'accepted-on-dev', 'invalid', 'rejected']
     # A worktree loop.iterate couldn't remove, and what the run must keep whatever happens.
     git(loop.clone, 'worktree', 'add', '-q', str(worktree(loop, 1)), 'loop/run-a/1')
@@ -75,12 +75,15 @@ def test_a_rejected_or_invalid_iterations_files_go_and_everything_else_stays(loo
         (loop.root / path).parent.mkdir(parents=True)
         (loop.root / path).write_text('{}')
     before = files(loop.root)
-    one, four = (f'.cache/daydream-candidates/{entry["candidate"]["commit"]}' for entry in (first, fourth))
+    one, four = (
+        f'.cache/daydream-candidates/{ledger._body(entry)["candidate"]["commit"]}'
+        for entry in (first, fourth)
+    )
     parts = [under(before, folder) for folder in (
         'artifacts/loop/run-a-1-climb/catalog', 'artifacts/loop/run-a-4-climb/catalog', one, four,
-        '.cache/loop/worktrees/run-a-1', 'jobs/run-a-1-climb-round-1-attempt-1')]
+        '.cache/loop/worktrees/run-a-1', 'artifacts/loop/run-a-1-climb/jobs/run-a-1-climb-round-1-attempt-1')]
     gone = set().union(*parts)
-    assert all(parts) and under(before, 'jobs/run-a-4-climb-round-1-attempt-1')
+    assert all(parts) and under(before, 'artifacts/loop/run-a-4-climb/jobs/run-a-4-climb-round-1-attempt-1')
     images = [image('case-a', 'run-a-1-climb-round-1-attempt-1'), image('case-b', 'run-a-1-climb-round-1-attempt-1'),
               image('case-b', 'run-a-4-climb-round-1-attempt-1')]
     look = [['image', 'ls', '--format', '{{.Repository}}'], ['image', 'inspect', '--format', '{{.Size}}', *images]]
@@ -105,21 +108,21 @@ def test_a_rejected_or_invalid_iterations_files_go_and_everything_else_stays(loo
         ['compose', '--project-name', name.removesuffix('-main'), *down], look[0])]
     assert files(loop.root) == before - gone
     # The branch stays in the clone, and the summaries stay beside the catalogs that went.
-    assert git(loop.clone, 'rev-parse', 'loop/run-a/1') == first['candidate']['commit']
+    assert git(loop.clone, 'rev-parse', 'loop/run-a/1') == ledger._body(first)['candidate']['commit']
     assert (loop.root / 'artifacts/loop/run-a-1-climb/summary.json').is_file()
     assert {'loop-runs/run-a/ledger.jsonl', 'loop-runs/run-a/patches/1.patch', 'loop-runs/run-a/patches/4.patch',
             'artifacts/loop/base/catalog/catalog.json', 'artifacts/loop/base-check/catalog/catalog.json',
             'artifacts/loop/run-a-2-check/catalog/catalog.json', 'confirmations/run-a-2/verdict.json',
-            f'.cache/daydream-candidates/{accepted["candidate"]["commit"]}/build.json'} <= files(loop.root)
+            f'.cache/daydream-candidates/{ledger._body(accepted)["candidate"]["commit"]}/build.json'} <= files(loop.root)
     assert (loop.root / '.cache/loop/evidence/base').is_dir() and worktree(loop, 2).is_dir()
 
     # With none to keep, iteration 4's jobs go; its images went already.
     docker.clear()
     jobs = prune.prune('run-a', settings.load(**LIMITS, keep_rejected_jobs=0), root=loop.root)
     assert [(item['iteration'], item['kind'], item['path']) for item in jobs['items']] == [
-        (4, 'job', 'jobs/run-a-4-climb-round-1-attempt-1')]
+        (4, 'job', 'artifacts/loop/run-a-4-climb/jobs/run-a-4-climb-round-1-attempt-1')]
     assert docker == look[:1] and jobs['bytes_freed'] == jobs['bytes'] > 0
-    assert files(loop.root) == before - gone - under(before, 'jobs/run-a-4-climb-round-1-attempt-1')
+    assert files(loop.root) == before - gone - under(before, 'artifacts/loop/run-a-4-climb/jobs/run-a-4-climb-round-1-attempt-1')
     again = prune.prune('run-a', settings.load(**LIMITS, keep_rejected_jobs=0), root=loop.root)
     assert again['items'] == [] and again['bytes_freed'] == 0
 
@@ -190,7 +193,7 @@ def confirmation(root, folder, job='round-1-attempt-1'):
 
 def test_expired_takes_the_bulk_no_run_can_use_again_and_keeps_every_record(loop, docker):  # noqa: F811
     first = loop.run(['base'])
-    assert first['verdict']['verdict'] == 'rejected'
+    assert ledger._body(first)['verdict']['verdict'] == 'rejected'
     root, later = loop.root, datetime.now(timezone.utc) + timedelta(days=30)
     # The baseline's evidence pack, read-only as loop.evidence leaves it, and one whose baseline is gone.
     for name in ('base', 'gone'):
@@ -229,7 +232,8 @@ def test_expired_takes_the_bulk_no_run_can_use_again_and_keeps_every_record(loop
     assert {item['image'] for item in removed['items'] if item['kind'] == 'image'} == images
     assert all('error' not in item for item in removed['items']) and removed['bytes_freed'] == removed['bytes'] > 0
     left = files(root)
-    for gone in ('artifacts/loop/base/catalog', 'artifacts/loop/run-a-1-climb/catalog', 'jobs',
+    for gone in ('artifacts/loop/base/catalog', 'artifacts/loop/run-a-1-climb/catalog',
+                 'artifacts/loop/base/jobs', 'artifacts/loop/run-a-1-climb/jobs',
                  '.cache/loop/evidence', f'confirmations/{"c" * 40}/reviewbench/catalog',
                  f'confirmations/{"c" * 40}/reviewbench/jobs', f'confirmations/baselines/{PIN}/reviewbench/jobs'):
         assert under(before, gone) and not under(left, gone), gone

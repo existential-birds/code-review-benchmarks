@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import re
@@ -65,9 +66,20 @@ import statistics
 import subprocess
 import sys
 
-from benchmarks.daydream import build
-from loop import decide, guard, ledger, rounds, sets, settings
-from loop.iterate import CLONE, WORKTREES
+from loop import decide, guard, ledger, rounds, sets, settings, slots
+
+CLONE = Path('.cache/loop/daydream')
+WORKTREES = Path('.cache/loop/worktrees')
+
+
+def _build():
+    return importlib.import_module('benchmarks.daydream.build')
+
+
+def __getattr__(name: str):
+    if name == 'build':
+        return _build()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
 
 ROOT = Path(__file__).resolve().parents[1]
 DAYDREAM = 'existential-birds/daydream'
@@ -147,13 +159,14 @@ def _config(repository: Path, *key: str) -> str:
 
 def winner(entries: list[dict], n: int) -> dict:
     """Iteration n's entry, refusing one the ledger doesn't show confirmed, or already landed."""
-    words = [entry['verdict'] for entry in entries if entry['kind'] == 'confirmation' and entry['iteration'] == n]
+    bodies = [(entry['kind'], ledger._body(entry)) for entry in entries]
+    words = [body['verdict'] for kind, body in bodies if kind == 'confirmation' and body['iteration'] == n]
     if words != ['confirmed']:
         raise ValueError(f'Iteration {n} is not confirmed on held-out ({words[0] if words else "no confirmation"}), '
                          'so it is not landed')
-    if landed := [entry['url'] for entry in entries if entry['kind'] == 'landing' and entry['iteration'] == n]:
+    if landed := [body['url'] for kind, body in bodies if kind == 'landing' and body['iteration'] == n]:
         raise ValueError(f'Iteration {n} is already landed: {landed[0]}')
-    return next(entry for entry in entries if entry['kind'] == 'iteration' and entry['iteration'] == n)
+    return next(body for kind, body in bodies if kind == 'iteration' and body['iteration'] == n)
 
 
 def rebase(clone: Path, worktree: Path, branch: str, base: str, commit: str) -> tuple[str, str]:
@@ -311,6 +324,9 @@ def body(template: str, run: str, n: int, start: dict, entry: dict, line_sha256:
     gate_line = (f'- `make check` passed in the guard\'s clean clone of `{gate["commit"]}` in '
                  f'{(gate.get("gate") or {}).get("seconds")} seconds, with a throwaway HOME (`loop.guard`).'
                  if gate.get('accepted') else '- `make check` was not run by the loop on this commit.')
+    judge_label = start.get('judge') or (
+        slots.judge_name(start['slots']['judge']) if 'judge' in (start.get('slots') or {}) else 'unknown'
+    )
     sections = {
         'Summary': '\n'.join((
             f'- {proposal["hypothesis"]}',
@@ -339,7 +355,7 @@ def body(template: str, run: str, n: int, start: dict, entry: dict, line_sha256:
             '', CONFIRMED)),
         'Additional Context': '\n'.join((
             f'- {rebased}',
-            f'- Suite: {SUITE_URL} at `{start["suite_commit"]}`; judge `{start["judge"]}`.',
+            f'- Suite: {SUITE_URL} at `{start["suite_commit"]}`; judge `{judge_label}`.',
             f'- Candidate wheel SHA-256 (the scored commit): `{candidate.get("wheel_sha256")}`.',
             f'- Ledger: run `{run}`, iteration {n}, line SHA-256 `{line_sha256}` '
             f'(`python -m loop.ledger show {run}` prints it).',
@@ -356,7 +372,8 @@ def land(run: str, n: int, *, loaded: settings.Settings, dry_run: bool = False, 
     if not entries:
         raise ValueError(f'No ledger at {folder / "ledger.jsonl"}')
     entry = winner(entries, n)
-    line_sha256 = hashlib.sha256(lines[entries.index(entry)]).hexdigest()
+    raw_idx = next(i for i, item in enumerate(entries) if item['kind'] == 'iteration' and ledger._body(item)['iteration'] == n)
+    line_sha256 = hashlib.sha256(lines[raw_idx]).hexdigest()
     clone = root / CLONE
     if not (clone / '.git').exists():
         raise ValueError(f'No loop clone at {clone}, where the iteration\'s commit is')
@@ -367,7 +384,7 @@ def land(run: str, n: int, *, loaded: settings.Settings, dry_run: bool = False, 
     worktree = root / WORKTREES / f'land-{run}-{n}'
     main, commit = rebase(clone, worktree, branch, candidate['baseline'], candidate['commit'])
     moved = main != candidate['baseline']
-    names, gate = None, entry.get('gate') or {}
+    names, gate = None, entry.get('gate') or (entry.get('agent_payload') or {}).get('gate') or {}
     if moved:
         names = guard.benchmark_names(loaded=loaded)
         gate = guard.check(worktree, main, commit, loaded, names)
@@ -396,7 +413,7 @@ def land(run: str, n: int, *, loaded: settings.Settings, dry_run: bool = False, 
     template = guard.git(clone, 'show', f'origin/main:{TEMPLATE}')
     landed = dict(main=main, commit=commit, moved=moved, files=files, notable=notable, signed=not dry_run,
                   changelog=line.removeprefix('- '), gate=gate)
-    text = body(template, run, n, entries[0], entry, line_sha256, landed)
+    text = body(template, run, n, ledger._body(entries[0]), entry, line_sha256, landed)
     body_path = folder / 'land' / f'{n}.md'
     body_path.parent.mkdir(parents=True, exist_ok=True)
     body_path.write_text(text)
@@ -422,8 +439,9 @@ def merged(pr: str, root: Path = ROOT) -> dict:
     if state['state'] != 'MERGED' or not state['merge_commit']:
         raise Stop(f'{state["url"]} is {state["state"]}, not merged')
     for ledger_file in sorted((root / 'loop-runs').glob('*/ledger.jsonl')):
-        for entry in ledger.read(ledger_file.parent):
-            if entry['kind'] == 'landing' and entry['url'] == state['url']:
+        for raw_entry in ledger.read(ledger_file.parent):
+            entry = ledger._body(raw_entry)
+            if raw_entry['kind'] == 'landing' and entry['url'] == state['url']:
                 return ledger.append(ledger_file.parent, 'merge', dict(
                     iteration=entry['iteration'], url=state['url'], merge_commit=state['merge_commit']))
     raise ValueError(f'No run landed {state["url"]}')
@@ -431,6 +449,7 @@ def merged(pr: str, root: Path = ROOT) -> dict:
 
 def bump(tag: str, root: Path = ROOT) -> dict:
     """Prepare the pin change as a branch here, with a body from this repository's template; run no pilot."""
+    build = _build()
     clone = root / CLONE
     guard.git(clone, 'fetch', '--quiet', '--tags', 'origin')
     identity = json.loads(build.build_candidate(clone, tag, root / '.cache/daydream-candidates').read_text())
@@ -489,17 +508,17 @@ def pin_gap(summary_path: Path, loaded: settings.Settings, root: Path = ROOT, pi
     recorded them. The gap counts when it is larger than the accept threshold, the noise margin
     of two means of ``rounds`` rounds.
     """
-    pin = pin or build.BUILD['source_commit']
+    pin = pin or _build().BUILD['source_commit']
     merges = []
     for ledger_file in sorted((root / 'loop-runs').glob('*/ledger.jsonl')):
         entries = ledger.read(ledger_file.parent)
-        if entries and entries[0]['baseline_commit'] == pin:
+        if entries and ledger._body(entries[0]).get('baseline_commit') == pin:
             return None
-        merges += [(entry['time'], entry, entries) for entry in entries if entry['kind'] == 'merge']
+        merges += [(entry['time'], ledger._body(entry), entries) for entry in entries if entry['kind'] == 'merge']
     if not merges:
         return None
     _, merge, entries = max(merges, key=lambda item: item[0])
-    entry = next(item for item in entries if item['kind'] == 'iteration' and item['iteration'] == merge['iteration'])
+    entry = next(ledger._body(item) for item in entries if item['kind'] == 'iteration' and ledger._body(item)['iteration'] == merge['iteration'])
     recorded = entry['scores']['climb']['candidate']
     summary = json.loads(Path(summary_path).read_text())
     cases = sorted(case for case, counts in summary['cases'].items() if all(count is not None for count in counts))
@@ -539,7 +558,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if arguments.iteration is not None:
             entries = ledger.read(ROOT / 'loop-runs' / arguments.run)
-            recorded = entries[0].get('settings', {}) if entries else {}
+            recorded = ledger._body(entries[0]).get('settings', {}) if entries else {}
             loaded = (
                 settings.load(allow_holdout_overrides=True, **recorded)
                 if arguments.agent is None

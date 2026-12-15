@@ -47,7 +47,7 @@ import tarfile
 import tempfile
 from typing import Any
 
-from loop import contract, evidence, guard, ledger, proposers, settings
+from loop import contract, evidence, guard, ledger, paths as loop_paths, proposers, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 PROMPT = Path(__file__).with_name('proposer.md')
@@ -416,7 +416,8 @@ def prepare_repository(
     if harness.layout == 'external_repo':
         source_url = url or harness.location
         repo_name = PurePosixPath(harness.location.rstrip('/')).name.removesuffix('.git') or loaded.name
-        repository, base = clone(root, source_url, target_rev, cache_name=repo_name)
+        cache_name = repo_name if loaded.name == 'review' else f'{loaded.name}/{repo_name}'
+        repository, base = clone(root, source_url, target_rev, cache_name=cache_name)
         return repository, base, None
     if harness.layout == 'in_repo_dir':
         rel = PurePosixPath(harness.location.strip('/'))
@@ -424,7 +425,8 @@ def prepare_repository(
         if not subdir or subdir == '.' or rel.is_absolute() or '..' in rel.parts:
             raise ValueError(f'Invalid harness.location for in_repo_dir: {harness.location!r}')
         source_url = url or _discover_repo_root(loaded.path.parent, root)
-        repository, base = clone(root, source_url, target_rev, cache_name=loaded.name)
+        cache_name = loaded.name if loaded.name == 'review' else f'{loaded.name}/repo'
+        repository, base = clone(root, source_url, target_rev, cache_name=cache_name)
         if not guard.git(repository, 'ls-tree', '-d', '--name-only', base, '--', subdir).strip():
             raise ValueError(f'Harness directory {subdir!r} not found at commit {base}')
         return repository, base, subdir
@@ -631,20 +633,21 @@ def propose(
     categories: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Run the proposer until it makes an acceptable change or uses up its attempts."""
-    runs = sorted(path.parent for path in (root / 'loop-runs').glob('*/ledger.jsonl'))
+    paths = loop_paths.agent_paths(root, loaded.name)
+    runs = sorted(path.parent for path in paths.runs_dir.glob('*/ledger.jsonl'))
     earlier = earlier_iterations(runs)
     n = 1 + max((ledger._body(entry)['iteration'] for name, entry in earlier if name == run), default=0)
     slot = loaded['proposer']
     proposers.adapter(slot)
     repository, base, subdir = prepare_repository(loaded, baseline, root, url=url)
-    branch, worktree = f'loop/{run}/{n}', root / '.cache/loop/worktrees' / f'{run}-{n}'
+    branch, worktree = f'loop/{run}/{n}', paths.worktrees_dir / f'{run}-{n}'
     guard.git(repository, 'worktree', 'prune')
     if worktree.exists() or guard.git(repository, 'branch', '--list', branch).strip():
         raise ValueError(
             f'{worktree} or the branch {branch} already exists: iteration {n} was proposed '
             'without a ledger entry. Record it, or remove both'
         )
-    logs = root / '.cache/loop/logs' / f'{run}-{n}'
+    logs = paths.logs_dir / f'{run}-{n}'
     scratch, made = Path(tempfile.mkdtemp(prefix='loop-propose-')), False
     try:
         copy_pack(

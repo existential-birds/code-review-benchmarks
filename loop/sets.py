@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 from pathlib import Path
 import tempfile
 
-from benchmarks.reviewbench import convert
 from loop import settings
 
 PACKAGE = Path(__file__).resolve().parent
@@ -42,6 +42,7 @@ def order(names) -> list[str]:
 
 def dev_cases(upstream: Path, loaded: settings.Settings) -> list[str]:
     """The task names ReviewBench's exporter writes for its full set and not its test set."""
+    convert = importlib.import_module('benchmarks.reviewbench.convert')
     # The names don't depend on the slots; the exporter needs some to write its tasks.
     with tempfile.TemporaryDirectory(prefix='loop-sets-') as temporary:
         exported = {}
@@ -70,6 +71,7 @@ def write(path: Path, names: list[str], rule: str = '') -> None:
 
 
 def main() -> None:
+    convert = importlib.import_module('benchmarks.reviewbench.convert')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path, help='Clean checkout of the pinned ReviewBench source')
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
