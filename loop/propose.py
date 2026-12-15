@@ -60,7 +60,7 @@ PATHS = dict(WORK='/work', PACK='/pack', PROPOSAL='/out/proposal.json')
 # Larger than any source file the harness holds; reading it whole stays cheap.
 MAX_FILE_BYTES = 5 * 1024 * 1024
 # A Conventional Commit's first line.
-MESSAGE = re.compile(r'(build|chore|docs|feat|perf|refactor|style|test)(\([a-z0-9._/-]+\))?!?: \S.*')
+MESSAGE = re.compile(r'(build|chore|docs|feat|fix|perf|refactor|style|test)(\([a-z0-9._/-]+\))?!?: \S.*')
 DIAGNOSIS_FIELDS = ('bottleneck_stage', 'intended_behaviour', 'observed_signal', 'corrective_edit')
 FIELDS = {
     'hypothesis',
