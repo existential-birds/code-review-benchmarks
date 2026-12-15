@@ -665,3 +665,74 @@ def test_toy_live_readiness_prerequisites_and_openai_request(monkeypatch: pytest
     assert body['model'] == 'deepseek/deepseek-v4.1-flash-1017'
     assert body['messages'] == [{'role': 'user', 'content': 'Normalize 2024/3/5'}]
     assert loop_confirm.ConfirmContext.current() is None
+
+
+def test_toy_worktree_resolves_origin_main_over_stale_local_main(
+    tmp_path: Path,
+    git: Any,
+    real_git: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    origin = tmp_path / 'origin.git'
+    primary = tmp_path / 'primary'
+    wt = tmp_path / 'wt'
+    other = tmp_path / 'other'
+
+    git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    git(tmp_path, 'clone', '-q', str(origin), str(primary))
+    for rel in TOY_FILES:
+        dst = primary / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+    git(primary, 'add', '-A')
+    git(primary, 'commit', '-q', '-m', 'chore(toy): base c1')
+    git(primary, 'push', '-q', 'origin', 'main')
+    c1 = git(primary, 'rev-parse', 'HEAD')
+
+    git(primary, 'worktree', 'add', '-q', '-b', 'feature', str(wt), 'main')
+
+    git(tmp_path, 'clone', '-q', str(origin), str(other))
+    solver_path = other / 'adapters/toy/harness/prompts/solver.md'
+    solver_path.write_text('Updated solver prompt on origin/main\n', encoding='utf-8')
+    git(other, 'add', '-A')
+    git(other, 'commit', '-q', '-m', 'chore(toy): origin advance c2')
+    git(other, 'push', '-q', 'origin', 'main')
+    c2 = git(other, 'rev-parse', 'HEAD')
+
+    git(wt, 'fetch', '-q', 'origin')
+    assert git(wt, 'rev-parse', 'refs/heads/main') == c1
+    assert git(wt, 'rev-parse', 'refs/remotes/origin/main') == c2
+
+    monkeypatch.setenv('PATH', f'{real_git.parent}{os.pathsep}{os.environ["PATH"]}')
+    monkeypatch.chdir(wt)
+
+    loaded = settings.load(wt / 'adapters/toy/agent.toml')
+    assert loaded.harness.baseline_commit == 'main'
+
+    # Even if .cache/loop/toy/repo already exists with stale refs/heads/main == c1, confirm & adapter use origin/main.
+    propose.prepare_repository(loaded, None, wt)
+
+    build = ToyAdapter(root=wt).baseline_build(loaded.agent)
+    assert build.commit == c2
+    assert build.build_id == c2
+    assert toy_confirm._resolve_commit_ref(wt, 'main') == c2
+
+    extracted = toy_confirm._extract_harness_from_git('main', loaded.agent, tmp_path / 'extracted')
+    assert (extracted / 'prompts/solver.md').read_text(encoding='utf-8') == 'Updated solver prompt on origin/main\n'
+
+    # Local repo without an origin remote still resolves local main.
+    local_repo = tmp_path / 'local-only'
+    local_repo.mkdir()
+    for rel in TOY_FILES:
+        dst = local_repo / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ROOT / rel, dst)
+    git(local_repo, 'init', '-q', '-b', 'main')
+    git(local_repo, 'add', '-A')
+    git(local_repo, 'commit', '-q', '-m', 'chore(toy): local c1')
+    local_c1 = git(local_repo, 'rev-parse', 'HEAD')
+
+    monkeypatch.chdir(local_repo)
+    local_loaded = settings.load(local_repo / 'adapters/toy/agent.toml')
+    assert ToyAdapter(root=local_repo).baseline_build(local_loaded.agent).commit == local_c1
+    assert toy_confirm._resolve_commit_ref(local_repo, 'main') == local_c1
