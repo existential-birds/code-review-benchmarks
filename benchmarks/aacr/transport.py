@@ -11,6 +11,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+PI_PACKAGE = Path(__file__).resolve().parents[1] / "pi"
+PI_SDK_PINS = json.loads((PI_PACKAGE / "package.json").read_text(encoding="utf-8"))["dependencies"]
+
 
 class JudgeTransportError(RuntimeError):
     """A judge request failed; upstream may catch it, so also retain a sticky flag."""
@@ -46,7 +49,7 @@ class PiJudgeClient:
         details = {}
         try:
             process = await asyncio.create_subprocess_exec(
-                "node", str(Path(__file__).parents[1] / "pi" / "pi_judge.mjs"), json.dumps(self.judge),
+                "node", str(PI_PACKAGE / "pi_judge.mjs"), json.dumps(self.judge),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -83,8 +86,8 @@ class PiJudgeClient:
                 or metadata.get("provider") != self.judge["provider"]
                 or metadata.get("model") != self.judge["model"]
                 or metadata.get("subscription") is not True
-                or metadata.get("sdk_version") != "1.6.0"
-                or metadata.get("pi_ai_version") != "1.6.0"
+                or metadata.get("sdk_version") != PI_SDK_PINS["@earendil-works/pi-coding-agent"]
+                or metadata.get("pi_ai_version") != PI_SDK_PINS["@earendil-works/pi-ai"]
                 or metadata.get("stop_reason") not in {"stop", "length"}
             ):
                 raise JudgeTransportError("Pi helper did not return a subscription text completion")

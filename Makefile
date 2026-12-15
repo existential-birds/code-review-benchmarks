@@ -66,7 +66,7 @@ prereqs:
 	else test -n "$$OPENROUTER_API_KEY" || { echo 'The $(REVIEWER_BACKEND) reviewer in adapters/review/agent.toml needs OPENROUTER_API_KEY set.'; exit 1; }; fi
 	@test -f "$(JUDGE_PI_AUTH_DIR)/auth.json" || { echo 'No Pi login in $(JUDGE_PI_AUTH_DIR): run /login in Pi, or set JUDGE_PI_AUTH_DIR.'; exit 1; }
 	@node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).openai?.type === "oauth" ? 0 : 1)' "$(JUDGE_PI_AUTH_DIR)/auth.json" \
-		|| { echo 'No ChatGPT subscription login in Pi: run /login in Pi 1.6 or later and choose Sign in with ChatGPT.'; exit 1; }
+		|| { echo 'No ChatGPT subscription login in Pi: run /login in Pi and choose Sign in with ChatGPT.'; exit 1; }
 
 $(QUICKSTART)/catalog.json: $(SETUP) $(SRC)/.aacr-bench-$(AACR_COMMIT) $(SUITE) adapters/review/agent.toml
 	rm -rf $(QUICKSTART)

@@ -9,7 +9,7 @@ export const MODEL = 'gpt-6.1-sol';
 export const DEFAULT_JUDGE = { harness: 'pi', provider: PROVIDER, model: MODEL, effort: 'default' };
 // What the openai-responses API takes as reasoningEffort; it has no 'off'.
 const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
-const SDK_VERSION = '1.6.0';
+export const SDK_VERSION = '1.10.0';
 
 export function judgeSlot(value = DEFAULT_JUDGE) {
   const keys = ['harness', 'provider', 'model', 'effort'];

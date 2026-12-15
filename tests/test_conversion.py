@@ -2,13 +2,14 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
 from unittest.mock import patch
 
-from benchmarks.aacr import convert
+from benchmarks.aacr import convert, transport
 from benchmarks.aacr.upstream import evaluate, repo_utils, schema
 from benchmarks.aacr.upstream.converters import aacr_bench
 from fake_git import BASE, HEAD, FakeGitCli
@@ -89,6 +90,18 @@ class ConversionTests(unittest.TestCase):
         # The judge's login is uploaded by the verifier, never mounted.
         self.assertEqual([path for path in (task / 'tests').rglob('*')
                           if path.name.startswith(('docker-compose', 'compose'))], [])
+
+    def test_bundled_transport_reads_its_pi_manifest(self):
+        task = self.root / 'task'
+        convert.render_task(self.record, task)
+        suite = task / 'tests/suite'
+        output = subprocess.check_output(
+            [sys.executable, '-E', '-c',
+             'import json; from benchmarks.aacr.transport import PI_PACKAGE, PI_SDK_PINS; '
+             'print(json.dumps([str(PI_PACKAGE), PI_SDK_PINS]))'],
+            cwd=suite, text=True,
+        )
+        self.assertEqual(json.loads(output), [str(suite.resolve() / 'benchmarks/pi'), transport.PI_SDK_PINS])
 
     def test_upstream_schema_rejects_invalid_anchor_before_render(self):
         self.record['comments'][0]['from_line'] = -1

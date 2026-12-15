@@ -80,6 +80,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Upgrade the Pi judge SDK from `1.6.0` to `1.10.0`, matching the Pi CLI and resolving the
+  inconsistent judge package pins ([#102](https://github.com/existential-birds/code-review-benchmarks/issues/102)).
+  Regenerate previously generated task catalogs that embed `benchmarks/pi/`.
+
 - Building, installing, and verifying Daydream commits at `0.54.0` or later now read the core
   `[project].name` (`daydream-review`, and `daydream` on earlier commits) from the archived
   `pyproject.toml`, install the wheel named in `benchmarks/daydream/build.json`, derive the

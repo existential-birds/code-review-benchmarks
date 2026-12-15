@@ -1,13 +1,34 @@
 """Transport-only doubles; scoring behavior is tested through AACR separately."""
 import asyncio
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from benchmarks.aacr.transport import PiJudgeClient, JudgeTransportError
+from benchmarks.aacr.transport import PI_SDK_PINS, JudgeTransportError, PiJudgeClient
+
+
+class PiSdkPinTests(unittest.TestCase):
+    def test_pi_sdk_pins_agree(self):
+        repo = Path(__file__).resolve().parents[1]
+        pi = repo / "benchmarks/pi"
+        manifest = json.loads((pi / "package.json").read_text())["dependencies"]
+        lock = json.loads((pi / "package-lock.json").read_text())["packages"]
+        judge_version = subprocess.check_output(
+            ["node", "--input-type=module", "-e",
+             "import { SDK_VERSION } from './benchmarks/pi/pi_judge.mjs'; console.log(SDK_VERSION)"],
+            cwd=repo, text=True,
+        ).strip()
+        self.assertRegex(judge_version, r"^\d+\.\d+\.\d+$")
+        for name in ("@earendil-works/pi-coding-agent", "@earendil-works/pi-ai"):
+            with self.subTest(package=name):
+                self.assertEqual(manifest[name], judge_version)
+                self.assertEqual(lock[""]["dependencies"][name], judge_version)
+                self.assertEqual(lock[f"node_modules/{name}"]["version"], judge_version)
+                self.assertEqual(PI_SDK_PINS[name], judge_version)
 
 
 class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
@@ -31,8 +52,8 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
             "text": text,
             "metadata": {
                 "provider": "openai", "model": "gpt-6.1-sol",
-                "subscription": True, "sdk_version": "1.6.0",
-                "pi_ai_version": "1.6.0", "stop_reason": "stop",
+                "subscription": True, "sdk_version": PI_SDK_PINS["@earendil-works/pi-coding-agent"],
+                "pi_ai_version": PI_SDK_PINS["@earendil-works/pi-ai"], "stop_reason": "stop",
                 "usage": {"input": 20, "output": 5},
             },
         }
@@ -71,6 +92,15 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(JudgeTransportError):
                 await self.call()
         self.assertEqual(self.client.failures[0]["category"], "protocol")
+
+    async def test_rejects_a_mismatched_version_in_either_metadata_field(self):
+        for field in ("sdk_version", "pi_ai_version"):
+            with self.subTest(field=field):
+                answer = self.success()
+                answer["metadata"][field] = "0.0.0"
+                with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(answer))):
+                    with self.assertRaisesRegex(JudgeTransportError, "protocol"):
+                        await self.call()
 
     async def test_authentication_failure_is_sticky_and_safe(self):
         failure = {"ok": False, "error": {"category": "authentication", "message": "Subscription authentication failed", "http_status": 401, "stop_reason": "error"}}
