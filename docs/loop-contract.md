@@ -204,6 +204,29 @@ Supported subcommands:
 
 **Backward compatibility**: Existing `python -m loop.<module>` entry points (`loop.run`, `loop.iterate`, `loop.noise`, `loop.canary`, `loop.rounds`, `loop.decide`, `loop.evidence`, `loop.propose`, `loop.guard`, `loop.confirm`, `loop.land`, `loop.ledger`, `loop.prune`, `loop.sets`) continue working unchanged for code review until the final migration and documentation cutover.
 
+## Adapter conformance kit
+
+Every adapter validates offline (`$0` spend, zero live model calls) via:
+
+```sh
+python -m loop conformance --agent <path-to-settings> [--adapter <module:attr>] [--fixtures-dir <dir>] [--json]
+```
+
+And via the `pytest11` entry point (`loop_conformance` fixture and `assert_adapter_conformance(...)` in [`loop/conformance_plugin.py`](../loop/conformance_plugin.py)), which downstream repositories pinning `loop` receive automatically.
+
+An adapter supplies offline fixtures either by implementing [`ConformanceAdapter.conformance_fixtures`](../loop/contract.py) (returning [`ConformanceFixtures`](../loop/contract.py)) or via a fixture directory (`--fixtures-dir <dir>` or `<agent_dir>/conformance/` holding `fixtures.json`, `run/`, optional `trial_records.json`, `malformed_candidate/`, and optional `strength_report.json`). The kit runs all 10 checks and exits non-zero if any check fails:
+
+1. **`settings`**: settings load and validate, declaring primary metric, guards, slots, stages, budgets, and `records_dataset`.
+2. **`deterministic_scorer`**: two runs of `score_trial_records` over fixture trial records produce byte-equal output with sockets blocked, and recorded round summaries recompute from their trial records.
+3. **`evidence_pack`**: evidence pack built from the climb fixture names only `climb_cases` (no check or held-out cases) and uses only declared `stage_names`.
+4. **`validate_step`**: `validate_candidate` refuses the adapter's malformed fixture candidate.
+5. **`guard_policy`**: the candidate guard refuses edits outside `editable_paths` and inside `protected_paths`.
+6. **`confirmation`**: confirmation returns one word (`confirmed`, `not-confirmed`, or `regressed`) and leaves no held-out score behind.
+7. **`judge_strength`**: any `judged=True` metric/guard (or `judge_slot`) has a comparable judge slot and passing `check_judge_strength` (`skipped_no_judge` when unjudged).
+8. **`noise_record`**: a `loop.noise-record.v1` record exists and matches the fixture's `comparable_slots` and `climb_cases`.
+9. **`record_cleanliness`**: the fixture run record folder holds no excluded kind (no transcripts, checkouts, evidence packs, held-out scores, or held-out case lists).
+10. **`replay`**: `loop.replay` on the fixture run passes offline.
+
 ## Rules carried over unchanged
 
 The following invariants from the original review loop apply to every agent without exception:
