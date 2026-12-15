@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -128,6 +129,7 @@ STRENGTH_ALLOWED = frozenset({'report', 'strength_report', 'trigger', 'iteration
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _SCHEMA_KEYWORDS = frozenset({'$schema', '$id', 'type', 'properties', 'required', 'additionalProperties', 'allOf',
                               'oneOf', 'anyOf'})
+_AFTER_APPEND: ContextVar[Callable[[Path, str], None] | None] = ContextVar('_AFTER_LEDGER_APPEND', default=None)
 
 PayloadValidator = Mapping[str, Any] | Callable[[dict[str, Any]], Any]
 
@@ -797,6 +799,9 @@ def append(
                 # The bytes Git gave, even those that aren't UTF-8 and were read back as surrogates.
                 _write(file, patch.encode('utf-8', 'surrogateescape'))
         _write(ledger_file, line + b'\n')
+    after_append = _AFTER_APPEND.get()
+    if after_append is not None:
+        after_append(folder, kind)
     return entry
 
 

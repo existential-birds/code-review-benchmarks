@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from loop import contract, decide, guard, ledger, paths as loop_paths, propose, restore, rounds, settings, slots, strength
+from loop import contract, decide, guard, ledger, paths as loop_paths, propose, records, restore, rounds, settings, slots, strength
 
 ROOT = Path(__file__).resolve().parents[1]
 CLONE = Path('.cache/loop/daydream')
@@ -703,6 +703,36 @@ def iterate(
     active_adapter = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
     paths = loop_paths.agent_paths(root, loaded.name)
     folder = paths.run_dir(run)
+    with records.sync_session(loaded, root=root):
+        return _iterate_in_session(
+            run,
+            loaded,
+            active_adapter=active_adapter,
+            paths=paths,
+            folder=folder,
+            root=root,
+            run_started_at=run_started_at,
+            run_prior_cost_usd=run_prior_cost_usd,
+            force_weak_judge=force_weak_judge,
+            judge_unverified=judge_unverified,
+            check_strength=check_strength,
+        )
+
+
+def _iterate_in_session(
+    run: str,
+    loaded: settings.Settings,
+    *,
+    active_adapter: contract.AgentAdapter,
+    paths: loop_paths.AgentPaths,
+    folder: Path,
+    root: Path,
+    run_started_at: datetime | None,
+    run_prior_cost_usd: float | None,
+    force_weak_judge: bool,
+    judge_unverified: bool | None,
+    check_strength: bool,
+) -> dict[str, Any]:
     base = baseline(folder, loaded, paths=paths)
     if run_started_at is not None:
         base['run_started_at'] = run_started_at
@@ -825,6 +855,7 @@ def iterate(
                 reasons = [f'Snapshot verification failed: {error}']
     if is_forced:
         payload_fields['judge_unverified'] = True
+    push_stop: BaseException | None = None
     try:
         entry = ledger.append(
             folder,
@@ -833,6 +864,9 @@ def iterate(
             patch=work['patch'],
             agent=loaded.name,
         )
+    except (records.RecordsPushLimitError, records.PublicDatasetError) as error:
+        push_stop = error
+        entry = ledger.read(folder)[-1]
     except BaseException as error:
         print(
             f'Iteration {base["iteration"]} could not be recorded ({type(error).__name__}: {error}); its '
@@ -850,6 +884,8 @@ def iterate(
             guard.git(clone, 'worktree', 'remove', '--force', work['worktree'])
         except RuntimeError as error:
             print(f'Recorded, but could not remove {work["worktree"]}: {error}', file=sys.stderr)
+    if push_stop is not None:
+        raise push_stop
     if interrupted is not None:
         raise interrupted
     return entry

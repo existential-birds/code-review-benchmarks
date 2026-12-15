@@ -63,7 +63,7 @@ import shutil
 import subprocess
 import sys
 
-from loop import confirm, evidence, guard, ledger, paths as loop_paths, rounds, settings
+from loop import confirm, evidence, guard, ledger, paths as loop_paths, records, rounds, settings
 
 ROOT = Path(__file__).resolve().parents[1]
 # benchmarks.daydream.build's CANDIDATES and loop.propose's folders, under the root.
@@ -437,6 +437,125 @@ def expired(loaded: settings.Settings, *, dry_run: bool = False, root: Path = RO
     return _apply(images + items, dry_run, root, clone_dir=_clone_dir(loaded, paths))
 
 
+def _eval_belongs_exclusively_to_run(eval_dir: Path, run: str, runs_dir: Path) -> bool:
+    """Return True if ``eval_dir`` is named for ``run`` and no other local ledger references it."""
+    name = eval_dir.name
+    if not (
+        name == f'{run}-baseline'
+        or name == f'{run}-baseline-check'
+        or name.startswith(f'{run}-')
+    ):
+        return False
+    summary_file = eval_dir / 'summary.json'
+    if not summary_file.is_file():
+        return True
+    summary_sha = hashlib.sha256(summary_file.read_bytes()).hexdigest()
+    if runs_dir.is_dir():
+        for other in sorted(runs_dir.iterdir()):
+            if other.name == run or not (other / 'ledger.jsonl').is_file():
+                continue
+            hints = records._read_ledger_hints(other)
+            if summary_sha in hints['summary_shas'] or name in hints['summary_names']:
+                return False
+    return True
+
+
+def _unlink_record_file(path: Path, stop_at: Path) -> None:
+    if path.is_symlink():
+        path.unlink()
+    elif path.exists():
+        path.chmod(0o644)
+        path.unlink()
+    parent = path.parent
+    resolved_stop = stop_at.resolve()
+    while parent.resolve() != resolved_stop and parent.resolve().is_relative_to(resolved_stop):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+        parent = parent.parent
+    if resolved_stop.is_dir():
+        try:
+            resolved_stop.rmdir()
+        except OSError:
+            pass
+
+
+def prune_records(
+    run: str,
+    loaded: settings.Settings,
+    *,
+    dry_run: bool = False,
+    root: Path = ROOT,
+    hub: records.RecordsHub | None = None,
+) -> dict:
+    """Remove local record files for ``run`` only after a pushed manifest matches them."""
+    paths = _paths_for(loaded, root)
+    run_folder = paths.run_dir(run)
+    entries = ledger.read(run_folder)
+    if not entries:
+        raise ValueError(f'No ledger at {run_folder / "ledger.jsonl"}')
+    iterations = [ledger._body(entry) for entry in entries if entry['kind'] == 'iteration']
+    numbers = {entry['iteration'] for entry in iterations}
+    if running := started(run, numbers, root, paths=paths):
+        raise RuntimeError(
+            f'Iteration {running[0]} of {run} has started and has no ledger entry: wait for it '
+            'to finish, or record it if it died'
+        )
+
+    manifest = records.verify_pushed_manifest(run_folder, loaded, root=root, hub=hub)
+    staged, _ = records.collect_record_files(run_folder, loaded, root=root)
+
+    targets: list[tuple[str, Path, Path]] = []
+    seen_paths: set[Path] = set()
+    run_resolved = run_folder.resolve()
+    artifacts_resolved = paths.artifacts_dir.resolve()
+    for rel in sorted(staged):
+        src_path, kind = staged[rel]
+        resolved = src_path.resolve()
+        if resolved in seen_paths:
+            continue
+        if resolved.is_relative_to(run_resolved):
+            seen_paths.add(resolved)
+            targets.append((kind, src_path, run_folder))
+        elif resolved.is_relative_to(artifacts_resolved):
+            parts = resolved.relative_to(artifacts_resolved).parts
+            if parts:
+                eval_dir = paths.artifacts_dir / parts[0]
+                if _eval_belongs_exclusively_to_run(eval_dir, run, paths.runs_dir):
+                    seen_paths.add(resolved)
+                    targets.append((kind, src_path, eval_dir))
+
+    local_manifest = run_folder / records.MANIFEST_FILENAME
+    if local_manifest.is_file() and local_manifest.resolve() not in seen_paths:
+        targets.append(('records_manifest', local_manifest, run_folder))
+
+    items: list[dict] = []
+    for kind, src_path, stop_at in targets:
+        try:
+            rel_report = str(src_path.relative_to(root))
+        except ValueError:
+            rel_report = str(src_path)
+        item = dict(kind=kind, path=rel_report, bytes=size(src_path))
+        if not dry_run:
+            try:
+                _unlink_record_file(src_path, stop_at)
+            except OSError as error:
+                item['error'] = str(error)
+        items.append(item)
+
+    total = sum(item['bytes'] for item in items)
+    return dict(
+        run=run,
+        dry_run=dry_run,
+        dataset=loaded.records_dataset,
+        manifest_files=len(manifest.files),
+        items=items,
+        bytes=total,
+        bytes_freed=0 if dry_run else sum(item['bytes'] for item in items if 'error' not in item),
+    )
+
+
 def _apply(items: list[dict], dry_run: bool, root: Path, *, clone_dir: Path | None = None) -> dict:
     """Remove the items, unless dry_run, recording each one's error; the totals."""
     if not dry_run:
@@ -457,9 +576,16 @@ def main(argv: list[str] | None = None) -> int:
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument('--run', type=ledger._run_name, help='The run, a folder name under loop-runs/')
     which.add_argument('--expired', action='store_true', help='What no run can use again, across every run')
+    parser.add_argument(
+        '--records',
+        action='store_true',
+        help='Remove local record files for --run only after verifying a matching pushed manifest',
+    )
     parser.add_argument('--dry-run', action='store_true', help='List what would go and its size; remove nothing')
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     arguments = parser.parse_args(argv)
+    if arguments.records and not arguments.run:
+        parser.error('--records requires --run')
     try:
         base_loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
         if arguments.expired:
@@ -478,7 +604,11 @@ def main(argv: list[str] | None = None) -> int:
             if arguments.agent is None
             else settings.load(arguments.agent, allow_holdout_overrides=True, **overrides)
         )
-        result = prune(arguments.run, loaded, dry_run=arguments.dry_run, root=ROOT)
+        result = (
+            prune_records(arguments.run, loaded, dry_run=arguments.dry_run, root=ROOT)
+            if arguments.records
+            else prune(arguments.run, loaded, dry_run=arguments.dry_run, root=ROOT)
+        )
     except (OSError, RuntimeError, ValueError) as error:
         print(json.dumps(dict(error=str(error)), indent=2))
         return 2

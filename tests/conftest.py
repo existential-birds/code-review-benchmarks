@@ -90,3 +90,11 @@ def candidate_build(tmp_path):
 def reviewer_key(monkeypatch):
     """A stand-in key for the default Pi reviewer slot: commands check only that it is set."""
     monkeypatch.setenv('OPENROUTER_API_KEY', 'stand-in-openrouter-key')
+
+
+@pytest.fixture(autouse=True)
+def local_records_hub(tmp_path_factory, monkeypatch):
+    """Keep all pytest runs offline against an isolated local fake Hugging Face hub."""
+    hub_dir = tmp_path_factory.mktemp('records-hub')
+    monkeypatch.setenv('LOOP_RECORDS_HUB_DIR', str(hub_dir))
+    return hub_dir

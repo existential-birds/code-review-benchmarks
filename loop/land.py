@@ -44,7 +44,7 @@ import subprocess
 import sys
 from typing import Any
 
-from loop import decide, guard, ledger, paths as loop_paths, settings, slots
+from loop import decide, guard, ledger, paths as loop_paths, records, settings, slots
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKTREES = Path('.cache/loop/worktrees')
@@ -651,18 +651,19 @@ def land(
     repo = _resolve_repo(loaded, clone, adapter=active_adapter)
     result['url'] = _call_open_pr(worktree, branch, title, body_path, repo=repo, base_branch=base_branch)
     is_v2 = entries[0].get('schema_version') == ledger.SCHEMA_VERSION
-    if is_v2:
-        landing_payload: dict[str, Any] = dict(iteration=n, url=result['url'], branch=branch, commit=commit)
-        if judge_unverified:
-            landing_payload['unverified_judge'] = True
-        ledger.append(
-            folder,
-            'landing',
-            landing_payload,
-            agent=entries[0].get('agent') or loaded.name,
-        )
-    else:
-        ledger.append(folder, 'landing', dict(iteration=n, url=result['url'], branch=branch, commit=commit))
+    with records.sync_session(loaded, root=root):
+        if is_v2:
+            landing_payload: dict[str, Any] = dict(iteration=n, url=result['url'], branch=branch, commit=commit)
+            if judge_unverified:
+                landing_payload['unverified_judge'] = True
+            ledger.append(
+                folder,
+                'landing',
+                landing_payload,
+                agent=entries[0].get('agent') or loaded.name,
+            )
+        else:
+            ledger.append(folder, 'landing', dict(iteration=n, url=result['url'], branch=branch, commit=commit))
     print(f'Draft pull request {result["url"]}: a person reviews, marks it ready and merges it', file=sys.stderr)
     return result
 
@@ -701,6 +702,14 @@ def merged(
             if raw_entry['kind'] == 'landing' and entry['url'] == state['url']:
                 payload = dict(iteration=entry['iteration'], url=state['url'], merge_commit=state['merge_commit'])
                 if entries[0].get('schema_version') == ledger.SCHEMA_VERSION:
+                    if loaded is not None:
+                        with records.sync_session(loaded, root=root):
+                            return ledger.append(
+                                ledger_file.parent,
+                                'merge',
+                                payload,
+                                agent=entries[0].get('agent'),
+                            )
                     return ledger.append(
                         ledger_file.parent,
                         'merge',

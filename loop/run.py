@@ -39,6 +39,7 @@ from loop import (
     noise,
     paths as loop_paths,
     proposers,
+    records,
     restore,
     rounds,
     settings,
@@ -1081,21 +1082,25 @@ def finish(
 ) -> int:
     """Drive the run to a stop, record it and print the run report."""
     active = adapter or _adapter(loaded)
-    folder = _paths(loaded).run_dir(run)
-    try:
-        reason, detail = drive(
-            run,
-            loaded,
-            dict(waited=False),
-            resumed,
-            adapter=active,
-            force_weak_judge=force_weak_judge,
-        )
-    except Stop as stop:
-        reason, detail = stop.args
-    except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
-        reason, detail = 'infrastructure', f'{type(error).__name__}: {error}'
-    ledger.append(folder, 'stop', dict(reason=reason, detail=detail), agent=loaded.name)
+    active_root = _ACTIVE_ROOT.get() or ROOT
+    folder = _paths(loaded, active_root).run_dir(run)
+    with records.sync_session(loaded, root=active_root):
+        try:
+            reason, detail = drive(
+                run,
+                loaded,
+                dict(waited=False),
+                resumed,
+                adapter=active,
+                force_weak_judge=force_weak_judge,
+            )
+        except Stop as stop:
+            reason, detail = stop.args
+        except records.RecordsPushLimitError as error:
+            reason, detail = 'infrastructure', str(error)
+        except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
+            reason, detail = 'infrastructure', f'{type(error).__name__}: {error}'
+        ledger.append(folder, 'stop', dict(reason=reason, detail=detail), agent=loaded.name)
     label = getattr(active, 'primary_metric_label', None)
     print(
         report(
@@ -1188,7 +1193,7 @@ def start(
         folder = paths.run_dir(run)
         patterns = _limit_patterns(loaded, active)
         uses_strength = _uses_strength_gate(loaded, active)
-        with lock(run, loaded.name):
+        with lock(run, loaded.name), records.sync_session(loaded, root=active_root):
             if (folder / 'ledger.jsonl').exists() and any(
                 e['kind'] == 'run-start' for e in ledger.read(folder)
             ):
@@ -1369,7 +1374,7 @@ def resume(
         if recorded is not None and slots.recorded_slots(recorded) != configured:
             raise ValueError(f'The run started under the slots {recorded}, not the configured {configured}')
         commit = repository()
-        with lock(run, loaded.name):
+        with lock(run, loaded.name), records.sync_session(loaded, root=active_root):
             _verify_noise(loaded, folder=folder, root=active_root)
             sig_p = inspect.signature(prereqs)
             prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
