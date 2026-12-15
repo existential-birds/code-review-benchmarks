@@ -12,6 +12,7 @@ _IMPLEMENTED = {
     'noise': 'loop.noise',
     'strength': 'loop.strength',
     'replay': 'loop.replay',
+    'records': 'loop.records',
     'restore': 'loop.restore',
     'land': 'loop.land',
     'ledger': 'loop.ledger',
