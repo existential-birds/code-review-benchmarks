@@ -14,6 +14,7 @@ from adapters.review import (
     confirm as review_confirm,
     evidence as review_evidence,
     guard as review_guard,
+    land as review_land,
     metrics as review_metrics,
     rounds as review_rounds,
     snapshots as review_snapshots,
@@ -281,7 +282,7 @@ class ReviewAdapter:
         run_root = out_dir.parent.parent.parent if out_dir.name == 'land' else self.root
         if not (run_root / 'loop-runs' / run_id / 'ledger.jsonl').exists():
             run_root = self.root
-        result = land.land(run_id, iteration, loaded=loaded, dry_run=dry_run, root=run_root)
+        result = land.land(run_id, iteration, loaded=loaded, dry_run=dry_run, root=run_root, adapter=self)
         return contract.LandingResult(
             run_id=run_id,
             iteration=iteration,
@@ -292,6 +293,58 @@ class ReviewAdapter:
             dry_run=dry_run,
             url=result.get('url'),
         )
+
+    def pr_repo(self, settings: contract.AgentSettings) -> str:
+        del settings
+        return review_land.DAYDREAM
+
+    def check_landing_prerequisites(
+        self,
+        settings: contract.AgentSettings,
+        clone: Path,
+        *,
+        dry_run: bool = False,
+    ) -> None:
+        del settings, dry_run
+        review_land.check_signing_key(clone)
+
+    def recheck_rebased(
+        self,
+        loaded: settings_mod.Settings,
+        worktree: Path,
+        main: str,
+        commit: str,
+    ) -> dict[str, Any]:
+        return review_land.recheck_rebased(loaded, worktree, main, commit)
+
+    def finalize_landing_commit(
+        self,
+        loaded: settings_mod.Settings,
+        clone: Path,
+        worktree: Path,
+        files: Sequence[str],
+        proposal: Mapping[str, Any],
+        *,
+        dry_run: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        return review_land.finalize_commit(loaded, clone, worktree, files, proposal, dry_run=dry_run)
+
+    def render_landing_body(
+        self,
+        loaded: settings_mod.Settings,
+        clone: Path,
+        run_id: str,
+        iteration: int,
+        start: Mapping[str, Any],
+        entry: Mapping[str, Any],
+        line_sha256: str,
+        landed: Mapping[str, Any],
+    ) -> str:
+        del loaded
+        return review_land.render_body(clone, run_id, iteration, start, entry, line_sha256, landed)
+
+    def bump(self, tag: str, *, root: Path | None = None) -> dict[str, Any]:
+        return review_land.bump(tag, root=self.root if root is None else root)
 
     def usage_limit_patterns(self, settings: contract.AgentSettings) -> Sequence[re.Pattern[str]]:
         del settings

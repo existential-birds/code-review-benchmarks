@@ -1,18 +1,23 @@
-"""loop.land on a stand-in Daydream: a local bare origin and the loop's clone of it, with the real Git.
+"""loop.land and adapters.review.land on stand-in repositories with the real Git.
 
 Signing goes through a stand-in ``gpg.program``; pushing goes to the local bare origin, and
 ``gh`` is always replaced. Nothing reaches a network remote.
 """
+import ast
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
-from loop import decide, guard, land, ledger, run as looprun, sets, settings
+from adapters.review import land as review_land
+from loop import __main__ as loop_cli, contract, decide, guard, land, ledger, noise, paths as loop_paths, run as looprun, sets, settings
 from real_git import commit
 from test_loop_decide import BASE, WIN, summary
+from test_loop_general import FakeAgentAdapter
 
 DERIVED = dict(sigma=0.02, rounds=3, precision_margin=0.03, wrong_findings_margin=0.2, incomplete_margin=0.5)
 LOADED = settings.load(**DERIVED)
@@ -79,7 +84,7 @@ def daydream(git, tmp_path, monkeypatch, request):
                               'daydream/review.py': 'PROMPT = "review"\n', 'README.md': 'Daydream\n'})
     git(work, 'remote', 'add', 'origin', str(origin))
     git(work, 'push', '-q', 'origin', 'main')
-    clone = root / land.CLONE
+    clone = root / review_land.CLONE
     git(tmp_path, 'clone', '-q', str(origin), str(clone))
     git(clone, 'checkout', '-q', '-b', 'loop/run-a/2')
     scored = commit(git, clone, {'daydream/review.py': 'PROMPT = "review; restate open questions"\n'})
@@ -216,7 +221,7 @@ def test_without_a_signing_key_it_stops_and_says_what_to_set_up(daydream, capsys
     daydream.git(daydream.clone, 'config', 'user.signingkey', 'K')
     daydream.git(daydream.clone, 'config', 'gpg.program', '/bin/false')
     with pytest.raises(land.Stop, match='Signing the commit failed'):
-        land.sign(daydream.clone, daydream.clone)
+        review_land.sign(daydream.clone, daydream.clone)
 
 
 @pytest.mark.parametrize('n, why', [(1, 'not confirmed on held-out \\(not-confirmed\\)'),
@@ -287,9 +292,9 @@ def test_merged_records_the_merge_and_clears_the_winner(daydream, monkeypatch):
 def test_bump_prepares_the_pin_change_on_a_branch_and_runs_nothing(git, tmp_path, monkeypatch, capsys):
     root = tmp_path / 'suite'
     git(tmp_path, 'init', '-q', '-b', 'main', str(root))
-    pin = json.loads((Path(__file__).parents[1] / land.PIN).read_text())
-    template = (Path(__file__).parents[1] / land.SUITE_TEMPLATE).read_text()
-    commit(git, root, {str(land.PIN): json.dumps(pin, indent=2) + '\n', str(land.SUITE_TEMPLATE): template})
+    pin = json.loads((Path(__file__).parents[1] / review_land.PIN).read_text())
+    template = (Path(__file__).parents[1] / review_land.SUITE_TEMPLATE).read_text()
+    commit(git, root, {str(review_land.PIN): json.dumps(pin, indent=2) + '\n', str(review_land.SUITE_TEMPLATE): template})
     # The person's identity is in their global Git settings only, as on a usual machine.
     for role in ('AUTHOR', 'COMMITTER'):
         for key in ('NAME', 'EMAIL'):
@@ -298,7 +303,7 @@ def test_bump_prepares_the_pin_change_on_a_branch_and_runs_nothing(git, tmp_path
     monkeypatch.setenv('GIT_CONFIG_GLOBAL', str(tmp_path / 'gitconfig'))
     origin = tmp_path / 'origin.git'
     git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
-    git(tmp_path, 'clone', '-q', str(origin), str(root / land.CLONE))
+    git(tmp_path, 'clone', '-q', str(origin), str(root / review_land.CLONE))
     built = []
 
     def build_candidate(source, tag, candidates):
@@ -312,20 +317,20 @@ def test_bump_prepares_the_pin_change_on_a_branch_and_runs_nothing(git, tmp_path
                                         atif_wheel_sha256='a' * 64, codex_cli='0.1.0', pi_cli='1.6.0',
                                         candidate=True)))
         return path
-    monkeypatch.setattr(land.build, 'build_candidate', build_candidate)
+    monkeypatch.setattr(review_land.build, 'build_candidate', build_candidate)
     monkeypatch.setattr(land, 'ROOT', root)
-    before = (root / land.PIN).read_text()
+    before = (root / review_land.PIN).read_text()
     assert land.main(['--bump', 'v0.54.0']) == 0
-    assert built == [(root / land.CLONE, 'v0.54.0')]
-    worktree = root / land.BUMPS / '0.54.0'
-    assert json.loads((worktree / land.PIN).read_text()) == dict(
+    assert built == [(root / review_land.CLONE, 'v0.54.0')]
+    worktree = root / review_land.BUMPS / '0.54.0'
+    assert json.loads((worktree / review_land.PIN).read_text()) == dict(
         source_commit='n' * 40, version='0.54.0', wheel_name='daydream_review-0.54.0-py3-none-any.whl',
         wheel_sha256='h' * 64, atif_wheel_name='daydream_atif-0.54.0-py3-none-any.whl', atif_wheel_sha256='a' * 64,
         codex_cli=pin['codex_cli'], pi_cli=pin['pi_cli'])
-    assert (root / land.PIN).read_text() == before
+    assert (root / review_land.PIN).read_text() == before
     assert git(root, 'log', '-1', '--format=%s %an', 'pin/daydream-0.54.0') == 'Pin Daydream 0.54.0 Person'
-    assert git(root, 'diff', '--name-only', 'main', 'pin/daydream-0.54.0') == str(land.PIN)
-    body = (root / land.BUMPS / '0.54.0.md').read_text()
+    assert git(root, 'diff', '--name-only', 'main', 'pin/daydream-0.54.0') == str(review_land.PIN)
+    body = (root / review_land.BUMPS / '0.54.0.md').read_text()
     for heading in ('## Summary', '## Added', '## Changed', '## Removed', '## Verification steps'):
         assert heading in body
     assert '- [ ] Ran the relevant documented repository checks' in body and '`make test` — [result]' in body
@@ -355,3 +360,660 @@ def test_the_first_run_on_a_new_pin_reports_a_gap_beyond_the_noise(daydream, tmp
     assert f'{gap["gap"]:+.4f}' in land.gap_text(gap) and 'larger than the noise margin' in land.gap_text(gap)
     # Only the first run on the pin: one that already started on it, or on the old pin, compares nothing.
     assert land.pin_gap(path, LOADED, root=daydream.root, pin=daydream.base) is None
+
+
+# ---------------------------------------------------------------------------
+# General landing handshake (#776): isolation, in_repo_dir, and forced runs
+# ---------------------------------------------------------------------------
+
+
+def test_loop_land_has_no_daydream_or_build_json_or_forbidden_imports():
+    repo_root = Path(__file__).resolve().parents[1]
+    land_path = repo_root / 'loop/land.py'
+    source = land_path.read_text(encoding='utf-8')
+    assert 'existential-birds/daydream' not in source
+    assert 'build.json' not in source
+
+    for py_file in sorted((repo_root / 'loop').rglob('*.py')):
+        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not (alias.name == 'benchmarks' or alias.name.startswith('benchmarks.'))
+                    assert not (alias.name == 'adapters' or alias.name.startswith('adapters.'))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ''
+                assert not (mod == 'benchmarks' or mod.startswith('benchmarks.'))
+                assert not (mod == 'adapters' or mod.startswith('adapters.'))
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            '-c',
+            'import importlib, sys; importlib.import_module("loop.land"); '
+            'bad = [k for k in sys.modules if k == "benchmarks" or k.startswith("benchmarks.") '
+            'or k == "adapters" or k.startswith("adapters.")]; '
+            'assert not bad, bad',
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def _write_in_repo_toml(
+    path: Path,
+    *,
+    name: str,
+    base_commit: str,
+    location: str = 'harness',
+    auto_open_pr: bool = True,
+) -> Path:
+    noise_name = f'{name}-noise.json'
+    climb_cases = ['case-1', 'case-2']
+    lines = [
+        f'name = {json.dumps(name)}',
+        f'records_dataset = {json.dumps(f"fake/{name}")}',
+        f'noise_record_path = {json.dumps(noise_name)}',
+        f'auto_open_pr = {"true" if auto_open_pr else "false"}',
+        'max_proposal_attempts = 2',
+        'stage_names = ["plan", "solve"]',
+        '',
+        '[primary_metric]',
+        'name = "accuracy"',
+        'direction = "maximize"',
+        'target_gain = 0.1',
+        '',
+        '[[guards]]',
+        'name = "cost_per_case"',
+        'metric = "cost_per_case"',
+        'direction = "minimize"',
+        'margin_kind = "ratio"',
+        'margin_value = 2.0',
+        '',
+        '[[guards]]',
+        'name = "seconds_per_case"',
+        'metric = "seconds_per_case"',
+        'direction = "minimize"',
+        'margin_kind = "ratio"',
+        'margin_value = 2.0',
+        '',
+        '[slots.solver]',
+        'comparable = true',
+        '[slots.solver.config]',
+        'model = "fake-solver-1"',
+        '',
+        '[slots.proposer]',
+        'comparable = false',
+        '[slots.proposer.config]',
+        'cli = "codex"',
+        'model = "gpt-fake"',
+        'effort = "low"',
+        '',
+        '[budgets]',
+        'rounds_max = 2',
+        'iteration_max_cost_usd_equiv = 50.0',
+        'iteration_max_wall_hours = 2.0',
+        'run_max_iterations = 10',
+        'run_max_cost_usd_equiv = 500.0',
+        'run_max_wall_hours = 24.0',
+        'plateau_iterations = 3',
+        'invalid_streak_stop = 3',
+        'limit_backoff_minutes = 5.0',
+        'max_unmerged_winners = 1',
+        'concurrency = 1',
+        'trial_retries = 0',
+        'trial_max_wall_seconds = 60.0',
+        '',
+        '[splits]',
+        'corpus_version = "fake-v1"',
+        'min_matched_fraction = 0.8',
+        'holdout_rounds = 1',
+        'holdout_max_uses = 5',
+        'baseline_max_age_days = 14.0',
+        'keep_rejected_jobs = 2',
+        'futility_stop = false',
+        'accept_z = 2.0',
+        'canary_cases = 0',
+        'canary_every = 0',
+        'climb_cases = ["case-1", "case-2"]',
+        'check_cases = ["case-2", "case-1"]',
+        '',
+        '[harness]',
+        'layout = "in_repo_dir"',
+        f'location = {json.dumps(location)}',
+        f'baseline_commit = {json.dumps(base_commit)}',
+        f'editable_paths = [{json.dumps(location + "/")}]',
+        'protected_paths = ["tests/"]',
+        'max_diff_files = 5',
+        'max_diff_lines = 200',
+        'gate_timeout_seconds = 30',
+        'smoke_case = "case-1"',
+        '',
+    ]
+    path.write_text('\n'.join(lines), encoding='utf-8')
+    noise_record = {
+        'schema_version': contract.SCHEMA_VERSIONS['noise_record'],
+        'agent': name,
+        'measured_at': '2026-12-14T12:00:00Z',
+        'corpus_version': 'fake-v1',
+        'build_id': base_commit,
+        'cases': climb_cases,
+        'cases_sha256': noise.cases_sha256(climb_cases),
+        'comparable_slots': {'solver': {'model': 'fake-solver-1'}},
+        'rounds_measured': 2,
+        'primary_metric': 'accuracy',
+        'sigma': 0.02,
+        'recommended_rounds': 2,
+        'accept_z': 2.0,
+        'target_gain': 0.1,
+        'accept_thresholds': {'1': 0.02 * 2.0 * (2 ** 0.5), '2': 0.02 * 2.0},
+        'guard_margins': {},
+        'canary_reference': None,
+    }
+    (path.parent / noise_name).write_text(json.dumps(noise_record), encoding='utf-8')
+    return path
+
+
+def _fake_accuracy_scores(loaded: settings.Settings) -> dict[str, dict]:
+    def _summary(split: str, build_id: str, val: float) -> dict:
+        return {
+            'schema_version': contract.SCHEMA_VERSIONS['round_summary'],
+            'agent': loaded.name,
+            'split': split,
+            'build_id': build_id,
+            'comparable_slots': loaded.comparable_slots(),
+            'corpus_version': loaded.splits.corpus_version,
+            'rounds': [
+                {'round_number': 1, 'metrics': {'accuracy': val, 'cost_per_case': 1.0, 'seconds_per_case': 1.0}},
+                {'round_number': 2, 'metrics': {'accuracy': val, 'cost_per_case': 1.0, 'seconds_per_case': 1.0}},
+            ],
+            'cases': {'case-1': [{'accuracy': val}, {'accuracy': val}], 'case-2': [{'accuracy': val}, {'accuracy': val}]},
+        }
+
+    climb = decide.decide(_summary('climb', 'base', 0.50), _summary('climb', 'cand', 0.80), 'climb', loaded)
+    check = decide.decide(_summary('check', 'base', 0.50), _summary('check', 'cand', 0.75), 'check', loaded)
+    return dict(climb=climb, check=check)
+
+
+class _RecordingInRepoAdapter(FakeAgentAdapter):
+    """Fake ``AgentAdapter`` on ``in_repo_dir`` that records re-checks and uses core ``loop.land``."""
+
+    def __init__(self, *, validate_ok: bool = True, smoke_ok: bool = True, **kwargs):
+        super().__init__(**kwargs)
+        self.validate_ok = validate_ok
+        self.smoke_ok = smoke_ok
+        self.validate_calls: list[tuple[str, str, str | None]] = []
+        self.smoke_calls: list[tuple[str, str]] = []
+        self.root_override: Path | None = None
+
+    def validate_candidate(self, agent_settings, worktree, base_commit, candidate_commit, smoke_case=None):
+        self.validate_calls.append((base_commit, candidate_commit, smoke_case))
+        if not self.validate_ok:
+            return contract.ValidationResult(
+                accepted=False,
+                refusals=(contract.ValidationRefusal(check='static', detail='validate failed after rebase'),),
+            )
+        return contract.ValidationResult(accepted=True)
+
+    def run_round(self, agent_settings, build, cases, split, round_number, out_dir):
+        if split == 'smoke':
+            self.smoke_calls.append((build.commit, cases[0]))
+            if not self.smoke_ok:
+                return [
+                    contract.TrialRecord(
+                        schema_version=contract.SCHEMA_VERSIONS['trial_record'],
+                        trial_id=f'smoke-{cases[0]}',
+                        run_id='smoke',
+                        iteration=0,
+                        round_number=1,
+                        stage='smoke',
+                        case_id=cases[0],
+                        build_id=build.build_id,
+                        status='failed',
+                        scored=False,
+                        usage=contract.TrialUsage(seconds=0.5, cost_usd=0.0),
+                        metrics={},
+                        started_at='2026-12-14T00:00:00Z',
+                        finished_at='2026-12-14T00:00:01Z',
+                    )
+                ]
+        return super().run_round(agent_settings, build, cases, split, round_number, out_dir)
+
+    def land_winner(self, agent_settings, run_id, iteration, proposal, candidate, scores, out_dir, *, dry_run=False):
+        del agent_settings, proposal, candidate, scores
+        root = self.root_override or out_dir.parent.parent.parent.parent
+        loaded = settings.load(root / 'inrepo.toml')
+        result = land.land(run_id, iteration, loaded=loaded, dry_run=dry_run, root=root, adapter=self)
+        self.landings.append((run_id, iteration, dry_run))
+        return contract.LandingResult(
+            run_id=run_id,
+            iteration=iteration,
+            branch=str(result['branch']),
+            commit=str(result['commit']),
+            body_path=str(result['body']),
+            title=str(result['title']),
+            dry_run=dry_run,
+            url=result.get('url'),
+        )
+
+
+@pytest.fixture
+def in_repo_env(git, tmp_path, monkeypatch):
+    origin, work, root = tmp_path / 'origin.git', tmp_path / 'work', tmp_path / 'suite'
+    git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    git(tmp_path, 'init', '-q', '-b', 'main', str(work))
+    base = commit(
+        git,
+        work,
+        {
+            'README.md': 'In-repo harness repo\n',
+            'harness/agent.py': 'PROMPT = "base"\n',
+            'tests/test_agent.py': 'def test_ok():\n    assert True\n',
+        },
+    )
+    git(work, 'remote', 'add', 'origin', str(origin))
+    git(work, 'push', '-q', 'origin', 'main')
+
+    root.mkdir()
+    toml_path = _write_in_repo_toml(root / 'inrepo.toml', name='inrepo-agent', base_commit=base)
+    loaded = settings.load(toml_path)
+    clone = loop_paths.clone_dir(root, loaded)
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    git(tmp_path, 'clone', '-q', str(origin), str(clone))
+    git(clone, 'checkout', '-q', '-b', 'loop/run-inrepo/2')
+    scored = commit(git, clone, {'harness/agent.py': 'PROMPT = "improved"\n'})
+    git(clone, 'checkout', '-q', '--detach', base)
+
+    paths = loop_paths.agent_paths(root, loaded.name)
+    folder = paths.run_dir('run-inrepo')
+    ledger.append(
+        folder,
+        'run-start',
+        {
+            'settings': loaded.effective(),
+            'comparable_slots': loaded.comparable_slots(),
+            'suite_commit': 's' * 40,
+            'baseline': {'commit': base, 'build_id': base},
+            'baseline_commit': base,
+            'baseline_summary_sha256': '0' * 64,
+        },
+        agent=loaded.name,
+    )
+    ledger.append(
+        folder,
+        'iteration',
+        {'iteration': 1, 'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']}},
+        agent=loaded.name,
+    )
+    ledger.append(folder, 'confirmation', {'iteration': 1, 'verdict': 'not-confirmed'}, agent=loaded.name)
+    proposal = {
+        'schema_version': contract.SCHEMA_VERSIONS['proposal'],
+        'hypothesis': 'Prompt improvement boosts accuracy.',
+        'category': 'prompt_clarity',
+        'diagnosis': {
+            'bottleneck_stage': 'solve',
+            'intended_behaviour': 'Emit exact solution.',
+            'observed_signal': 'ev:case-1 failed on formatting.',
+            'corrective_edit': 'Clarify prompt instructions.',
+        },
+        'change': {'pattern': 'improve-prompt', 'description': 'Clarify prompt instructions.'},
+        'prediction': 'Accuracy increases.',
+        'quality_guardrails': ['Cost stays within 2x.'],
+        'rejection_criterion': 'No gain in accuracy.',
+        'evidence': ['ev:case-1'],
+        'files': ['harness/agent.py'],
+        'message': 'feat(harness): clarify prompt',
+        'differs_from': [],
+    }
+    ledger.append(
+        folder,
+        'iteration',
+        {
+            'iteration': 2,
+            'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']},
+            'proposal': proposal,
+            'candidate': {
+                'commit': scored,
+                'patch_id': 'p' * 40,
+                'baseline': base,
+                'branch': 'loop/run-inrepo/2',
+                'build_id': scored,
+            },
+            'scores': _fake_accuracy_scores(loaded),
+            'cost': {'trials': 8, 'cost_usd_equiv': 4.0, 'wall_seconds': 360.0},
+        },
+        patch='diff\n',
+        agent=loaded.name,
+    )
+    ledger.append(folder, 'confirmation', {'iteration': 2, 'verdict': 'confirmed'}, agent=loaded.name)
+
+    # Seed private held-out confirmation result with a sentinel number that must NEVER reach the PR body.
+    priv_dir = paths.confirmations_dir / scored
+    priv_dir.mkdir(parents=True)
+    (priv_dir / 'result.json').write_text(
+        json.dumps({'accuracy': 0.987654, 'cases': ['secret-holdout-case-42']}),
+        encoding='utf-8',
+    )
+
+    opened: list[tuple[str, str, str]] = []
+
+    def leaves(*args):
+        raise AssertionError(f'dry run left the machine: {args}')
+
+    monkeypatch.setattr(land, 'push', leaves)
+    monkeypatch.setattr(land, 'open_pr', leaves)
+    monkeypatch.setattr(land, 'pr_state', leaves)
+    monkeypatch.setattr(land, 'ROOT', root)
+    return SimpleNamespace(
+        git=git,
+        origin=origin,
+        work=work,
+        root=root,
+        toml=toml_path,
+        loaded=loaded,
+        clone=clone,
+        base=base,
+        scored=scored,
+        paths=paths,
+        folder=folder,
+        opened=opened,
+    )
+
+
+def test_in_repo_dir_dry_run_writes_branch_and_body_without_held_out_numbers(in_repo_env):
+    before = (in_repo_env.folder / 'ledger.jsonl').read_bytes()
+    code = loop_cli.main(
+        ['land', '--agent', str(in_repo_env.toml), '--run', 'run-inrepo', '--iteration', '2', '--dry-run']
+    )
+    assert code == 0
+    branch = 'loop/improve-prompt'
+    commit_sha = in_repo_env.git(in_repo_env.clone, 'rev-parse', branch)
+    assert in_repo_env.git(in_repo_env.clone, 'rev-parse', f'{commit_sha}^') == in_repo_env.base
+    assert in_repo_env.git(in_repo_env.origin, 'branch', '--list', branch) == ''
+    assert (in_repo_env.folder / 'ledger.jsonl').read_bytes() == before
+
+    body_text = (in_repo_env.folder / 'land' / '2.md').read_text(encoding='utf-8')
+    assert '0.8000' in body_text and '+0.3000' in body_text and '+0.2500' in body_text
+    assert 'confirmed' in body_text.lower()
+    assert 'in_repo_dir' in body_text and 'moves the baseline directly' in body_text
+    assert '0.987654' not in body_text and 'secret-holdout-case-42' not in body_text
+
+
+def test_in_repo_dir_unconfirmed_iteration_refuses(in_repo_env):
+    ledger.append(
+        in_repo_env.folder,
+        'iteration',
+        {'iteration': 3, 'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']}},
+        agent=in_repo_env.loaded.name,
+    )
+    for n in (1, 3):
+        with pytest.raises(ValueError, match='not confirmed on held-out'):
+            land.land('run-inrepo', n, loaded=in_repo_env.loaded, dry_run=True, root=in_repo_env.root)
+        assert (
+            loop_cli.main(
+                ['land', '--agent', str(in_repo_env.toml), '--run', 'run-inrepo', '--iteration', str(n), '--dry-run']
+            )
+            == 2
+        )
+
+
+def test_in_repo_dir_main_moved_reruns_guard_validate_and_smoke(in_repo_env):
+    commit(in_repo_env.git, in_repo_env.work, {'README.md': 'upstream moved\n'})
+    in_repo_env.git(in_repo_env.work, 'push', '-q', 'origin', 'main')
+    moved_main = in_repo_env.git(in_repo_env.work, 'rev-parse', 'HEAD')
+
+    adapter = _RecordingInRepoAdapter()
+    result = land.land(
+        'run-inrepo',
+        2,
+        loaded=in_repo_env.loaded,
+        dry_run=True,
+        root=in_repo_env.root,
+        adapter=adapter,
+    )
+    assert in_repo_env.git(in_repo_env.clone, 'rev-parse', f'{result["commit"]}^') == moved_main
+    assert adapter.validate_calls == [(moved_main, result['commit'], 'case-1')]
+    assert adapter.builds == [result['commit']]
+    assert adapter.smoke_calls == [(result['commit'], 'case-1')]
+    body_text = Path(result['body']).read_text(encoding='utf-8')
+    assert 'differ by a rebase' in body_text and 'guard, validate, and smoke passed again' in body_text
+
+    # Failure in validate or smoke after rebase stops for a person.
+    failing_validate = _RecordingInRepoAdapter(validate_ok=False)
+    with pytest.raises(land.Stop, match='validate refused it'):
+        land.land('run-inrepo', 2, loaded=in_repo_env.loaded, dry_run=True, root=in_repo_env.root, adapter=failing_validate)
+
+    failing_smoke = _RecordingInRepoAdapter(smoke_ok=False)
+    with pytest.raises(land.Stop, match='smoke refused it'):
+        land.land('run-inrepo', 2, loaded=in_repo_env.loaded, dry_run=True, root=in_repo_env.root, adapter=failing_smoke)
+
+
+def test_in_repo_dir_landing_merged_and_bump_refuses(in_repo_env, monkeypatch):
+    url = 'https://github.com/example/repo/pull/77'
+    monkeypatch.setattr(land, 'push', PUSH)
+    monkeypatch.setattr(
+        land,
+        'open_pr',
+        lambda worktree, branch, title, body_path: in_repo_env.opened.append(
+            (branch, title, Path(body_path).read_text(encoding='utf-8'))
+        )
+        or url,
+    )
+    assert loop_cli.main(['land', '--agent', str(in_repo_env.toml), '--run', 'run-inrepo', '--iteration', '2']) == 0
+    assert len(in_repo_env.opened) == 1
+    assert in_repo_env.git(in_repo_env.origin, 'rev-parse', 'loop/improve-prompt')
+    entries = ledger.read(in_repo_env.folder)
+    assert entries[-1]['schema_version'] == ledger.SCHEMA_VERSION
+    assert entries[-1]['kind'] == 'landing'
+    assert ledger._body(entries[-1])['url'] == url
+
+    # in_repo_dir has no pin: --bump refuses cleanly.
+    assert loop_cli.main(['land', '--agent', str(in_repo_env.toml), '--bump', 'v1.0.0']) == 2
+
+    # --merged records v2 merge entry.
+    monkeypatch.setattr(land, 'pr_state', lambda pr: {'url': url, 'state': 'MERGED', 'merge_commit': 'm' * 40})
+    assert loop_cli.main(['land', '--agent', str(in_repo_env.toml), '--merged', url]) == 0
+    entries = ledger.read(in_repo_env.folder)
+    assert entries[-1]['kind'] == 'merge'
+    assert ledger._body(entries[-1]) == {'iteration': 2, 'url': url, 'merge_commit': 'm' * 40}
+
+
+def test_in_repo_dir_second_winner_while_one_unmerged_stops_run_and_refuses_land(tmp_path, git, monkeypatch):
+    origin, suite_root = tmp_path / 'origin.git', tmp_path / 'suite'
+    git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    suite_root.mkdir()
+    git(suite_root, 'init', '-q', '-b', 'main')
+    base = commit(
+        git,
+        suite_root,
+        {
+            'README.md': 'suite\n',
+            '.gitignore': 'artifacts/\nloop-runs/\n.cache/\nconfirmations/\njobs/\n',
+            'harness/solver.py': 'VALUE = 0\n',
+            'tests/test_solver.py': 'assert True\n',
+        },
+    )
+    git(suite_root, 'remote', 'add', 'origin', str(origin))
+    git(suite_root, 'push', '-q', 'origin', 'main')
+
+    toml_path = _write_in_repo_toml(tmp_path / 'inrepo.toml', name='inrepo-run', base_commit=base)
+    loaded = settings.load(toml_path)
+    clone = loop_paths.clone_dir(suite_root, loaded)
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    git(tmp_path, 'clone', '-q', str(origin), str(clone))
+
+    # Fake proposer writes inside harness/solver.py
+    script_dir = tmp_path / '.fake-proposer'
+    script_dir.mkdir()
+    proposer_script = script_dir / 'propose_inrepo.py'
+    proposer_script.write_text(
+        'import json, pathlib, sys\n'
+        'scratch = pathlib.Path(sys.argv[1])\n'
+        'idx = int(sys.argv[2])\n'
+        '(scratch / "work/harness/solver.py").write_text(f"VALUE = {idx}\\n", encoding="utf-8")\n'
+        'proposal = {\n'
+        '    "schema_version": "loop.proposal.v1",\n'
+        '    "hypothesis": f"Hypothesis #{idx}",\n'
+        '    "category": f"category-{idx}",\n'
+        '    "diagnosis": {\n'
+        '        "bottleneck_stage": "solve",\n'
+        '        "intended_behaviour": "Improve accuracy",\n'
+        '        "observed_signal": "index.json Base score is 0.50",\n'
+        '        "corrective_edit": f"Set VALUE = {idx}",\n'
+        '    },\n'
+        '    "change": {"pattern": f"value-{idx}", "description": f"Set VALUE = {idx}"},\n'
+        '    "prediction": "accuracy increases",\n'
+        '    "quality_guardrails": ["No regressions in cost_per_case"],\n'
+        '    "rejection_criterion": "Reject if accuracy stays flat",\n'
+        '    "evidence": ["index.json"],\n'
+        '    "files": ["harness/solver.py"],\n'
+        '    "message": f"feat(harness): try value {idx}",\n'
+        '    "differs_from": [],\n'
+        '}\n'
+        '(scratch / "out/proposal.json").write_text(json.dumps(proposal), encoding="utf-8")\n',
+        encoding='utf-8',
+    )
+    counter = [0]
+    from loop import propose
+
+    def fake_launch(slot, scratch, name):
+        del slot, name
+        counter[0] += 1
+        return [sys.executable, str(proposer_script), str(scratch), str(counter[0])]
+
+    monkeypatch.setattr(propose, 'launch', fake_launch)
+    monkeypatch.setattr(propose, 'stop', lambda name: None)
+    monkeypatch.setattr(looprun, 'ROOT', suite_root)
+    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'locks/loop.lock')
+    monkeypatch.setattr(land, 'ROOT', suite_root)
+    monkeypatch.setattr(land, 'push', PUSH)
+    monkeypatch.setattr(land, 'open_pr', lambda worktree, branch, title, body: 'https://example.invalid/pr/1')
+
+    class _RunAdapter(_RecordingInRepoAdapter):
+        def land_winner(self, agent_settings, run_id, iteration, proposal, candidate, scores, out_dir, *, dry_run=False):
+            del agent_settings, proposal, candidate, scores, out_dir
+            res = land.land(run_id, iteration, loaded=loaded, dry_run=dry_run, root=suite_root, adapter=self)
+            self.landings.append((run_id, iteration, dry_run))
+            return contract.LandingResult(
+                run_id=run_id,
+                iteration=iteration,
+                branch=str(res['branch']),
+                commit=str(res['commit']),
+                body_path=str(res['body']),
+                title=str(res['title']),
+                dry_run=dry_run,
+                url=res.get('url'),
+            )
+
+    adapter = _RunAdapter(outcomes=['win', 'win', 'win', 'win'], confirm_words=['confirmed'])
+
+    assert looprun.main(['--run', 'r1', '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
+    folder = loop_paths.agent_paths(suite_root, 'inrepo-run').run_dir('r1')
+    entries = ledger.read(folder)
+    assert [e['kind'] for e in entries] == ['run-start', 'iteration', 'confirmation', 'landing', 'stop']
+    assert ledger._body(entries[-1])['reason'] == 'winner-awaiting-merge'
+
+    # Attempting to resume while winner #1 is unmerged stops immediately without running a second iteration.
+    assert looprun.main(['--resume', 'r1', '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
+    entries_after = ledger.read(folder)
+    assert [e['kind'] for e in entries_after] == ['run-start', 'iteration', 'confirmation', 'landing', 'stop', 'stop']
+    assert ledger._body(entries_after[-1])['reason'] == 'winner-awaiting-merge'
+
+    # Direct land of a second confirmed winner while #1 is unmerged also refuses (max_unmerged_winners=1).
+    ledger.append(
+        folder,
+        'iteration',
+        {
+            'iteration': 2,
+            'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']},
+            'proposal': ledger._body(entries[1])['proposal'],
+            'candidate': ledger._body(entries[1])['candidate'],
+            'scores': ledger._body(entries[1])['scores'],
+        },
+        patch='diff\n',
+        agent='inrepo-run',
+    )
+    ledger.append(folder, 'confirmation', {'iteration': 2, 'verdict': 'confirmed'}, agent='inrepo-run')
+    with pytest.raises(ValueError, match='max_unmerged_winners=1'):
+        land.land('r1', 2, loaded=loaded, dry_run=True, root=suite_root, adapter=adapter)
+
+
+def test_forced_run_winner_body_starts_with_audit_line_in_repo(in_repo_env, monkeypatch):
+    expected_first_line = 'Judge unverified: audit precision by hand before merging.'
+
+    # Clear the fixture's unmerged winner so max_unmerged_winners allows landing the forced run.
+    ledger.append(
+        in_repo_env.folder,
+        'landing',
+        {'iteration': 2, 'url': 'https://example.invalid/pr/prior', 'branch': 'loop/prior', 'commit': in_repo_env.scored},
+        agent=in_repo_env.loaded.name,
+    )
+    ledger.append(
+        in_repo_env.folder,
+        'merge',
+        {'iteration': 2, 'url': 'https://example.invalid/pr/prior', 'merge_commit': 'm' * 40},
+        agent=in_repo_env.loaded.name,
+    )
+
+    folder = in_repo_env.paths.run_dir('run-forced')
+    entries = ledger.read(in_repo_env.folder)
+    start_body = dict(ledger._body(entries[0]))
+    iter2_body = dict(ledger._body(entries[3]))
+    iter2_body['iteration'] = 1
+    iter2_body['judge_unverified'] = True
+    ledger.append(folder, 'run-start', start_body, agent=in_repo_env.loaded.name)
+    ledger.append(folder, 'iteration', iter2_body, patch='diff\n', agent=in_repo_env.loaded.name)
+    ledger.append(folder, 'confirmation', {'iteration': 1, 'verdict': 'confirmed'}, agent=in_repo_env.loaded.name)
+
+    monkeypatch.setattr(land, 'push', PUSH)
+    monkeypatch.setattr(land, 'open_pr', lambda *_: 'https://example.invalid/pr/forced')
+    res = land.land('run-forced', 1, loaded=in_repo_env.loaded, dry_run=False, root=in_repo_env.root)
+    body_text = Path(res['body']).read_text(encoding='utf-8')
+    assert body_text.splitlines()[0] == expected_first_line
+    assert ledger._body(ledger.read(folder)[-1])['unverified_judge'] is True
+
+
+def test_forced_run_winner_body_starts_with_audit_line_review(daydream):
+    expected_first_line = 'Judge unverified: audit precision by hand before merging.'
+
+    # Clear the fixture's unmerged winner before starting the forced run.
+    ledger.append(
+        daydream.folder,
+        'landing',
+        {'iteration': 2, 'url': 'https://example.invalid/pr/prior', 'branch': 'loop/prior', 'commit': daydream.scored},
+    )
+    ledger.append(
+        daydream.folder,
+        'merge',
+        {'iteration': 2, 'url': 'https://example.invalid/pr/prior', 'merge_commit': 'm' * 40},
+    )
+
+    raw_iter = ledger._body(ledger.read(daydream.folder)[3])
+    rev_folder = daydream.root / 'loop-runs/run-rev-forced'
+    rev_start = {
+        'settings': {name: LOADED[name] for name in (*settings.SETTINGS, *settings.DERIVED)},
+        'comparable_slots': LOADED.comparable_slots(),
+        'suite_commit': 's' * 40,
+        'baseline_commit': daydream.base,
+        'baseline_summary_sha256': '0' * 64,
+        'forced_weak_judge': True,
+    }
+    ledger.append(rev_folder, 'run-start', rev_start, agent='review')
+    rev_iter = {
+        'iteration': 1,
+        'verdict': raw_iter['verdict'],
+        'proposal': raw_iter['proposal'],
+        'candidate': raw_iter['candidate'],
+        'scores': raw_iter['scores'],
+        'cost': raw_iter['cost'],
+        'judge_unverified': True,
+        'agent_payload': {'gate': raw_iter['gate']},
+    }
+    ledger.append(rev_folder, 'iteration', rev_iter, patch='diff\n', agent='review')
+    ledger.append(rev_folder, 'confirmation', {'iteration': 1, 'verdict': 'confirmed'}, agent='review')
+    rev_res = land.land('run-rev-forced', 1, loaded=LOADED, dry_run=True, root=daydream.root)
+    assert Path(rev_res['body']).read_text(encoding='utf-8').splitlines()[0] == expected_first_line
+
