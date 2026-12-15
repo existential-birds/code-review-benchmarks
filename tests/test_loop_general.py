@@ -24,7 +24,7 @@ from typing import Any, Mapping, Sequence
 
 import pytest
 
-from loop import __main__ as loop_cli, contract, ledger, paths as loop_paths, propose, run as looprun
+from loop import __main__ as loop_cli, contract, ledger, noise, paths as loop_paths, propose, run as looprun
 from real_git import commit
 
 
@@ -80,10 +80,11 @@ def _write_fake_agent_toml(
             return '[' + ', '.join(_toml_val(item) for item in value) + ']'
         return json.dumps(str(value))
 
+    noise_name = f'{name}-noise.json'
     lines = [
         f'name = {_toml_val(name)}',
         f'records_dataset = {_toml_val(f"fake/{name}")}',
-        'noise_record_path = "fake-noise.json"',
+        f'noise_record_path = {_toml_val(noise_name)}',
         f'auto_open_pr = {_toml_val(auto_open_pr)}',
         'max_proposal_attempts = 2',
         'stage_names = ["plan", "solve"]',
@@ -137,17 +138,29 @@ def _write_fake_agent_toml(
         'gate_timeout_seconds = 30',
         'smoke_case = "case-1"',
         '',
-        '[derived]',
-        'sigma = 0.02',
-        'rounds = 2',
-        'precision_margin = 0.05',
-        'wrong_findings_margin = 0.2',
-        'incomplete_margin = 0.5',
-        '[derived.solver]',
-        'model = "fake-solver-1"',
-        '',
     ]
     path.write_text('\n'.join(lines), encoding='utf-8')
+    climb_cases = list(splits['climb_cases'])
+    noise_record = {
+        'schema_version': contract.SCHEMA_VERSIONS['noise_record'],
+        'agent': name,
+        'measured_at': '2026-12-14T12:00:00Z',
+        'corpus_version': str(splits['corpus_version']),
+        'build_id': base_commit,
+        'cases': climb_cases,
+        'cases_sha256': noise.cases_sha256(climb_cases),
+        'comparable_slots': {'solver': {'model': 'fake-solver-1'}},
+        'rounds_measured': 2,
+        'primary_metric': primary_metric,
+        'sigma': 0.02,
+        'recommended_rounds': 2,
+        'accept_z': float(splits['accept_z']),
+        'target_gain': 0.1,
+        'accept_thresholds': {'1': 0.02 * float(splits['accept_z']) * (2 ** 0.5), '2': 0.02 * float(splits['accept_z'])},
+        'guard_margins': {},
+        'canary_reference': None,
+    }
+    (path.parent / noise_name).write_text(json.dumps(noise_record), encoding='utf-8')
     return path
 
 

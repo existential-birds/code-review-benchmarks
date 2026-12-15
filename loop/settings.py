@@ -1,16 +1,17 @@
-"""Load and validate typed agent settings once per run from TOML (#768).
+"""Load and validate typed agent settings once per run from TOML (#768, #779).
 
 Each agent supplies a TOML settings file passed via ``--agent <path>`` (defaulting to
 ``adapters/review/agent.toml``). Every field is validated against the contract schema in
 ``loop.contract`` at load time: any missing or mistyped required key fails loudly and
 names the key.
 
-Review's noise-derived ``[derived]`` values remain here until #779 reads them directly
-from ``noise_record_path``.
+Acceptance values (``sigma``, ``rounds``, ``accept_threshold``, and ``noise_derived``
+guard margins) are read directly from the agent's ``noise_record_path``
+(``loop.noise-record.v1``), never duplicated in settings TOML.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import math
 from pathlib import Path
@@ -497,7 +498,7 @@ def _build_agent(data: Mapping[str, object]) -> contract.AgentSettings:
 
 
 class Settings:
-    """Loaded agent settings plus transition-period review adapter extras and ``[derived]``."""
+    """Loaded agent settings plus noise-record resolution and transition extras."""
 
     def __init__(
         self,
@@ -505,18 +506,23 @@ class Settings:
         *,
         path: Path = FILE,
         extra: dict[str, Any] | None = None,
-        derived: dict[str, Any] | None = None,
-        measured: dict[str, Any] | None = None,
+        noise_overrides: dict[str, Any] | None = None,
         overridden: frozenset[str] = frozenset(),
     ) -> None:
         self.agent = agent
         self.path = Path(path)
         self._extra = dict(extra or {})
-        self._derived = dict(derived or {})
-        self._measured = dict(measured or {})
+        self._noise_overrides = dict(noise_overrides or {})
         self._overridden = overridden
         self._slots_by_role = {slot.role: slot for slot in agent.slots}
         self._guards_by_name = {guard.name: guard for guard in agent.guards}
+        self._noise_guard_keys = frozenset(
+            key
+            for guard in agent.guards
+            if guard.margin_kind == 'noise_derived'
+            for key in (guard.name, guard.noise_key)
+            if key is not None
+        )
 
     @property
     def name(self) -> str:
@@ -583,17 +589,35 @@ class Settings:
             raise KeyError(f'Unknown guard: {name!r}')
         return self._guards_by_name[name]
 
+    def _noise_value(self, name: str) -> Any:
+        if name in self._noise_overrides:
+            return self._noise_overrides[name]
+        from loop import noise
+
+        path, record = noise.verify_record(self)
+        if name == 'sigma':
+            return float(record['sigma'])
+        if name == 'rounds':
+            return int(record['recommended_rounds'])
+        margins = record.get('guard_margins') or {}
+        if name in margins:
+            return float(margins[name])
+        matched = [
+            float(margins[guard.name])
+            for guard in self.agent.guards
+            if guard.margin_kind == 'noise_derived' and guard.noise_key == name and guard.name in margins
+        ]
+        if matched:
+            return max(matched)
+        raise LookupError(f'Noise record {path} lacks value for {name!r}')
+
     def __getitem__(self, name: str) -> Any:
         if name == 'accept_threshold':
             return self.accept_threshold()
         if name in self._slots_by_role:
             return dict(self._slots_by_role[name].config)
-        if name in DERIVED:
-            if name not in self._overridden:
-                if name not in self._derived:
-                    raise LookupError(f'{name} is unset until the noise measurement derives it: {NOISE_ISSUE}')
-                self.check_measured()
-            return self._derived[name]
+        if name in DERIVED or name in self._noise_guard_keys or name in self._noise_overrides:
+            return self._noise_value(name)
         if name == 'name':
             return self.agent.name
         if name == 'primary_metric':
@@ -622,25 +646,6 @@ class Settings:
             return self._extra[name]
         raise KeyError(f'Unknown loop setting: {name}')
 
-    def check_measured(self) -> None:
-        """Refuse ``[derived]`` values measured under different comparable slots than configured."""
-        comparable = self.comparable_slots()
-        if not set(comparable) <= set(self._measured):
-            missing = sorted(set(comparable) - set(self._measured))
-            raise LookupError(
-                f'[derived] lacks measured comparable slots {missing}; measure the noise again under the '
-                f'configured slots: {NOISE_ISSUE}'
-            )
-        try:
-            slots.check_comparable(
-                self._measured,
-                comparable,
-                'The [derived] noise measurement',
-                judge_role=self.agent.judge_slot,
-            )
-        except ValueError as error:
-            raise LookupError(f'{error}: {NOISE_ISSUE}') from None
-
     def accept_threshold(self, rounds: int | None = None) -> float:
         """The gain two R-round means of one build reach by chance about 1 time in 40."""
         rounds_count = self['rounds'] if rounds is None else rounds
@@ -659,19 +664,37 @@ class Settings:
                 guard_name = GUARD_RATIO_TO_GUARD[key]
                 if guard_name in self._guards_by_name and self._guards_by_name[guard_name].margin_value is not None:
                     snapshot[key] = self._guards_by_name[guard_name].margin_value
-        for key in DERIVED:
-            snapshot[key] = self[key]
+        snapshot['sigma'] = self['sigma']
+        snapshot['rounds'] = self['rounds']
+        for guard in self.agent.guards:
+            if guard.margin_kind == 'noise_derived':
+                key = guard.noise_key or guard.name
+                if key not in snapshot:
+                    snapshot[key] = self[key]
+        for key, value in self._noise_overrides.items():
+            snapshot.setdefault(key, value)
         return snapshot
+
+
+def _noise_guard_keys(guards: Sequence[Any]) -> set[str]:
+    keys: set[str] = set()
+    for guard in guards:
+        if isinstance(guard, Mapping) and guard.get('margin_kind') == 'noise_derived':
+            for field in ('name', 'noise_key'):
+                val = guard.get(field)
+                if isinstance(val, str) and val:
+                    keys.add(val)
+    return keys
 
 
 def _apply_override(
     raw: dict[str, Any],
-    derived: dict[str, Any],
+    noise_overrides: dict[str, Any],
     extra: dict[str, Any],
     key: str,
     value: object,
 ) -> str:
-    """Apply one validated override into ``raw``/``derived``/``extra`` and return its category."""
+    """Apply one validated override into ``raw``/``noise_overrides``/``extra`` and return its category."""
     if '.' in key:
         section, field = key.split('.', 1)
         if section == 'budgets' and field in BUDGET_KEYS:
@@ -687,12 +710,12 @@ def _apply_override(
             raw['primary_metric'][field] = value
             return field
         raise ValueError(f'Unknown loop settings in overrides: {[key]}')
-    if key in DERIVED:
-        kind = DERIVED[key]
+    if key in DERIVED or key in _noise_guard_keys(raw.get('guards', ())):
+        kind = DERIVED.get(key, float)
         if kind is int:
-            derived[key] = _require_int(value, key, minimum=1)
+            noise_overrides[key] = _require_int(value, key, minimum=1)
         else:
-            derived[key] = _require_float(value, key, exclusive_minimum=0.0 if key == 'sigma' else None)
+            noise_overrides[key] = _require_float(value, key, exclusive_minimum=0.0 if key == 'sigma' else None)
         return key
     if key in BUDGET_KEYS:
         raw['budgets'][key] = value
@@ -752,11 +775,6 @@ def load(
         reject_holdout_overrides(overrides)
     data = tomllib.loads(Path(path).read_text(encoding='utf-8'))
 
-    raw_derived = data.pop('derived', {})
-    if not isinstance(raw_derived, dict):
-        raise ValueError('[derived] must be a table')
-    derived_copy = dict(raw_derived)
-
     raw_extra: dict[str, Any] = {}
     for extra_key in ('holdout_rule', 'gate_deselect_macos'):
         if extra_key in data:
@@ -781,16 +799,6 @@ def load(
 
     # Validate the base file before applying overrides so missing/mistyped file keys fail clearly.
     agent = _build_agent(data)
-    comparable_roles = set(agent.comparable_slots())
-    measured = {role: derived_copy.pop(role) for role in comparable_roles if role in derived_copy}
-    _check_unknown(derived_copy, set(DERIVED), '[derived]')
-    for dkey, dval in derived_copy.items():
-        if _is_bool(dval) or not isinstance(dval, int if DERIVED[dkey] is int else (int, float)):
-            raise ValueError(f'[derived] setting {dkey!r} has wrong type')
-        if DERIVED[dkey] is float:
-            _require_float(dval, f'derived.{dkey}')
-        else:
-            _require_int(dval, f'derived.{dkey}', minimum=1)
 
     if 'gate_deselect_macos' in raw_extra:
         raw_extra['gate_deselect_macos'] = list(
@@ -799,14 +807,7 @@ def load(
     if 'holdout_rule' in raw_extra:
         raw_extra['holdout_rule'] = _require_str(raw_extra['holdout_rule'], 'holdout_rule')
 
-    for role, mval in list(measured.items()):
-        if isinstance(mval, dict):
-            measured[role] = slots.slot_table(mval, f'derived.{role}')
-        elif isinstance(mval, str):
-            measured[role] = _require_str(mval, f'derived.{role}')
-        else:
-            raise ValueError(f'[derived] record {role!r} has wrong type')
-
+    noise_overrides: dict[str, Any] = {}
     overridden: set[str] = set()
     if overrides:
         # Deep-copy mutable nested structures for override application & re-validation.
@@ -824,7 +825,7 @@ def load(
             'harness': dict(data['harness']),
         }
         for okey, oval in overrides.items():
-            overridden.add(_apply_override(mutable_raw, derived_copy, raw_extra, okey, oval))
+            overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, okey, oval))
         if 'gate_deselect_macos' in raw_extra:
             raw_extra['gate_deselect_macos'] = list(
                 _require_str_list(raw_extra['gate_deselect_macos'], 'gate_deselect_macos', nonempty=True)
@@ -847,7 +848,6 @@ def load(
         agent,
         path=Path(path),
         extra=raw_extra,
-        derived=derived_copy,
-        measured=measured,
+        noise_overrides=noise_overrides,
         overridden=frozenset(overridden),
     )

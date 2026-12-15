@@ -17,7 +17,7 @@ test = ["pytest==9.0.3", "jsonschema==4.26.0", "mypy==2.4.1"]
 include = ["adapters*", "benchmarks*", "loop*", "loop_spec*"]
 
 [tool.setuptools.package-data]
-"adapters.review" = ["*.toml"]
+"adapters.review" = ["*.toml", "*.json"]
 "benchmarks.aacr" = ["holdout.txt", "templates/**/*"]
 "benchmarks.daydream" = ["build.json"]
 "benchmarks.pi" = ["*.mjs", "package*.json"]

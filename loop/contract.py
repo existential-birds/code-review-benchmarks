@@ -448,6 +448,8 @@ class NoiseRecord:
     accept_thresholds: Mapping[str, float]
     guard_margins: Mapping[str, float]
     canary_reference: Mapping[str, Any] | None = None
+    cases_sha256: str | None = None
+    spreads: Mapping[str, Mapping[str, Any]] | None = None
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,322 @@
+{
+  "schema_version": "loop.noise-record.v1",
+  "agent": "review",
+  "measured_at": "2026-11-28T00:00:00Z",
+  "corpus_version": "reviewbench-4f04392",
+  "build_id": "ca1b35e18ecab8e6e4e5b6c1dad968c23ceb14af",
+  "cases": [
+    "semitexa_semitexa-core_38-bc76e026",
+    "VeyronSakai_UniCortex_162-e74a1d69",
+    "mareklesko_ProxmoxMCP-Plus_1-b44013c3",
+    "chrisdevchroma_gsd-ng_16-3a6681c0",
+    "dotnet_efcore_38115-009f4190",
+    "laser-base_laser-core_393-345c5421",
+    "taskless_skills_16-d7b6f3f5",
+    "hughdidit_DAISy-Agency_274-1c88a238",
+    "thomHayner_bicycle-repair-stations_6-567f44d4",
+    "Gibbs-Morris_mississippi_471-fdc4ff8d",
+    "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+    "CLJunge_REFW.Umbra_88-600fa7cb",
+    "charmbracelet_catwalk_268-69124a43",
+    "shaypal5_pr-agent-context_75-7c51cc54",
+    "s205109_AHKFlowApp_35-9ec13217",
+    "namehash_ensnode_1938-73085b32",
+    "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+    "everruns_bashkit_1314-9afc1db1",
+    "stuckj_mkvdup_180-4177c9e4",
+    "Waferguard_waferguard-ml_17-62d4f66f",
+    "shartma2_TTP_v2_33-e249f90f",
+    "Imageomics_catalog_75-a8a7cdc7",
+    "agent-sh_agentsys_298-a5224fae",
+    "blamechris_chroxy_2266-7febfc48",
+    "jeduden_mdsmith_112-ac0127ef",
+    "dotnet_sdk_53906-a2a01660",
+    "NIAEFEUP_enei_194-0442935c",
+    "dotnet_sdk_53693-e993b64d",
+    "nipoppy_nipoppy_964-9421a714",
+    "iTwin_presentation_1288-31c0f13a",
+    "capawesome-team_cli_127-5c1cc1c9",
+    "control-theory_gonzo_129-0b9dd56f",
+    "NightHawkATL_ntp-dashboard_96-23782271",
+    "rulecom_rule-io-sdk_40-550f7bc0",
+    "navikt_k9-brukerdialog-prosessering_480-f828e2d8",
+    "scorbo2_ext-sn-statistics_20-12fad831",
+    "konturio_disaster-ninja-fe_1234-2271e590",
+    "gtronset_tablo-legacy-m3u_30-051c9cf3",
+    "playcanvas_editor_1955-f3fdcf8a",
+    "LittleAndi_FileHorizon_19-958f48b3",
+    "melroyanthony_healthstream-rag_34-a1d2b3e0",
+    "basecamp_omarchy_5203-617eca58",
+    "burglekitt_worktree_17-276940da",
+    "SpanPanel_span_207-212c534d",
+    "konturio_disaster-ninja-fe_1208-04c27fe9",
+    "konturio_disaster-ninja-fe_1237-09807d0d",
+    "cybershoe_PingBar_4-e40744b3",
+    "Nixbug_entebus-web-executive_120-630b29d5",
+    "Pushedskydiver_chief-clancy_216-6baec2ab",
+    "EdV4H_usketch_534-719aa834"
+  ],
+  "cases_sha256": "799449a9ec359ba55dacfec9a279c097eb9cd4033c446e5910d8f06dd5db39d6",
+  "comparable_slots": {
+    "reviewer": {
+      "harness": "daydream",
+      "backend": "pi",
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "effort": "default",
+      "system1": "off"
+    },
+    "judge": {
+      "harness": "pi",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "effort": "default"
+    }
+  },
+  "rounds_measured": 5,
+  "primary_metric": "grounded_f1",
+  "sigma": 0.041192679604331296,
+  "recommended_rounds": 5,
+  "accept_z": 2.0,
+  "target_gain": 0.02,
+  "accept_thresholds": {
+    "1": 0.1165104923338698,
+    "2": 0.08238535920866259,
+    "3": 0.06726736411237555,
+    "4": 0.0582552461669349,
+    "5": 0.0521050761901002
+  },
+  "guard_margins": {
+    "grounded_precision": 0.0491416137315116,
+    "augmented_precision": 0.0491416137315116,
+    "wrong_findings_per_case": 0.17401214759988276,
+    "unfinished": 1.2649110640673518
+  },
+  "spreads": {
+    "grounded_precision": {
+      "n": 5,
+      "mean": 0.9007457594226296,
+      "sd": 0.02494252044512676,
+      "sd_upper": 0.0388498568219457
+    },
+    "grounded_recall": {
+      "n": 5,
+      "mean": 0.31194834456784826,
+      "sd": 0.023318592316215997,
+      "sd_upper": 0.03632046628035592
+    },
+    "grounded_f1": {
+      "n": 5,
+      "mean": 0.46297301075064323,
+      "sd": 0.026446667691197228,
+      "sd_upper": 0.041192679604331296
+    },
+    "augmented_precision": {
+      "n": 5,
+      "mean": 0.8984828333479499,
+      "sd": 0.016975882063315757,
+      "sd_upper": 0.026441216678040558
+    },
+    "augmented_recall": {
+      "n": 5,
+      "mean": 0.5188148070671923,
+      "sd": 0.034512539975784164,
+      "sd_upper": 0.053755884036284604
+    },
+    "augmented_f1": {
+      "n": 5,
+      "mean": 0.6574079213009568,
+      "sd": 0.031644230890768184,
+      "sd_upper": 0.04928827630116782
+    },
+    "wrong_findings_per_case": {
+      "n": 5,
+      "mean": 0.46775510204081633,
+      "sd": 0.08832232439341554,
+      "sd_upper": 0.13756868173825798
+    },
+    "unfinished": {
+      "n": 5,
+      "mean": 0.4,
+      "sd": 0.5477225575051661,
+      "sd_upper": 0.8531191939499072
+    }
+  },
+  "canary_reference": {
+    "cases": [
+      "semitexa_semitexa-core_38-bc76e026",
+      "VeyronSakai_UniCortex_162-e74a1d69",
+      "mareklesko_ProxmoxMCP-Plus_1-b44013c3",
+      "chrisdevchroma_gsd-ng_16-3a6681c0",
+      "dotnet_efcore_38115-009f4190",
+      "laser-base_laser-core_393-345c5421",
+      "taskless_skills_16-d7b6f3f5",
+      "hughdidit_DAISy-Agency_274-1c88a238",
+      "thomHayner_bicycle-repair-stations_6-567f44d4",
+      "Gibbs-Morris_mississippi_471-fdc4ff8d"
+    ],
+    "counts": [
+      "matched_count",
+      "matched_tp_count",
+      "unmatched_tp_count",
+      "golden_covered_count"
+    ],
+    "judge": "openai/gpt-6.1-sol",
+    "reference": {
+      "semitexa_semitexa-core_38-bc76e026": {
+        "matched_count": 7.0,
+        "matched_tp_count": 7.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 7.0
+      },
+      "VeyronSakai_UniCortex_162-e74a1d69": {
+        "matched_count": 12.0,
+        "matched_tp_count": 12.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 12.0
+      },
+      "mareklesko_ProxmoxMCP-Plus_1-b44013c3": {
+        "matched_count": 4.0,
+        "matched_tp_count": 4.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 4.0
+      },
+      "chrisdevchroma_gsd-ng_16-3a6681c0": {
+        "matched_count": 28.0,
+        "matched_tp_count": 28.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 28.0
+      },
+      "dotnet_efcore_38115-009f4190": {
+        "matched_count": 4.0,
+        "matched_tp_count": 4.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 4.0
+      },
+      "laser-base_laser-core_393-345c5421": {
+        "matched_count": 8.0,
+        "matched_tp_count": 8.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 8.0
+      },
+      "taskless_skills_16-d7b6f3f5": {
+        "matched_count": 9.0,
+        "matched_tp_count": 9.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 9.0
+      },
+      "hughdidit_DAISy-Agency_274-1c88a238": {
+        "matched_count": 4.0,
+        "matched_tp_count": 4.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 4.0
+      },
+      "thomHayner_bicycle-repair-stations_6-567f44d4": {
+        "matched_count": 11.0,
+        "matched_tp_count": 11.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 11.0
+      },
+      "Gibbs-Morris_mississippi_471-fdc4ff8d": {
+        "matched_count": 16.0,
+        "matched_tp_count": 16.0,
+        "unmatched_tp_count": 0.0,
+        "golden_covered_count": 16.0
+      }
+    },
+    "tolerance": 1.0,
+    "judge_rounds": [
+      {
+        "grounded_precision": 1.0,
+        "grounded_recall": 1.0,
+        "grounded_f1": 1.0,
+        "augmented_precision": 1.0,
+        "augmented_recall": 1.0,
+        "augmented_f1": 1.0,
+        "evaluated": 50,
+        "expected": 50
+      },
+      {
+        "grounded_precision": 1.0,
+        "grounded_recall": 1.0,
+        "grounded_f1": 1.0,
+        "augmented_precision": 1.0,
+        "augmented_recall": 1.0,
+        "augmented_f1": 1.0,
+        "evaluated": 50,
+        "expected": 50
+      },
+      {
+        "grounded_precision": 0.9979035639412998,
+        "grounded_recall": 1.0,
+        "grounded_f1": 0.998950682056663,
+        "augmented_precision": 0.9979035639412998,
+        "augmented_recall": 1.0,
+        "augmented_f1": 0.998950682056663,
+        "evaluated": 50,
+        "expected": 50
+      },
+      {
+        "grounded_precision": 1.0,
+        "grounded_recall": 1.0,
+        "grounded_f1": 1.0,
+        "augmented_precision": 1.0,
+        "augmented_recall": 1.0,
+        "augmented_f1": 1.0,
+        "evaluated": 50,
+        "expected": 50
+      },
+      {
+        "grounded_precision": 1.0,
+        "grounded_recall": 1.0,
+        "grounded_f1": 1.0,
+        "augmented_precision": 1.0,
+        "augmented_recall": 1.0,
+        "augmented_f1": 1.0,
+        "evaluated": 50,
+        "expected": 50
+      }
+    ],
+    "judge_block": {
+      "grounded_precision": {
+        "n": 5,
+        "mean": 0.99958071278826,
+        "sd": 0.000937554707547098,
+        "sd_upper": 0.0014603121697776289
+      },
+      "grounded_recall": {
+        "n": 5,
+        "mean": 1.0,
+        "sd": 0.0,
+        "sd_upper": 0.0
+      },
+      "grounded_f1": {
+        "n": 5,
+        "mean": 0.9997901364113326,
+        "sd": 0.0004692692502623422,
+        "sd_upper": 0.0007309222507702006
+      },
+      "augmented_precision": {
+        "n": 5,
+        "mean": 0.99958071278826,
+        "sd": 0.000937554707547098,
+        "sd_upper": 0.0014603121697776289
+      },
+      "augmented_recall": {
+        "n": 5,
+        "mean": 1.0,
+        "sd": 0.0,
+        "sd_upper": 0.0
+      },
+      "augmented_f1": {
+        "n": 5,
+        "mean": 0.9997901364113326,
+        "sd": 0.0004692692502623422,
+        "sd_upper": 0.0007309222507702006
+      }
+    },
+    "cases_scored_differently": [
+      "konturio_disaster-ninja-fe_1234-2271e590"
+    ]
+  }
+}

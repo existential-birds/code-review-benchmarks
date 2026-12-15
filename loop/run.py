@@ -36,6 +36,7 @@ from loop import (
     guard,
     iterate as iteration,
     ledger,
+    noise,
     paths as loop_paths,
     proposers,
     rounds,
@@ -404,20 +405,28 @@ def now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _derived(loaded: settings.Settings) -> None:
-    """Verify noise settings (``[derived]`` or ``noise_record_path``) before starting or resuming."""
-    if loaded._derived or loaded._measured:
-        for name in settings.DERIVED:
-            loaded[name]
-        loaded.check_measured()
-    noise_record = decide._load_noise_record(loaded)
-    planned = decide._resolve_planned_rounds(loaded, None, noise_record)
-    sigma = decide._resolve_sigma(loaded, noise_record)
-    if planned < 1 or sigma <= 0:
-        raise LookupError('Noise measurement parameters (sigma, rounds) must be positive')
-    for g in loaded.guards:
-        if g.margin_kind == 'noise_derived':
-            decide._resolve_noise_margin(g, loaded, None, noise_record)
+def _derived(loaded: settings.Settings, *, root: Path | None = None) -> tuple[Path, dict[str, Any]]:
+    """Verify the agent's noise record before starting or resuming."""
+    return noise.verify_record(loaded, root=root)
+
+
+def _verify_noise(
+    loaded: settings.Settings,
+    *,
+    folder: Path,
+    root: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Verify noise record against configured slots, corpus version, and climb cases; record refusal on failure."""
+    try:
+        return _derived(loaded, root=root)
+    except LookupError as error:
+        ledger.append(
+            folder,
+            'refusal',
+            {'gate': 'noise', 'reason': str(error)},
+            agent=loaded.name,
+        )
+        raise
 
 
 def effective(loaded: settings.Settings) -> dict[str, Any]:
@@ -784,7 +793,8 @@ def due(entries: Sequence[Mapping[str, Any]], loaded: settings.Settings, at: dat
     spent = sum(spend(entry.get('cost', {})) for entry in iterations)
     if spent >= loaded['run_max_cost_usd_equiv']:
         return 'budget', f'{spent:.2f} USD-equivalent spent, run_max_cost_usd_equiv'
-    hours = (at - datetime.fromisoformat(entries[0]['time'])).total_seconds() / 3600
+    start_env = next(e for e in entries if e['kind'] == 'run-start')
+    hours = (at - datetime.fromisoformat(start_env['time'])).total_seconds() / 3600
     if hours >= loaded['run_max_wall_hours']:
         return 'budget', f'{hours:.2f} hours since the run started, run_max_wall_hours'
     return None
@@ -833,7 +843,8 @@ def drive(
 
     while True:
         entries = ledger.read(folder)
-        start_body = ledger._body(entries[0])
+        start_env = next(e for e in entries if e['kind'] == 'run-start')
+        start_body = ledger._body(start_env)
         iterations = [ledger._body(entry) for entry in entries if entry['kind'] == 'iteration']
         confirmed = {ledger._body(entry)['iteration'] for entry in entries if entry['kind'] == 'confirmation'}
         if (
@@ -863,7 +874,7 @@ def drive(
             if result['verdict'] == 'drifted':
                 raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
 
-        run_started_at = datetime.fromisoformat(entries[0]['time'])
+        run_started_at = datetime.fromisoformat(start_env['time'])
         prior_cost = sum(spend(item.get('cost', {})) for item in iterations)
         raw_entry = _call_iterate(
             run,
@@ -923,7 +934,7 @@ def report(
     primary_metric_label: str | None = None,
 ) -> str:
     """The run in a few lines: each iteration's verdict, the best gain on dev, the spend and the stop."""
-    start_env = entries[0]
+    start_env = next(e for e in entries if e['kind'] == 'run-start')
     start = ledger._body(start_env)
     run_name = start_env.get('run') or start.get('run') or ''
     base_commit = start.get('baseline_commit') or (
@@ -991,18 +1002,20 @@ def start(
     token_explicit = _EXPLICIT_ADAPTER.set(adapter is not None and adapter_spec is None)
     token_root = _ACTIVE_ROOT.set(active_root)
     try:
-        _derived(loaded)
-        sig_p = inspect.signature(prereqs)
-        prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
         commit = repository()
         paths = loop_paths.agent_paths(active_root, loaded.name)
         folder = paths.run_dir(run)
         patterns = _limit_patterns(loaded, active)
         with lock(run, loaded.name):
-            if (folder / 'ledger.jsonl').exists():
+            if (folder / 'ledger.jsonl').exists() and any(
+                e['kind'] == 'run-start' for e in ledger.read(folder)
+            ):
                 raise ValueError(
                     f'{run} has a ledger already; continue it with --resume {run}, or choose a new name'
                 )
+            noise_path, _ = _verify_noise(loaded, folder=folder, root=active_root)
+            sig_p = inspect.signature(prereqs)
+            prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
             prune(run, loaded, expired=True)
             try:
                 result = _canary(
@@ -1047,6 +1060,7 @@ def start(
                     baseline={'commit': base_commit, 'build_id': base_build.build_id},
                     baseline_commit=base_commit,
                     baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
+                    noise_record_sha256=hashlib.sha256(noise_path.read_bytes()).hexdigest(),
                     agent_payload=agent_payload,
                 ),
                 agent=loaded.name,
@@ -1076,16 +1090,19 @@ def resume(
     try:
         paths = loop_paths.agent_paths(active_root, loaded.name)
         folder = paths.run_dir(run)
-        start_body = ledger._body(entries[0])
+        start_entry = next((e for e in entries if e['kind'] == 'run-start'), None)
+        if start_entry is None:
+            raise ValueError(f'No run-start entry in ledger for {run}; start a run before resuming')
+        start_body = ledger._body(start_entry)
         configured = loaded.comparable_slots()
         recorded = start_body.get('comparable_slots') if 'comparable_slots' in start_body else start_body.get('slots')
         if recorded is not None and slots.recorded_slots(recorded) != configured:
             raise ValueError(f'The run started under the slots {recorded}, not the configured {configured}')
-        _derived(loaded)
-        sig_p = inspect.signature(prereqs)
-        prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
         commit = repository()
         with lock(run, loaded.name):
+            _verify_noise(loaded, folder=folder, root=active_root)
+            sig_p = inspect.signature(prereqs)
+            prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
             if commit != start_body['suite_commit']:
                 print(
                     f'The suite is at {commit}, not the {start_body["suite_commit"]} the run started at',
@@ -1159,7 +1176,10 @@ def main(
             base_loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
             folder = loop_paths.agent_paths(active_root, base_loaded.name).run_dir(arguments.resume)
             entries = ledger.read_for_resume(folder, agent=base_loaded.name)
-            recorded_settings = dict(ledger._body(entries[0])['settings'])
+            start_entry = next((e for e in entries if e['kind'] == 'run-start'), None)
+            if start_entry is None:
+                raise ValueError(f'No run-start entry in ledger for {arguments.resume}; start a run before resuming')
+            recorded_settings = dict(ledger._body(start_entry)['settings'])
             recorded_settings.pop('climb_set_size', None)
             recorded_settings.pop('check_set_size', None)
             combined = recorded_settings | overrides

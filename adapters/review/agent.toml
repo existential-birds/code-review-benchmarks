@@ -3,7 +3,7 @@
 
 name = "review"
 records_dataset = "existentialbirds/loop-runs-review"
-noise_record_path = "loop/noise.json"
+noise_record_path = "adapters/review/noise.json"
 judge_slot = "judge"
 # A winner opens a draft pull request for human review; nothing merges without a person.
 auto_open_pr = true
@@ -300,21 +300,3 @@ max_diff_lines = 500
 # Daydream's gate budget is 2 minutes on a cloud container; 300 seconds leaves headroom for a slower machine.
 gate_timeout_seconds = 300
 smoke_case = "semitexa_semitexa-core_38-bc76e026"
-
-# Derived by the noise measurement of #82 (docs/loop-noise.md, loop/noise.json).
-# Stays here until #779 reads acceptance values directly from the noise record.
-[derived]
-sigma = 0.041192679604331296
-rounds = 5
-precision_margin = 0.0491416137315116
-wrong_findings_margin = 0.17401214759988276
-incomplete_margin = 1.2649110640673518
-judge = "openai/gpt-6.1-sol"
-
-[derived.reviewer]
-harness = "daydream"
-backend = "pi"
-provider = "openrouter"
-model = "deepseek/deepseek-v4.1-flash-1017"
-effort = "default"
-system1 = "off"

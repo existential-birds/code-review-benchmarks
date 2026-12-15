@@ -19,7 +19,7 @@ import pytest
 
 from adapters.review import ReviewAdapter, rounds as review_rounds
 from benchmarks.daydream import build
-from loop import confirm as confirmation, land as landing, ledger, rounds, run as looprun, settings, slots
+from loop import confirm as confirmation, land as landing, ledger, noise, rounds, run as looprun, settings
 from test_loop_rounds import counts, write_job
 
 PIN = build.BUILD['source_commit']
@@ -35,20 +35,46 @@ class Killed(BaseException):
     """The process dying without recording anything."""
 
 
-# The [derived] values are taken as measured under the configured reviewer and judge slots.
-MEASURED = (f"judge = \"{slots.judge_name(settings.load()['judge'])}\"\n[derived.reviewer]\n"
-            + ''.join(f'{key} = "{value}"\n' for key, value in settings.load()['reviewer'].items()))
+def _write_noise_record(path: Path, loaded: settings.Settings, *, cases: list[str] | None = None) -> Path:
+    climb = list(loaded.splits.climb_cases if cases is None else cases)
+    record = {
+        'schema_version': 'loop.noise-record.v1',
+        'agent': loaded.name,
+        'measured_at': '2026-12-14T12:00:00Z',
+        'corpus_version': loaded.splits.corpus_version,
+        'build_id': PIN,
+        'cases': climb,
+        'cases_sha256': noise.cases_sha256(climb),
+        'comparable_slots': loaded.comparable_slots(),
+        'rounds_measured': 2,
+        'primary_metric': loaded.primary_metric.name,
+        'sigma': DERIVED['sigma'],
+        'recommended_rounds': DERIVED['rounds'],
+        'accept_z': loaded.splits.accept_z,
+        'target_gain': loaded.primary_metric.target_gain,
+        'accept_thresholds': {'1': 0.02 * 2 * (2 ** 0.5), '2': 0.04},
+        'guard_margins': {
+            'grounded_precision': DERIVED['precision_margin'],
+            'augmented_precision': DERIVED['precision_margin'],
+            'wrong_findings_per_case': DERIVED['wrong_findings_margin'],
+            'unfinished': DERIVED['incomplete_margin'],
+        },
+        'canary_reference': None,
+    }
+    path.write_text(json.dumps(record), encoding='utf-8')
+    return path
 
 
 @pytest.fixture
 def loop(tmp_path, monkeypatch):
-    """A repository root with the derived settings set, and stand-ins that follow plans."""
+    """A repository root with the noise record set, and stand-ins that follow plans."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(looprun, 'ROOT', tmp_path)
     monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'loop.lock')
+    base_loaded = settings.load()
+    _write_noise_record(tmp_path / 'noise.json', base_loaded)
     derived = tmp_path / 'settings.toml'
-    derived.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n'
-                       + ''.join(f'{key} = {value}\n' for key, value in DERIVED.items()) + MEASURED)
+    derived.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'noise.json'))
     monkeypatch.setattr(settings, 'load', partial(settings.load, derived))
     done = SimpleNamespace(iterations=[], confirms=[], canaries=[], canary_names=[], sleeps=[], prereqs=0,
                            confirmed=[], landed=[], root=tmp_path, clock=None,
@@ -415,13 +441,17 @@ def test_what_keeps_a_run_from_starting_or_resuming(loop, monkeypatch, capsys):
     monkeypatch.setattr(looprun, 'repository', dirty)
     assert loop.run('--run', 'run-b') == 2
     assert 'Commit or remove these changes first' in capsys.readouterr().err
-    # Without the noise measurement's derived settings, no run starts.
+    monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
+    # Without a noise record, no run starts, and a refusal entry is recorded.
     unmeasured = loop.root / 'unmeasured.toml'
-    unmeasured.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n')
+    unmeasured.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'missing-noise.json'))
     monkeypatch.setattr(settings, 'load', partial(settings.load.func, unmeasured))
     assert loop.run('--run', 'run-b') == 2
-    assert 'unset until the noise measurement derives it' in capsys.readouterr().err
-    assert not (loop.root / 'loop-runs/run-b').exists()
+    assert 'Missing noise record' in capsys.readouterr().err
+    refusals = ledger.read(loop.root / 'loop-runs/run-b')
+    assert [e['kind'] for e in refusals] == ['refusal']
+    assert ledger._body(refusals[0])['gate'] == 'noise'
+    assert 'Missing noise record' in ledger._body(refusals[0])['reason']
 
 
 def test_settings_on_the_command_line_are_typed_as_toml():
@@ -512,6 +542,7 @@ def summaries(loop, monkeypatch):
     monkeypatch.setattr(looprun, 'baseline', loop.real['baseline'])
     measured = []
     base_load = settings.load
+    _write_noise_record(loop.root / 'noise.json', base_load(), cases=['case-a', 'case-b'])
     monkeypatch.setattr(
         settings,
         'load',
@@ -611,8 +642,8 @@ def test_set_concurrency_and_trial_retries_reach_the_round_runner_and_agent_flag
     monkeypatch.setattr(looprun, 'ROOT', tmp_path)
     monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'loop.lock')
     custom = tmp_path / 'custom-agent.toml'
-    custom.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n'
-                      + ''.join(f'{k} = {v}\n' for k, v in DERIVED.items()) + MEASURED)
+    custom.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'custom-noise.json'))
+    _write_noise_record(tmp_path / 'custom-noise.json', settings.load(custom), cases=['case-a'])
     seen_commands = []
     monkeypatch.setattr(looprun, 'prereqs', lambda loaded: None)
     monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
