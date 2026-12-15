@@ -1,0 +1,186 @@
+{
+  "schema_version": "toy.holdout.v1",
+  "corpus_version": "toy-dates-v1",
+  "cases": [
+    {
+      "case_id": "toy-holdout-01",
+      "input": "2 Mar 2012 (approx)",
+      "expected": "2012-03-02",
+      "format_kind": "parenthetical_note"
+    },
+    {
+      "case_id": "toy-holdout-02",
+      "input": "February 24, 2005",
+      "expected": "2005-02-24",
+      "format_kind": "month_day_year"
+    },
+    {
+      "case_id": "toy-holdout-03",
+      "input": "28th June, 2007",
+      "expected": "2007-06-28",
+      "format_kind": "ordinal_dmy"
+    },
+    {
+      "case_id": "toy-holdout-04",
+      "input": "2013.06.06",
+      "expected": "2013-06-06",
+      "format_kind": "dot_ymd"
+    },
+    {
+      "case_id": "toy-holdout-05",
+      "input": "13 Feb 2011 (confirmed)",
+      "expected": "2011-02-13",
+      "format_kind": "parenthetical_note"
+    },
+    {
+      "case_id": "toy-holdout-06",
+      "input": "28-Apr-2021",
+      "expected": "2021-04-28",
+      "format_kind": "abbr_dash"
+    },
+    {
+      "case_id": "toy-holdout-07",
+      "input": "20220512",
+      "expected": "2022-05-12",
+      "format_kind": "compact_ymd"
+    },
+    {
+      "case_id": "toy-holdout-08",
+      "input": "25-Dec-2007",
+      "expected": "2007-12-25",
+      "format_kind": "abbr_dash"
+    },
+    {
+      "case_id": "toy-holdout-09",
+      "input": "2024/8/30",
+      "expected": "2024-08-30",
+      "format_kind": "slash_ymd"
+    },
+    {
+      "case_id": "toy-holdout-10",
+      "input": "Wed, Jan 31 2007",
+      "expected": "2007-01-31",
+      "format_kind": "weekday_prefix"
+    },
+    {
+      "case_id": "toy-holdout-11",
+      "input": "2015.11.06",
+      "expected": "2015-11-06",
+      "format_kind": "dot_ymd"
+    },
+    {
+      "case_id": "toy-holdout-12",
+      "input": "August 28, 2019",
+      "expected": "2019-08-28",
+      "format_kind": "month_day_year"
+    },
+    {
+      "case_id": "toy-holdout-13",
+      "input": "2013-10-20",
+      "expected": "2013-10-20",
+      "format_kind": "iso_clean"
+    },
+    {
+      "case_id": "toy-holdout-14",
+      "input": "2016/1/28",
+      "expected": "2016-01-28",
+      "format_kind": "slash_ymd"
+    },
+    {
+      "case_id": "toy-holdout-15",
+      "input": "2 Jun 2008 (confirmed)",
+      "expected": "2008-06-02",
+      "format_kind": "parenthetical_note"
+    },
+    {
+      "case_id": "toy-holdout-16",
+      "input": "2016-12-16",
+      "expected": "2016-12-16",
+      "format_kind": "iso_clean"
+    },
+    {
+      "case_id": "toy-holdout-17",
+      "input": "16th June, 2010",
+      "expected": "2010-06-16",
+      "format_kind": "ordinal_dmy"
+    },
+    {
+      "case_id": "toy-holdout-18",
+      "input": "20090706",
+      "expected": "2009-07-06",
+      "format_kind": "compact_ymd"
+    },
+    {
+      "case_id": "toy-holdout-19",
+      "input": "06-Dec-2024",
+      "expected": "2024-12-06",
+      "format_kind": "abbr_dash"
+    },
+    {
+      "case_id": "toy-holdout-20",
+      "input": "Fri, Jul 22 2011",
+      "expected": "2011-07-22",
+      "format_kind": "weekday_prefix"
+    },
+    {
+      "case_id": "toy-holdout-21",
+      "input": "2024-01-30",
+      "expected": "2024-01-30",
+      "format_kind": "iso_clean"
+    },
+    {
+      "case_id": "toy-holdout-22",
+      "input": "25th April, 2018",
+      "expected": "2018-04-25",
+      "format_kind": "ordinal_dmy"
+    },
+    {
+      "case_id": "toy-holdout-23",
+      "input": "2018.05.31",
+      "expected": "2018-05-31",
+      "format_kind": "dot_ymd"
+    },
+    {
+      "case_id": "toy-holdout-24",
+      "input": "15 May 2011",
+      "expected": "2011-05-15",
+      "format_kind": "dmy_full"
+    },
+    {
+      "case_id": "toy-holdout-25",
+      "input": "2011/5/7",
+      "expected": "2011-05-07",
+      "format_kind": "slash_ymd"
+    },
+    {
+      "case_id": "toy-holdout-26",
+      "input": "30 September 2015",
+      "expected": "2015-09-30",
+      "format_kind": "dmy_full"
+    },
+    {
+      "case_id": "toy-holdout-27",
+      "input": "20130209",
+      "expected": "2013-02-09",
+      "format_kind": "compact_ymd"
+    },
+    {
+      "case_id": "toy-holdout-28",
+      "input": "Wed, Sep 20 2023",
+      "expected": "2023-09-20",
+      "format_kind": "weekday_prefix"
+    },
+    {
+      "case_id": "toy-holdout-29",
+      "input": "26 December 2019",
+      "expected": "2019-12-26",
+      "format_kind": "dmy_full"
+    },
+    {
+      "case_id": "toy-holdout-30",
+      "input": "October 13, 2011",
+      "expected": "2011-10-13",
+      "format_kind": "month_day_year"
+    }
+  ]
+}
