@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import re
 import statistics
 import subprocess
 import tarfile
@@ -50,10 +51,10 @@ def _candidate_git_repos(agent_settings: contract.AgentSettings) -> list[Path]:
     cwd = Path.cwd()
     repo_root = Path(__file__).resolve().parents[2]
     candidates = [
-        loop_paths.clone_dir(cwd, agent_settings),
         cwd,
-        loop_paths.clone_dir(repo_root, agent_settings),
+        loop_paths.clone_dir(cwd, agent_settings),
         repo_root,
+        loop_paths.clone_dir(repo_root, agent_settings),
     ]
     unique: list[Path] = []
     seen: set[Path] = set()
@@ -65,8 +66,14 @@ def _candidate_git_repos(agent_settings: contract.AgentSettings) -> list[Path]:
     return unique
 
 
+_SHA_RE = re.compile(r'[0-9a-f]{7,64}')
+
+
 def _resolve_commit_ref(repo: Path, ref: str) -> str | None:
-    probes = [f'{ref}^{{commit}}', f'refs/remotes/origin/{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}']
+    if _SHA_RE.fullmatch(ref) or ref == 'HEAD' or ref.startswith(('refs/', 'origin/')):
+        probes = (f'{ref}^{{commit}}', f'refs/remotes/origin/{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}')
+    else:
+        probes = (f'refs/remotes/origin/{ref}^{{commit}}', f'{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}')
     for probe in probes:
         try:
             return guard.git(repo, 'rev-parse', '--verify', '--end-of-options', probe).strip()

@@ -426,6 +426,36 @@ def prepare_repository(
             raise ValueError(f'Invalid harness.location for in_repo_dir: {harness.location!r}')
         source_url = url or _discover_repo_root(loaded.path.parent, root)
         cache_name = loaded.name if loaded.name == 'review' else f'{loaded.name}/repo'
+        if (
+            url is None
+            and target_rev != 'HEAD'
+            and not target_rev.startswith(('refs/', 'origin/'))
+            and not re.fullmatch(r'[0-9a-f]{7,64}', target_rev)
+        ):
+            remote_ref = f'refs/remotes/origin/{target_rev}'
+            try:
+                resolved_sha = guard.git(
+                    Path(source_url),
+                    'rev-parse',
+                    '--verify',
+                    '--end-of-options',
+                    f'{remote_ref}^{{commit}}',
+                ).strip()
+            except RuntimeError:
+                resolved_sha = None
+            if resolved_sha:
+                repo_cache = root / '.cache/loop' / cache_name
+                if not (repo_cache / '.git').exists():
+                    repo_cache.parent.mkdir(parents=True, exist_ok=True)
+                    guard.git(repo_cache.parent, 'clone', '--quiet', '--no-checkout', source_url, str(repo_cache))
+                guard.git(
+                    repo_cache,
+                    'fetch',
+                    '--quiet',
+                    source_url,
+                    f'+{remote_ref}:refs/loop-baselines/{target_rev}',
+                )
+                target_rev = resolved_sha
         repository, base = clone(root, source_url, target_rev, cache_name=cache_name)
         if not guard.git(repository, 'ls-tree', '-d', '--name-only', base, '--', subdir).strip():
             raise ValueError(f'Harness directory {subdir!r} not found at commit {base}')

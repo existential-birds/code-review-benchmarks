@@ -424,10 +424,15 @@ def replay(
         )
 
     noise_path = _verify_noise_hash(start_body, run_dir, loaded, root)
+    noise_override = {'noise_record_path': str(noise_path.resolve())} if noise_path is not None and noise_path.is_file() else {}
     start_settings_raw = dict(start_body.get('settings') or {})
     resumes = _load_resumes(run_dir)
 
-    start_settings = settings.apply_recorded(loaded, start_settings_raw, drop_legacy_v1=is_v1)
+    start_settings = settings.apply_recorded(
+        loaded,
+        {**start_settings_raw, **noise_override},
+        drop_legacy_v1=is_v1,
+    )
     baseline_summary_sha = str(start_body['baseline_summary_sha256'])
     baseline_summary_raw: str | None = None
     for entry in entries:
@@ -485,7 +490,11 @@ def replay(
             verified_patches.append(str(patch_path))
 
         active_flat = _effective_settings_for_time(start_settings_raw, resumes, str(entry['time']))
-        iter_settings = settings.apply_recorded(loaded, active_flat, drop_legacy_v1=is_v1)
+        iter_settings = settings.apply_recorded(
+            loaded,
+            {**active_flat, **noise_override},
+            drop_legacy_v1=is_v1,
+        )
 
         scores = body.get('scores')
         if not scores:

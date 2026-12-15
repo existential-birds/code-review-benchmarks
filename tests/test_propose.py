@@ -853,6 +853,64 @@ gate_timeout_seconds = 30
     assert git(Path(result['worktree']), 'show', '--name-status', '--format=', 'HEAD') == 'M\tadapters/toy/harness/agent.py'
 
 
+def test_in_repo_dir_worktree_resolves_origin_branch_over_stale_local_main(tmp_path, git):
+    origin = tmp_path / 'origin.git'
+    primary = tmp_path / 'primary'
+    wt = tmp_path / 'wt'
+    other = tmp_path / 'other'
+
+    git(tmp_path, 'init', '-q', '--bare', '-b', 'main', str(origin))
+    git(tmp_path, 'clone', '-q', str(origin), str(primary))
+    c1 = commit(git, primary, {'adapters/toy/harness/agent.py': 'STEPS = 1\n'})
+    git(primary, 'push', '-q', 'origin', 'main')
+
+    git(primary, 'worktree', 'add', '-q', '-b', 'feature', str(wt), 'main')
+
+    git(tmp_path, 'clone', '-q', str(origin), str(other))
+    c2 = commit(git, other, {'adapters/toy/harness/agent.py': 'STEPS = 2\n'})
+    git(other, 'push', '-q', 'origin', 'main')
+    git(wt, 'fetch', '-q', 'origin')
+
+    assert git(wt, 'rev-parse', 'refs/heads/main') == c1
+    assert git(wt, 'rev-parse', 'refs/remotes/origin/main') == c2
+
+    agent_toml = wt / 'adapters/toy/agent.toml'
+    agent_toml.parent.mkdir(parents=True, exist_ok=True)
+    agent_toml.write_text(
+        (ROOT / 'adapters/toy/agent.toml').read_text(encoding='utf-8'),
+        encoding='utf-8',
+    )
+    loaded = settings.load(agent_toml)
+    suite_root = tmp_path / 'suite'
+
+    repo_cache, base, subdir = propose.prepare_repository(loaded, None, suite_root)
+    assert base == c2
+    assert subdir == 'adapters/toy/harness'
+    assert repo_cache == suite_root / '.cache/loop/toy/repo'
+
+    # Even with an existing cache clone, advancing origin/main in the worktree resolves the new commit.
+    c3 = commit(git, other, {'adapters/toy/harness/agent.py': 'STEPS = 3\n'})
+    git(other, 'push', '-q', 'origin', 'main')
+    git(wt, 'fetch', '-q', 'origin')
+
+    _, base_next, _ = propose.prepare_repository(loaded, None, suite_root)
+    assert base_next == c3
+
+    # Local repositories without an origin remote still resolve local main.
+    local_only = tmp_path / 'local-only'
+    local_only.mkdir()
+    git(local_only, 'init', '-q', '-b', 'main')
+    local_base = commit(git, local_only, {'adapters/toy/harness/agent.py': 'STEPS = 1\n'})
+    local_toml = local_only / 'adapters/toy/agent.toml'
+    local_toml.parent.mkdir(parents=True, exist_ok=True)
+    local_toml.write_text(
+        (ROOT / 'adapters/toy/agent.toml').read_text(encoding='utf-8'),
+        encoding='utf-8',
+    )
+    _, fallback_base, _ = propose.prepare_repository(settings.load(local_toml), None, tmp_path / 'suite-local')
+    assert fallback_base == local_base
+
+
 def test_a_failure_to_start_the_proposer_leaves_no_worktree_or_branch_behind(
     tmp_path, remote, pack, monkeypatch, capsys, git
 ):

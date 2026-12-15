@@ -68,8 +68,15 @@ def _discover_git_repo(root_hint: Path) -> Path:
     raise RuntimeError(f'Unable to locate git repository from {Path.cwd()} or {root_hint}')
 
 
+_SHA_RE = re.compile(r'[0-9a-f]{7,64}')
+
+
 def _resolve_git_commit(repo: Path, ref: str) -> str:
-    for probe in (f'{ref}^{{commit}}', f'refs/remotes/origin/{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}'):
+    if _SHA_RE.fullmatch(ref) or ref == 'HEAD' or ref.startswith(('refs/', 'origin/')):
+        probes = (f'{ref}^{{commit}}', f'refs/remotes/origin/{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}')
+    else:
+        probes = (f'refs/remotes/origin/{ref}^{{commit}}', f'{ref}^{{commit}}', f'refs/tags/{ref}^{{commit}}')
+    for probe in probes:
         try:
             return guard.git(repo, 'rev-parse', '--verify', '--end-of-options', probe).strip()
         except RuntimeError:

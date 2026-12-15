@@ -452,3 +452,174 @@ def test_schema2_replay_via_generic_adapter_with_resumes_and_tamper_checks(
     bad_err = capsys.readouterr().err
     assert bad_code != 0
     assert 'Recomputed summary disagrees' in bad_err
+
+
+def test_replay_uses_run_dir_noise_json_when_recorded_noise_record_path_is_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_sockets(monkeypatch)
+    plugin_dir = tmp_path / 'plugins'
+    adapter_spec = _write_generic_plugin(plugin_dir)
+    monkeypatch.syspath_prepend(str(plugin_dir))
+
+    base_commit = '0' * 40
+    toml_path, noise_path = _write_generic_toml(tmp_path, base_commit=base_commit)
+    loaded = settings.load(toml_path)
+    adapter = loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
+
+    runs_dir = tmp_path / 'runs'
+    run_name = 'toy-pulled-noise'
+    run_dir = runs_dir / run_name
+    run_dir.mkdir(parents=True)
+    artifacts = run_dir / 'artifacts'
+
+    # Capture effective settings while the original noise file exists, then move it into run_dir.
+    missing_cache_noise = '.cache/loop/toy-replay/noise-live.json'
+    effective = loaded.effective()
+    effective['noise_record_path'] = missing_cache_noise
+
+    pulled_noise = run_dir / 'noise.json'
+    pulled_noise.write_text(noise_path.read_text(encoding='utf-8'), encoding='utf-8')
+    noise_sha = hashlib.sha256(pulled_noise.read_bytes()).hexdigest()
+    noise_path.unlink()
+
+    base_climb_path, base_climb_sha = _write_records_and_summary(
+        adapter, loaded, artifacts / 'base-climb',
+        run_id=run_name, iteration=0, build_id=base_commit, split='climb',
+        cases=['c1', 'c2'], rounds_scores=[(0.50, 1.0, 10.0), (0.50, 1.0, 10.0)],
+    )
+    cand_climb_path, cand_climb_sha = _write_records_and_summary(
+        adapter, loaded, artifacts / 'it1-climb',
+        run_id=run_name, iteration=1, build_id='1' * 40, split='climb',
+        cases=['c1', 'c2'], rounds_scores=[(0.40, 1.0, 10.0)],
+    )
+    it1_dec = decide.decide(
+        json.loads(base_climb_path.read_text()),
+        json.loads(cand_climb_path.read_text()),
+        'climb',
+        settings.apply_recorded(loaded, {'noise_record_path': str(pulled_noise)}),
+        primary_metric_label='pass rate',
+    )
+    assert it1_dec['verdict'] == 'reject'
+
+    ledger.append(
+        run_name,
+        'run-start',
+        {
+            'settings': effective,
+            'comparable_slots': loaded.comparable_slots(),
+            'suite_commit': 's' * 40,
+            'baseline': {'commit': base_commit, 'build_id': base_commit},
+            'baseline_commit': base_commit,
+            'baseline_summary_sha256': base_climb_sha,
+            'noise_record_sha256': noise_sha,
+        },
+        runs_dir=runs_dir,
+        agent='toy-replay',
+    )
+    ledger.append(
+        run_name,
+        'iteration',
+        {
+            'iteration': 1,
+            'verdict': {'verdict': 'rejected', 'reasons': list(it1_dec['reasons'])},
+            'candidate': {'commit': '1' * 40, 'patch_id': 'a' * 40},
+            'scores': {
+                'climb': {
+                    **it1_dec,
+                    'summary': str(cand_climb_path.relative_to(run_dir)),
+                    'summary_sha256': cand_climb_sha,
+                    'baseline_summary': str(base_climb_path.relative_to(run_dir)),
+                    'baseline_summary_sha256': base_climb_sha,
+                },
+            },
+        },
+        patch='diff --git a/h.py b/h.py\n',
+        runs_dir=runs_dir,
+        agent='toy-replay',
+    )
+
+    clean_toml = tmp_path / 'clean-toy.toml'
+    clean_toml.write_text(
+        toml_path.read_text(encoding='utf-8').replace(str(noise_path), missing_cache_noise),
+        encoding='utf-8',
+    )
+
+    code = loop_cli.main(
+        [
+            'replay',
+            '--agent',
+            str(clean_toml),
+            '--adapter',
+            adapter_spec,
+            '--runs-dir',
+            str(runs_dir),
+            run_name,
+        ]
+    )
+    captured = capsys.readouterr()
+    assert code == 0, captured.err
+    report = json.loads(captured.out)
+    assert report['ok'] is True
+    assert report['noise_record'] == str(pulled_noise)
+    assert [it['verdict'] for it in report['iterations']] == ['rejected']
+
+    # Verify recorded run-start noise overrides (e.g. tampered sigma) still take precedence over noise.json.
+    entries = ledger.read(run_dir)
+    ledger._body(entries[0])['settings']['sigma'] = 0.25
+    prev: str | None = None
+    rechained: list[bytes] = []
+    for entry in entries:
+        item = dict(entry)
+        item['prev_sha256'] = prev
+        encoded = json.dumps(item, allow_nan=False).encode('utf-8')
+        prev = hashlib.sha256(encoded).hexdigest()
+        rechained.append(encoded)
+    (run_dir / 'ledger.jsonl').write_bytes(b'\n'.join(rechained) + b'\n')
+
+    tamper_code = loop_cli.main(
+        [
+            'replay',
+            '--agent',
+            str(clean_toml),
+            '--adapter',
+            adapter_spec,
+            '--runs-dir',
+            str(runs_dir),
+            run_name,
+        ]
+    )
+    tamper_err = capsys.readouterr().err
+    assert tamper_code != 0
+    assert 'reasons mismatch' in tamper_err or 'needed_gain' in tamper_err
+
+    # Even without cached sigma/rounds in run-start settings, replay resolves run_dir/noise.json.
+    stripped_entries = ledger.read(run_dir)
+    ledger._body(stripped_entries[0])['settings'] = {'noise_record_path': missing_cache_noise}
+    prev = None
+    rechained_stripped: list[bytes] = []
+    for entry in stripped_entries:
+        item = dict(entry)
+        item['prev_sha256'] = prev
+        encoded = json.dumps(item, allow_nan=False).encode('utf-8')
+        prev = hashlib.sha256(encoded).hexdigest()
+        rechained_stripped.append(encoded)
+    (run_dir / 'ledger.jsonl').write_bytes(b'\n'.join(rechained_stripped) + b'\n')
+
+    stripped_code = loop_cli.main(
+        [
+            'replay',
+            '--agent',
+            str(clean_toml),
+            '--adapter',
+            adapter_spec,
+            '--runs-dir',
+            str(runs_dir),
+            run_name,
+        ]
+    )
+    stripped_cap = capsys.readouterr()
+    assert stripped_code == 0, stripped_cap.err
+    assert json.loads(stripped_cap.out)['noise_record'] == str(pulled_noise)
