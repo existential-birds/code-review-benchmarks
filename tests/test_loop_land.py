@@ -1017,3 +1017,233 @@ def test_forced_run_winner_body_starts_with_audit_line_review(daydream):
     rev_res = land.land('run-rev-forced', 1, loaded=LOADED, dry_run=True, root=daydream.root)
     assert Path(rev_res['body']).read_text(encoding='utf-8').splitlines()[0] == expected_first_line
 
+
+class _CustomDryRunAdapter(_RecordingInRepoAdapter):
+    """Top-level adapter outside ``adapters.<slug>`` for testing ``--adapter`` in dry-run output."""
+
+
+def test_legacy_merged_without_agent_or_adapter_passes_default_review_repo(daydream, monkeypatch):
+    review_url = 'https://github.com/existential-birds/daydream/pull/2001'
+    ledger.append(
+        daydream.folder,
+        'landing',
+        dict(iteration=2, url=review_url, branch='loop/x', commit=daydream.scored),
+    )
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_pr_state(pr: str, *, repo: str | None = None):
+        calls.append((pr, repo))
+        return dict(url=review_url, state='MERGED', merge_commit='m' * 40)
+
+    monkeypatch.setattr(land, 'pr_state', fake_pr_state)
+    assert land.main(['--merged', '2001']) == 0
+    assert calls == [('2001', 'existential-birds/daydream')]
+    assert ledger.read(daydream.folder)[-1]['kind'] == 'merge'
+
+    # Full PR URL without --agent resolves owner/repo from the URL and finds non-review agent ledgers.
+    other_url = 'https://github.com/example/other-repo/pull/77'
+    other_folder = loop_paths.agent_paths(daydream.root, 'other-agent').run_dir('run-other')
+    ledger.append(
+        other_folder,
+        'run-start',
+        {
+            'settings': LOADED.effective(),
+            'comparable_slots': LOADED.comparable_slots(),
+            'suite_commit': 's' * 40,
+            'baseline': {'commit': daydream.base, 'build_id': daydream.base},
+            'baseline_commit': daydream.base,
+            'baseline_summary_sha256': '0' * 64,
+        },
+        agent='other-agent',
+    )
+    ledger.append(
+        other_folder,
+        'iteration',
+        {'iteration': 1, 'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']}},
+        agent='other-agent',
+    )
+    ledger.append(other_folder, 'confirmation', {'iteration': 1, 'verdict': 'confirmed'}, agent='other-agent')
+    ledger.append(
+        other_folder,
+        'landing',
+        {'iteration': 1, 'url': other_url, 'branch': 'loop/improve-prompt', 'commit': daydream.scored},
+        agent='other-agent',
+    )
+    calls.clear()
+
+    def fake_other_pr_state(pr: str, *, repo: str | None = None):
+        calls.append((pr, repo))
+        return dict(url=other_url, state='MERGED', merge_commit='n' * 40)
+
+    monkeypatch.setattr(land, 'pr_state', fake_other_pr_state)
+    assert land.main(['--merged', other_url]) == 0
+    assert calls == [(other_url, 'example/other-repo')]
+    assert ledger.read(other_folder)[-1]['kind'] == 'merge'
+
+
+def test_open_pr_uses_origin_head_base_branch_when_origin_main_absent(git, tmp_path, monkeypatch):
+    origin, work, root = tmp_path / 'origin.git', tmp_path / 'work', tmp_path / 'suite'
+    git(tmp_path, 'init', '-q', '--bare', '-b', 'master', str(origin))
+    git(tmp_path, 'init', '-q', '-b', 'master', str(work))
+    base = commit(
+        git,
+        work,
+        {'README.md': 'Master repo\n', 'harness/agent.py': 'PROMPT = "base"\n'},
+    )
+    git(work, 'remote', 'add', 'origin', str(origin))
+    git(work, 'push', '-q', 'origin', 'master')
+
+    root.mkdir()
+    toml_path = _write_in_repo_toml(root / 'inrepo.toml', name='master-agent', base_commit=base)
+    loaded = settings.load(toml_path)
+    clone = loop_paths.clone_dir(root, loaded)
+    clone.parent.mkdir(parents=True, exist_ok=True)
+    git(tmp_path, 'clone', '-q', str(origin), str(clone))
+    git(clone, 'checkout', '-q', '-b', 'loop/run-m/1')
+    scored = commit(git, clone, {'harness/agent.py': 'PROMPT = "better"\n'})
+    git(clone, 'checkout', '-q', '--detach', base)
+
+    folder = loop_paths.agent_paths(root, loaded.name).run_dir('run-m')
+    ledger.append(
+        folder,
+        'run-start',
+        {
+            'settings': loaded.effective(),
+            'comparable_slots': loaded.comparable_slots(),
+            'suite_commit': 's' * 40,
+            'baseline': {'commit': base, 'build_id': base},
+            'baseline_commit': base,
+            'baseline_summary_sha256': '0' * 64,
+        },
+        agent=loaded.name,
+    )
+    ledger.append(
+        folder,
+        'iteration',
+        {
+            'iteration': 1,
+            'verdict': {'verdict': 'accepted-on-dev', 'reasons': ['gain']},
+            'proposal': {
+                'schema_version': contract.SCHEMA_VERSIONS['proposal'],
+                'hypothesis': 'Improve prompt.',
+                'category': 'prompt_clarity',
+                'diagnosis': {
+                    'bottleneck_stage': 'solve',
+                    'intended_behaviour': 'Emit solution.',
+                    'observed_signal': 'ev:case-1 failed.',
+                    'corrective_edit': 'Update prompt.',
+                },
+                'change': {'pattern': 'master-win', 'description': 'Update prompt.'},
+                'prediction': 'Accuracy rises.',
+                'quality_guardrails': ['Cost holds.'],
+                'rejection_criterion': 'No gain.',
+                'evidence': ['ev:case-1'],
+                'files': ['harness/agent.py'],
+                'message': 'feat(harness): update prompt',
+                'differs_from': [],
+            },
+            'candidate': {'commit': scored, 'patch_id': 'p' * 40, 'baseline': base, 'branch': 'loop/run-m/1'},
+            'scores': _fake_accuracy_scores(loaded),
+            'cost': {'trials': 4, 'cost_usd_equiv': 2.0, 'wall_seconds': 60.0},
+        },
+        patch='diff\n',
+        agent=loaded.name,
+    )
+    ledger.append(folder, 'confirmation', {'iteration': 1, 'verdict': 'confirmed'}, agent=loaded.name)
+
+    opened: list[tuple[str | None, str]] = []
+    monkeypatch.setattr(land, 'push', PUSH)
+
+    def fake_open_pr(worktree, branch, title, body_path, *, repo=None, base_branch='main'):
+        opened.append((repo, base_branch))
+        return 'https://github.com/example/master-repo/pull/12'
+
+    monkeypatch.setattr(land, 'open_pr', fake_open_pr)
+    res = land.land('run-m', 1, loaded=loaded, dry_run=False, root=root)
+    assert res['url'] == 'https://github.com/example/master-repo/pull/12'
+    assert opened == [(None, 'master')]
+
+
+def test_review_adapter_pin_gap_passes_self_under_custom_agent_name(daydream, tmp_path):
+    from adapters.review.adapter import ReviewAdapter
+
+    custom_loaded = settings.load(name='custom-review', **DERIVED)
+    paths = loop_paths.agent_paths(daydream.root, 'custom-review')
+    folder = paths.run_dir('run-0')
+    url = 'https://github.com/existential-birds/daydream/pull/2001'
+    raw_iter = ledger._body(ledger.read(daydream.folder)[3])
+    v2_start = {
+        'settings': {name: LOADED[name] for name in (*settings.SETTINGS, *settings.DERIVED)},
+        'comparable_slots': LOADED.comparable_slots(),
+        'suite_commit': 's' * 40,
+        'baseline_commit': 'b' * 40,
+        'baseline_summary_sha256': '0' * 64,
+    }
+    ledger.append(folder, 'run-start', v2_start, agent='custom-review')
+    v2_iter = {
+        'iteration': 2,
+        'verdict': raw_iter['verdict'],
+        'proposal': raw_iter['proposal'],
+        'candidate': raw_iter['candidate'],
+        'scores': raw_iter['scores'],
+        'cost': raw_iter['cost'],
+        'agent_payload': {'gate': raw_iter['gate']},
+    }
+    ledger.append(folder, 'iteration', v2_iter, patch='diff\n', agent='custom-review')
+    ledger.append(folder, 'confirmation', {'iteration': 2, 'verdict': 'confirmed'}, agent='custom-review')
+    ledger.append(folder, 'landing', {'iteration': 2, 'url': url, 'branch': 'loop/x', 'commit': 'c' * 40},
+                  agent='custom-review')
+    ledger.append(folder, 'merge', {'iteration': 2, 'url': url, 'merge_commit': 'm' * 40}, agent='custom-review')
+
+    summary_path = tmp_path / 'summary.json'
+    summary_path.write_text(json.dumps(summary([BASE] * 10)), encoding='utf-8')
+
+    seen_calls: list[str] = []
+    new_pin = 'f' * 40
+
+    class _CustomReviewAdapter(ReviewAdapter):
+        def baseline_build(self, agent_settings):
+            seen_calls.append(agent_settings.name)
+            return contract.BuildResult(
+                build_id='pinned',
+                commit=new_pin,
+                harness_layout=agent_settings.harness.layout,
+                artifacts=(),
+            )
+
+    text = _CustomReviewAdapter().pin_gap(summary_path, custom_loaded.agent, daydream.root)
+    assert seen_calls == ['custom-review']
+    assert text is not None and f'The new pin {new_pin}' in text and 'larger than the noise margin' in text
+
+
+def test_dry_run_follow_up_command_includes_agent_and_adapter(in_repo_env, capsys):
+    code = loop_cli.main(
+        ['land', '--agent', str(in_repo_env.toml), '--run', 'run-inrepo', '--iteration', '2', '--dry-run']
+    )
+    assert code == 0
+    err = capsys.readouterr().err
+    assert f'python -m loop land --agent {in_repo_env.toml} --run run-inrepo --iteration 2' in err
+
+    code = loop_cli.main(
+        [
+            'land',
+            '--agent',
+            str(in_repo_env.toml),
+            '--adapter',
+            f'{_CustomDryRunAdapter.__module__}:{_CustomDryRunAdapter.__name__}',
+            '--run',
+            'run-inrepo',
+            '--iteration',
+            '2',
+            '--dry-run',
+        ]
+    )
+    assert code == 0
+    err = capsys.readouterr().err
+    assert (
+        f'python -m loop land --agent {in_repo_env.toml} '
+        f'--adapter {_CustomDryRunAdapter.__module__}:{_CustomDryRunAdapter.__name__} '
+        '--run run-inrepo --iteration 2'
+    ) in err
+
+

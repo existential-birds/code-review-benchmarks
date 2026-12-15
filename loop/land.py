@@ -38,6 +38,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -170,6 +171,18 @@ def pr_state(pr: str, *, repo: str | None = None) -> dict[str, Any]:
     return dict(url=view['url'], state=view['state'], merge_commit=(view.get('mergeCommit') or {}).get('oid'))
 
 
+_PR_URL_RE = re.compile(r'^https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/\d+(?:[/?#].*)?$')
+
+
+def _is_pr_url(pr: str) -> bool:
+    return pr.strip().startswith(('http://', 'https://'))
+
+
+def _repo_from_pr_url(pr: str) -> str | None:
+    match = _PR_URL_RE.match(pr.strip())
+    return match.group(1) if match else None
+
+
 def _call_open_pr(
     worktree: Path,
     branch: str,
@@ -177,16 +190,22 @@ def _call_open_pr(
     body_path: Path,
     *,
     repo: str | None,
+    base_branch: str = 'main',
 ) -> str:
     params = inspect.signature(open_pr).parameters
-    if 'repo' in params:
-        return open_pr(worktree, branch, title, body_path, repo=repo)
-    return open_pr(worktree, branch, title, body_path)
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {}
+    if has_varkw or 'repo' in params:
+        kwargs['repo'] = repo
+    if has_varkw or 'base_branch' in params:
+        kwargs['base_branch'] = base_branch
+    return open_pr(worktree, branch, title, body_path, **kwargs)
 
 
 def _call_pr_state(pr: str, *, repo: str | None) -> dict[str, Any]:
     params = inspect.signature(pr_state).parameters
-    if 'repo' in params:
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_varkw or 'repo' in params:
         return pr_state(pr, repo=repo)
     return pr_state(pr)
 
@@ -241,6 +260,37 @@ def _main_commit(clone: Path) -> str:
         except RuntimeError:
             continue
     raise RuntimeError(f'Could not resolve origin/main in {clone}')
+
+
+def _base_branch(clone: Path) -> str:
+    try:
+        guard.git(clone, 'rev-parse', '--verify', 'origin/main^{commit}')
+        return 'main'
+    except RuntimeError:
+        pass
+    try:
+        sym = guard.git(clone, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').strip()
+        if sym.startswith('origin/') and sym != 'origin/HEAD':
+            return sym.removeprefix('origin/')
+    except RuntimeError:
+        pass
+    try:
+        head_sha = guard.git(clone, 'rev-parse', '--verify', 'origin/HEAD^{commit}').strip()
+        refs = guard.git(
+            clone,
+            'for-each-ref',
+            '--points-at',
+            head_sha,
+            '--format=%(refname:short)',
+            'refs/remotes/origin/',
+        ).splitlines()
+        for ref in refs:
+            cleaned = ref.strip()
+            if cleaned.startswith('origin/') and cleaned != 'origin/HEAD':
+                return cleaned.removeprefix('origin/')
+    except RuntimeError:
+        pass
+    return 'main'
 
 
 def rebase(clone: Path, worktree: Path, branch: str, base: str, commit: str) -> tuple[str, str]:
@@ -474,6 +524,7 @@ def land(
     dry_run: bool = False,
     root: Path = ROOT,
     adapter: Any = None,
+    adapter_spec: str | None = None,
 ) -> dict[str, Any]:
     """Land iteration n of the run: its branch, body and, unless a dry run, its draft pull request."""
     active_adapter = adapter if adapter is not None else _optional_adapter(loaded)
@@ -565,16 +616,27 @@ def land(
     if judge_unverified:
         result['judge_unverified'] = True
     if dry_run:
+        cmd_parts = ['python -m loop land']
+        if loaded.path.resolve() != settings.FILE.resolve():
+            cmd_parts.append(f'--agent {shlex.quote(str(loaded.path))}')
+        resolved_spec = adapter_spec or (
+            loop_paths.adapter_spec_for(active_adapter, loaded.name) if active_adapter is not None else None
+        )
+        if resolved_spec:
+            cmd_parts.append(f'--adapter {shlex.quote(resolved_spec)}')
+        cmd_parts.append(f'--run {shlex.quote(run)} --iteration {n}')
+        follow_up = ' '.join(cmd_parts)
         print(
             f'Dry run: {branch} at {commit} in {worktree}, and its body in {body_path}. Nothing was pushed. To '
-            f'land it: python -m loop land --run {run} --iteration {n}',
+            f'land it: {follow_up}',
             file=sys.stderr,
         )
         return result
 
     push(worktree, branch)
+    base_branch = _base_branch(clone)
     repo = _resolve_repo(loaded, clone, adapter=active_adapter)
-    result['url'] = _call_open_pr(worktree, branch, title, body_path, repo=repo)
+    result['url'] = _call_open_pr(worktree, branch, title, body_path, repo=repo, base_branch=base_branch)
     is_v2 = entries[0].get('schema_version') == ledger.SCHEMA_VERSION
     if is_v2:
         landing_payload: dict[str, Any] = dict(iteration=n, url=result['url'], branch=branch, commit=commit)
@@ -601,18 +663,22 @@ def merged(
     *,
     loaded: settings.Settings | None = None,
     adapter: Any = None,
+    repo: str | None = None,
 ) -> dict[str, Any]:
     """Record a landed pull request's merge commit in its run's ledger, clearing the winner."""
     active_adapter = adapter if adapter is not None else _optional_adapter(loaded)
-    repo = None
+    resolved_repo: str | None = repo
     if loaded is not None:
         clone = loop_paths.clone_dir(root, loaded)
-        repo = _resolve_repo(loaded, clone if (clone / '.git').exists() else None, adapter=active_adapter)
+        if resolved_repo is None:
+            resolved_repo = _resolve_repo(loaded, clone if (clone / '.git').exists() else None, adapter=active_adapter)
         ledger_files = sorted(loop_paths.agent_paths(root, loaded.name).runs_dir.glob('*/ledger.jsonl'))
     else:
+        if resolved_repo is None:
+            resolved_repo = _repo_from_pr_url(pr)
         base_runs = root / 'loop-runs'
         ledger_files = sorted({*base_runs.glob('*/ledger.jsonl'), *base_runs.glob('*/*/ledger.jsonl')})
-    state = _call_pr_state(pr, repo=repo)
+    state = _call_pr_state(pr, repo=resolved_repo)
     if state['state'] != 'MERGED' or not state['merge_commit']:
         raise Stop(f'{state["url"]} is {state["state"]}, not merged')
     for ledger_file in ledger_files:
@@ -683,7 +749,8 @@ def pin_gap(
     if pin is None:
         base_hook = getattr(active_adapter, 'baseline_build', None)
         if callable(base_hook):
-            pin = str(base_hook(loaded.agent).commit)
+            base_build = base_hook(loaded.agent)
+            pin = str(base_build.commit or loaded.harness.baseline_commit)
         else:
             pin = loaded.harness.baseline_commit
 
@@ -787,10 +854,26 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=arguments.dry_run,
                 root=ROOT,
                 adapter=explicit_adapter,
+                adapter_spec=arguments.adapter,
             )
         elif arguments.merged:
             merged_loaded = base_loaded if (arguments.agent is not None or arguments.adapter is not None) else None
-            result = merged(arguments.merged, root=ROOT, loaded=merged_loaded, adapter=explicit_adapter)
+            default_repo: str | None = None
+            if merged_loaded is None and not _is_pr_url(arguments.merged):
+                default_adapter = _optional_adapter(base_loaded)
+                default_clone = loop_paths.clone_dir(ROOT, base_loaded)
+                default_repo = _resolve_repo(
+                    base_loaded,
+                    default_clone if (default_clone / '.git').exists() else None,
+                    adapter=default_adapter,
+                )
+            result = merged(
+                arguments.merged,
+                root=ROOT,
+                loaded=merged_loaded,
+                adapter=explicit_adapter,
+                repo=default_repo,
+            )
         else:
             result = bump(arguments.bump, root=ROOT, loaded=base_loaded, adapter=explicit_adapter)
     except Stop as stop:
