@@ -28,7 +28,7 @@ JUDGE_DIR_VARIABLE = 'RB_HARBOR_PI_AGENT_DIR'
 
 def judge_models(judge: dict) -> dict:
     """The judge's Pi model list. Pi 0.75.5, which ReviewBench's judge pins, doesn't list these
-    models itself. The endpoint and API are Pi 1.6's for the openai provider; the costs are
+    models itself. The endpoint and API match the Pi subscription judge's openai provider. The costs are
     gpt-6.1-sol's, and only Pi's own cost estimate reads them. The context window is kept large
     on purpose: Pi 0.75.5's compaction sends max_output_tokens, which the ChatGPT login rejects."""
     return {'providers': {judge['provider']: {

@@ -21,7 +21,7 @@ from types import MappingProxyType
 DEFAULT = 'default'
 # The levels Daydream forwards to Codex's model_reasoning_effort and Pi's --thinking.
 EFFORTS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
-# What the judge's openai-responses API takes as reasoningEffort (Pi SDK 1.6.0); it has no 'off'.
+# Reasoning efforts supported by the Pi subscription judge. Use 'default' to omit the override.
 JUDGE_EFFORTS = ('minimal', 'low', 'medium', 'high', 'xhigh', 'max')
 REVIEWER_FIELDS = ('harness', 'backend', 'provider', 'model', 'effort', 'system1')
 SYSTEM1 = ('off', 'base', 'all')
