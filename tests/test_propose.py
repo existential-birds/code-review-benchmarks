@@ -474,6 +474,34 @@ def test_review_categories_can_be_enforced_when_passed(tmp_path, pack):
         propose.read_proposal(bad, pack, settings.load(), categories=review_evidence.CATEGORIES)
 
 
+@pytest.mark.parametrize(
+    'message',
+    [
+        'fix(harness): standardize the date handoff',
+        'fix: standardize the date handoff',
+    ],
+)
+def test_read_proposal_accepts_fix_conventional_commit_messages(tmp_path, pack, message):
+    valid = tmp_path / 'proposal.json'
+    payload = proposal(message=message)
+    valid.write_text(json.dumps(payload))
+    assert propose.read_proposal(valid, pack, settings.load()) == payload
+
+
+@pytest.mark.parametrize(
+    'message',
+    [
+        'Raise the arbiter effort',
+        'unknown: standardize the date handoff',
+    ],
+)
+def test_read_proposal_rejects_non_conventional_commit_messages(tmp_path, pack, message):
+    invalid = tmp_path / 'proposal.json'
+    invalid.write_text(json.dumps(proposal(message=message)))
+    with pytest.raises(ValueError, match='message must start with a Conventional Commit line'):
+        propose.read_proposal(invalid, pack, settings.load())
+
+
 @pytest.mark.parametrize('outside_case', [CHECK_CASE, HELDOUT_CASE], ids=['check-case', 'held-out-case'])
 def test_pack_containing_non_climb_case_is_refused(tmp_path, remote, monkeypatch, outside_case):
     loaded = settings.load()
