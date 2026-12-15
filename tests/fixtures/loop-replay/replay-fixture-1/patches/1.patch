@@ -1,0 +1,6 @@
+diff --git a/daydream/prompts/explore.md b/daydream/prompts/explore.md
+--- a/daydream/prompts/explore.md
++++ b/daydream/prompts/explore.md
+@@ -1 +1,2 @@
+ Explore changed files.
++Skip unchanged test fixtures early.

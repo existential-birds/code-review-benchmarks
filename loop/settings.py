@@ -931,3 +931,137 @@ def load(
         noise_overrides=noise_overrides,
         overridden=frozenset(overridden),
     )
+
+
+def _agent_to_raw(agent: contract.AgentSettings) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        'name': agent.name,
+        'primary_metric': {
+            'name': agent.primary_metric.name,
+            'direction': agent.primary_metric.direction,
+            'target_gain': agent.primary_metric.target_gain,
+            'judged': agent.primary_metric.judged,
+        },
+        'guards': [
+            {
+                'name': g.name,
+                'metric': g.metric,
+                'direction': g.direction,
+                'margin_kind': g.margin_kind,
+                **({'margin_value': g.margin_value} if g.margin_value is not None else {}),
+                **({'noise_key': g.noise_key} if g.noise_key is not None else {}),
+                'judged': g.judged,
+            }
+            for g in agent.guards
+        ],
+        'slots': {
+            s.role: {'comparable': s.comparable, 'config': dict(s.config)}
+            for s in agent.slots
+        },
+        'budgets': {
+            k: getattr(agent.budgets, k)
+            for k in BUDGET_KEYS
+            if getattr(agent.budgets, k) is not None
+        },
+        'splits': {
+            k: list(v) if isinstance(v, tuple) else v
+            for k, v in ((key, getattr(agent.splits, key)) for key in SPLIT_KEYS)
+        },
+        'stage_names': list(agent.stage_names),
+        'harness': {
+            k: list(v) if isinstance(v, tuple) else v
+            for k, v in ((key, getattr(agent.harness, key)) for key in HARNESS_KEYS)
+            if v is not None
+        },
+        'records_dataset': agent.records_dataset,
+        'noise_record_path': agent.noise_record_path,
+        'auto_open_pr': agent.auto_open_pr,
+        'max_proposal_attempts': agent.max_proposal_attempts,
+        'strength': {
+            'strength_every': agent.strength.strength_every,
+            **({'min_agreement': agent.strength.min_agreement} if agent.strength.min_agreement is not None else {}),
+            **(
+                {'max_false_admit_rate': agent.strength.max_false_admit_rate}
+                if agent.strength.max_false_admit_rate is not None
+                else {}
+            ),
+        },
+    }
+    if agent.judge_slot is not None:
+        raw['judge_slot'] = agent.judge_slot
+    return raw
+
+
+def apply_recorded(
+    base: Settings,
+    recorded: Mapping[str, Any],
+    *,
+    drop_legacy_v1: bool = False,
+) -> Settings:
+    """Reconstruct ``Settings`` by applying recorded ``run-start``/``resumes.jsonl`` values over ``base``."""
+    if not recorded:
+        return base
+    mutable_raw = _agent_to_raw(base.agent)
+    raw_extra = dict(base._extra)
+    noise_overrides = dict(base._noise_overrides)
+    overridden = set(base._overridden)
+    legacy_ignored = frozenset({'climb_benchmark', 'aacr_in_climb'})
+
+    for key, value in recorded.items():
+        if key in ('climb_set_size', 'check_set_size'):
+            continue
+        if drop_legacy_v1 and key in legacy_ignored:
+            continue
+        if key == 'trial_max_wall_seconds' and value is None:
+            continue
+        if key == 'primary_metric' and isinstance(value, Mapping):
+            mutable_raw['primary_metric'] = dict(value)
+            overridden.add('primary_metric')
+            continue
+        if key == 'budgets' and isinstance(value, Mapping):
+            for bk, bv in value.items():
+                overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, f'budgets.{bk}', bv))
+            continue
+        if key == 'splits' and isinstance(value, Mapping):
+            for sk, sv in value.items():
+                overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, f'splits.{sk}', sv))
+            continue
+        if key == 'harness' and isinstance(value, Mapping):
+            for hk, hv in value.items():
+                overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, f'harness.{hk}', hv))
+            continue
+        if key == 'strength' and isinstance(value, Mapping):
+            for stk, stv in value.items():
+                overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, f'strength.{stk}', stv))
+            continue
+        overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, key, value))
+
+    if 'gate_deselect_macos' in raw_extra:
+        raw_extra['gate_deselect_macos'] = list(
+            _require_str_list(raw_extra['gate_deselect_macos'], 'gate_deselect_macos', nonempty=True)
+        )
+    if 'holdout_rule' in raw_extra:
+        raw_extra['holdout_rule'] = _require_str(raw_extra['holdout_rule'], 'holdout_rule')
+
+    agent = _build_agent(mutable_raw)
+    if any(k in GUARD_RATIO_TO_GUARD for k in recorded):
+        updated_guards = tuple(
+            replace(
+                g,
+                margin_value=float(
+                    next(item['margin_value'] for item in mutable_raw['guards'] if item['name'] == g.name)
+                ),
+            )
+            if g.name in GUARD_RATIO_TO_GUARD.values()
+            else g
+            for g in agent.guards
+        )
+        agent = replace(agent, guards=updated_guards)
+
+    return Settings(
+        agent,
+        path=base.path,
+        extra=raw_extra,
+        noise_overrides=noise_overrides,
+        overridden=frozenset(overridden),
+    )

@@ -174,7 +174,8 @@ def test_a_dry_run_writes_an_unsigned_branch_and_a_body_with_the_dev_numbers_and
     for expected in ('Confirmed on the held-out split.', 'restate-open-questions', 'labels.jsonl#L4',
                      'cases/case-1.json', entry['proposal']['hypothesis'], 's' * 40, 'pi/judge-model', 'w' * 64,
                      hashlib.sha256(lines[3]).hexdigest(), f'--candidate {daydream.scored}',
-                     'python -m loop.rounds', '151.2500 USD-equivalent', '## Motivation', '## Test Plan'):
+                     'python -m loop.rounds', 'python -m loop replay --agent adapters/review/agent.toml run-a',
+                     '151.2500 USD-equivalent', '## Motivation', '## Test Plan'):
         assert expected in text
     assert '0.6123' not in text and 'held-out-case-7' not in text and '<!--' not in text
     # Unsigned, so the body claims no signature.
@@ -739,6 +740,7 @@ def test_in_repo_dir_dry_run_writes_branch_and_body_without_held_out_numbers(in_
     assert '0.8000' in body_text and '+0.3000' in body_text and '+0.2500' in body_text
     assert 'confirmed' in body_text.lower()
     assert 'in_repo_dir' in body_text and 'moves the baseline directly' in body_text
+    assert 'python -m loop replay --agent inrepo.toml run-inrepo' in body_text
     assert '0.987654' not in body_text and 'secret-holdout-case-42' not in body_text
 
 

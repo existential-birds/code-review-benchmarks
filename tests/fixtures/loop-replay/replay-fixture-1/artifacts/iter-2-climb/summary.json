@@ -1,0 +1,451 @@
+{
+  "catalog_identity": {
+    "reviewbench_revision": "4f04392",
+    "split": "dev",
+    "judge": "openai/gpt-6.1-sol",
+    "daydream": {
+      "source_commit": "2222222222222222222222222222222222222222",
+      "version": "0.52.0-cand2"
+    },
+    "reviewer": {
+      "harness": "daydream",
+      "backend": "pi",
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "effort": "default",
+      "system1": "off"
+    }
+  },
+  "side": "2222222222222222222222222222222222222222",
+  "rounds": [
+    {
+      "round": 1,
+      "job": "iter2-climb-round-1",
+      "expected": 10,
+      "missing": 0,
+      "evaluated": 10,
+      "failed": 0,
+      "incomplete": 0,
+      "completed_empty": 0,
+      "omitted_findings": 0,
+      "elapsed_seconds": 1350.0,
+      "cost_usd": 26.0,
+      "cost_trials": 10,
+      "n_input_tokens": 10000,
+      "n_cache_tokens": 4000,
+      "n_output_tokens": 2000,
+      "findings_sent": 60,
+      "unmatched_judged_wrong": 10,
+      "grounded_precision": 0.8,
+      "grounded_recall": 0.4,
+      "grounded_f1": 0.5333333333333333,
+      "augmented_precision": 0.6666666666666666,
+      "augmented_recall": 0.4,
+      "augmented_f1": 0.5
+    },
+    {
+      "round": 2,
+      "job": "iter2-climb-round-2",
+      "expected": 10,
+      "missing": 0,
+      "evaluated": 10,
+      "failed": 0,
+      "incomplete": 0,
+      "completed_empty": 0,
+      "omitted_findings": 0,
+      "elapsed_seconds": 1350.0,
+      "cost_usd": 26.0,
+      "cost_trials": 10,
+      "n_input_tokens": 10000,
+      "n_cache_tokens": 4000,
+      "n_output_tokens": 2000,
+      "findings_sent": 60,
+      "unmatched_judged_wrong": 10,
+      "grounded_precision": 0.8,
+      "grounded_recall": 0.4,
+      "grounded_f1": 0.5333333333333333,
+      "augmented_precision": 0.6666666666666666,
+      "augmented_recall": 0.4,
+      "augmented_f1": 0.5
+    },
+    {
+      "round": 3,
+      "job": "iter2-climb-round-3",
+      "expected": 10,
+      "missing": 0,
+      "evaluated": 10,
+      "failed": 0,
+      "incomplete": 0,
+      "completed_empty": 0,
+      "omitted_findings": 0,
+      "elapsed_seconds": 1350.0,
+      "cost_usd": 26.0,
+      "cost_trials": 10,
+      "n_input_tokens": 10000,
+      "n_cache_tokens": 4000,
+      "n_output_tokens": 2000,
+      "findings_sent": 60,
+      "unmatched_judged_wrong": 10,
+      "grounded_precision": 0.8,
+      "grounded_recall": 0.4,
+      "grounded_f1": 0.5333333333333333,
+      "augmented_precision": 0.6666666666666666,
+      "augmented_recall": 0.4,
+      "augmented_f1": 0.5
+    }
+  ],
+  "scores": {
+    "grounded_precision": {
+      "defined_rounds": 3,
+      "mean": 0.8000000000000002,
+      "stddev": 0.0
+    },
+    "grounded_recall": {
+      "defined_rounds": 3,
+      "mean": 0.4000000000000001,
+      "stddev": 0.0
+    },
+    "grounded_f1": {
+      "defined_rounds": 3,
+      "mean": 0.5333333333333333,
+      "stddev": 0.0
+    },
+    "augmented_precision": {
+      "defined_rounds": 3,
+      "mean": 0.6666666666666666,
+      "stddev": 0.0
+    },
+    "augmented_recall": {
+      "defined_rounds": 3,
+      "mean": 0.4000000000000001,
+      "stddev": 0.0
+    },
+    "augmented_f1": {
+      "defined_rounds": 3,
+      "mean": 0.5,
+      "stddev": 0.0
+    }
+  },
+  "cases": {
+    "semitexa_semitexa-core_38-bc76e026": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "VeyronSakai_UniCortex_162-e74a1d69": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "mareklesko_ProxmoxMCP-Plus_1-b44013c3": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "chrisdevchroma_gsd-ng_16-3a6681c0": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "dotnet_efcore_38115-009f4190": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "laser-base_laser-core_393-345c5421": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "taskless_skills_16-d7b6f3f5": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "hughdidit_DAISy-Agency_274-1c88a238": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "thomHayner_bicycle-repair-stations_6-567f44d4": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ],
+    "Gibbs-Morris_mississippi_471-fdc4ff8d": [
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      },
+      {
+        "candidate_count": 6,
+        "golden_tp_count": 10,
+        "matched_count": 5,
+        "matched_tp_count": 4,
+        "unmatched_count": 1,
+        "unmatched_tp_count": 0,
+        "unmatched_fp_count": 1,
+        "golden_covered_count": 4
+      }
+    ]
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schema_version": "loop.noise-record.v1",
+  "agent": "review",
+  "measured_at": "2026-12-01T10:00:00Z",
+  "corpus_version": "reviewbench-4f04392",
+  "build_id": "529850353a1aed11af39fc3052340c511f62ca3a",
+  "cases": [
+    "semitexa_semitexa-core_38-bc76e026",
+    "VeyronSakai_UniCortex_162-e74a1d69",
+    "mareklesko_ProxmoxMCP-Plus_1-b44013c3",
+    "chrisdevchroma_gsd-ng_16-3a6681c0",
+    "dotnet_efcore_38115-009f4190",
+    "laser-base_laser-core_393-345c5421",
+    "taskless_skills_16-d7b6f3f5",
+    "hughdidit_DAISy-Agency_274-1c88a238",
+    "thomHayner_bicycle-repair-stations_6-567f44d4",
+    "Gibbs-Morris_mississippi_471-fdc4ff8d"
+  ],
+  "cases_sha256": "f77ca417e37e0d3d8bbe7cd40f05f24eb9f021d65023ad35ff3e2672d3c65f57",
+  "comparable_slots": {
+    "reviewer": {
+      "harness": "daydream",
+      "backend": "pi",
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "effort": "default",
+      "system1": "off"
+    },
+    "judge": {
+      "harness": "pi",
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "effort": "default"
+    }
+  },
+  "rounds_measured": 3,
+  "primary_metric": "grounded_f1",
+  "sigma": 0.03,
+  "recommended_rounds": 3,
+  "accept_z": 2.0,
+  "target_gain": 0.02,
+  "accept_thresholds": {
+    "1": 0.08485281374238571,
+    "2": 0.06,
+    "3": 0.04898979485566356
+  },
+  "guard_margins": {
+    "grounded_precision": 0.04,
+    "augmented_precision": 0.04,
+    "wrong_findings_per_case": 0.2,
+    "unfinished": 1.0
+  },
+  "canary_reference": null
+}

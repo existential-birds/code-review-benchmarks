@@ -233,6 +233,32 @@ class ReviewAdapter:
     ) -> contract.RoundSummary:
         return self._round_adapter().score_trial_records(settings, records, split)
 
+    def rescore_summary(
+        self,
+        settings: contract.AgentSettings,
+        summary_path: Path,
+        summary_data: Mapping[str, Any],
+        split: contract.SplitName,
+        *,
+        run_dir: Path | None = None,
+    ) -> Mapping[str, Any]:
+        """Recompute either a v1 ``RoundSummary`` or a Schema 1 review summary from trial records."""
+        if summary_data.get('schema_version') == contract.SCHEMA_VERSIONS['round_summary']:
+            from dataclasses import asdict
+            from loop import rounds as loop_rounds
+
+            records = loop_rounds.load_all_records(summary_path.parent)
+            if not records:
+                raise ValueError(f'No persisted TrialRecord files under {summary_path.parent}')
+            summary = self.score_trial_records(settings, records, split)
+            return asdict(loop_rounds._with_trial_refs(summary, records))
+        return review_rounds.rescore_schema1_summary(
+            summary_path,
+            summary_data,
+            benchmark=self.benchmark,
+            run_dir=run_dir,
+        )
+
     def fill_evidence_pack(
         self,
         settings: contract.AgentSettings,
@@ -341,8 +367,16 @@ class ReviewAdapter:
         line_sha256: str,
         landed: Mapping[str, Any],
     ) -> str:
-        del loaded
-        return review_land.render_body(clone, run_id, iteration, start, entry, line_sha256, landed)
+        return review_land.render_body(
+            clone,
+            run_id,
+            iteration,
+            start,
+            entry,
+            line_sha256,
+            landed,
+            agent_path=loaded.path,
+        )
 
     def bump(self, tag: str, *, root: Path | None = None) -> dict[str, Any]:
         return review_land.bump(tag, root=self.root if root is None else root)
