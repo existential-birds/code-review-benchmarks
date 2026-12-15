@@ -1,0 +1,88 @@
+{
+  "schema_version": "loop.noise-record.v1",
+  "agent": "toy",
+  "measured_at": "2026-12-15T08:31:29Z",
+  "corpus_version": "toy-dates-v1",
+  "build_id": "main",
+  "cases": [
+    "toy-climb-01",
+    "toy-climb-02",
+    "toy-climb-03",
+    "toy-climb-04",
+    "toy-climb-05",
+    "toy-climb-06",
+    "toy-climb-07",
+    "toy-climb-08",
+    "toy-climb-09",
+    "toy-climb-10",
+    "toy-climb-11",
+    "toy-climb-12",
+    "toy-climb-13",
+    "toy-climb-14",
+    "toy-climb-15",
+    "toy-climb-16",
+    "toy-climb-17",
+    "toy-climb-18",
+    "toy-climb-19",
+    "toy-climb-20",
+    "toy-climb-21",
+    "toy-climb-22",
+    "toy-climb-23",
+    "toy-climb-24",
+    "toy-climb-25",
+    "toy-climb-26",
+    "toy-climb-27",
+    "toy-climb-28",
+    "toy-climb-29",
+    "toy-climb-30"
+  ],
+  "comparable_slots": {
+    "solver": {
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "base_url": "https://openrouter.ai/api/v1"
+    }
+  },
+  "rounds_measured": 3,
+  "primary_metric": "accuracy",
+  "sigma": 0.09128709291752768,
+  "recommended_rounds": 3,
+  "accept_z": 2.0,
+  "target_gain": 0.1,
+  "accept_thresholds": {
+    "1": 0.2581988897471611,
+    "2": 0.18257418583505536,
+    "3": 0.14907119849998596
+  },
+  "guard_margins": {
+    "unfinished": 1.632993161855452
+  },
+  "canary_reference": null,
+  "cases_sha256": "0163551b7740bf4f318978d6bf9d7cebcad71b3c30948f23f9f207bbf714da8d",
+  "spreads": {
+    "accuracy": {
+      "n": 3,
+      "mean": 0.5,
+      "sd": 0.0,
+      "sd_upper": 0.0
+    },
+    "unfinished": {
+      "n": 3,
+      "mean": 0.0,
+      "sd": 0.0,
+      "sd_upper": 0.0
+    },
+    "cost_per_case": {
+      "n": 3,
+      "mean": 0.0002,
+      "sd": 0.0,
+      "sd_upper": 0.0
+    },
+    "output_length": {
+      "n": 3,
+      "mean": 12.166666666666666,
+      "sd": 0.0,
+      "sd_upper": 0.0
+    }
+  }
+}

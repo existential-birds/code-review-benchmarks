@@ -1,0 +1,29 @@
+{
+  "schema_version": "loop.graph-spec.v1",
+  "sources": ["solver"],
+  "channels": ["task"],
+  "tool_registry": [],
+  "nodes": [
+    {
+      "role": "solver",
+      "prompt_template": "prompts/solver.md",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "tools": [],
+      "output": "draft_date"
+    },
+    {
+      "role": "formatter",
+      "prompt_template": "prompts/formatter.md",
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "tools": [],
+      "output": "normalized_date"
+    }
+  ],
+  "edges": [
+    {
+      "source": "solver",
+      "target": "formatter",
+      "kind": "data"
+    }
+  ]
+}

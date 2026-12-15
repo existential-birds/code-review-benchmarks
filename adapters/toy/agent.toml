@@ -1,0 +1,167 @@
+# Agent settings for the offline/live toy date-normalization agent (#784, #785).
+# Pass to the loop via --agent adapters/toy/agent.toml.
+
+name = "toy"
+records_dataset = "existentialbirds/loop-runs-toy"
+noise_record_path = "adapters/toy/noise.json"
+auto_open_pr = false
+max_proposal_attempts = 3
+stage_names = ["solver", "formatter"]
+
+[primary_metric]
+name = "accuracy"
+direction = "maximize"
+target_gain = 0.1
+judged = false
+
+[[guards]]
+name = "cost_per_case"
+metric = "cost_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+margin_value = 1.25
+judged = false
+
+[[guards]]
+name = "unfinished"
+metric = "unfinished"
+direction = "minimize"
+margin_kind = "noise_derived"
+noise_key = "incomplete_margin"
+judged = false
+
+[[guards]]
+name = "output_length"
+metric = "output_length"
+direction = "minimize"
+margin_kind = "absolute"
+margin_value = 32.0
+judged = false
+
+[slots.solver]
+comparable = true
+
+[slots.solver.config]
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+base_url = "https://openrouter.ai/api/v1"
+
+[slots.proposer]
+comparable = false
+
+[slots.proposer.config]
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "low"
+
+[budgets]
+rounds_max = 3
+iteration_max_cost_usd_equiv = 1.0
+iteration_max_wall_hours = 1.0
+run_max_iterations = 5
+run_max_cost_usd_equiv = 5.0
+run_max_wall_hours = 2.0
+plateau_iterations = 3
+invalid_streak_stop = 3
+limit_backoff_minutes = 5.0
+max_unmerged_winners = 1
+concurrency = 4
+trial_retries = 0
+trial_max_wall_seconds = 30.0
+
+[splits]
+corpus_version = "toy-dates-v1"
+min_matched_fraction = 0.8
+holdout_rounds = 3
+holdout_max_uses = 10
+baseline_max_age_days = 14.0
+keep_rejected_jobs = 3
+futility_stop = true
+accept_z = 2.0
+canary_cases = 0
+canary_every = 0
+climb_cases = [
+    "toy-climb-01",
+    "toy-climb-02",
+    "toy-climb-03",
+    "toy-climb-04",
+    "toy-climb-05",
+    "toy-climb-06",
+    "toy-climb-07",
+    "toy-climb-08",
+    "toy-climb-09",
+    "toy-climb-10",
+    "toy-climb-11",
+    "toy-climb-12",
+    "toy-climb-13",
+    "toy-climb-14",
+    "toy-climb-15",
+    "toy-climb-16",
+    "toy-climb-17",
+    "toy-climb-18",
+    "toy-climb-19",
+    "toy-climb-20",
+    "toy-climb-21",
+    "toy-climb-22",
+    "toy-climb-23",
+    "toy-climb-24",
+    "toy-climb-25",
+    "toy-climb-26",
+    "toy-climb-27",
+    "toy-climb-28",
+    "toy-climb-29",
+    "toy-climb-30",
+]
+check_cases = [
+    "toy-check-01",
+    "toy-check-02",
+    "toy-check-03",
+    "toy-check-04",
+    "toy-check-05",
+    "toy-check-06",
+    "toy-check-07",
+    "toy-check-08",
+    "toy-check-09",
+    "toy-check-10",
+    "toy-check-11",
+    "toy-check-12",
+    "toy-check-13",
+    "toy-check-14",
+    "toy-check-15",
+    "toy-check-16",
+    "toy-check-17",
+    "toy-check-18",
+    "toy-check-19",
+    "toy-check-20",
+    "toy-check-21",
+    "toy-check-22",
+    "toy-check-23",
+    "toy-check-24",
+    "toy-check-25",
+    "toy-check-26",
+    "toy-check-27",
+    "toy-check-28",
+    "toy-check-29",
+    "toy-check-30",
+]
+
+[harness]
+layout = "in_repo_dir"
+location = "adapters/toy/harness"
+baseline_commit = "main"
+editable_paths = ["adapters/toy/harness/"]
+protected_paths = [
+    "adapters/toy/agent.toml",
+    "adapters/toy/adapter.py",
+    "adapters/toy/confirm.py",
+    "adapters/toy/corpus.py",
+    "adapters/toy/holdout.json",
+    "adapters/toy/noise.json",
+    "loop/*",
+    "loop_spec/*",
+    "tests/*",
+]
+max_diff_files = 5
+max_diff_lines = 200
+gate_timeout_seconds = 30
+smoke_case = "toy-climb-01"
