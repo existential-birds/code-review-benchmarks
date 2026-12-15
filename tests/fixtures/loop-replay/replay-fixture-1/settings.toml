@@ -1,0 +1,128 @@
+name = "review"
+records_dataset = "existentialbirds/loop-runs-review"
+noise_record_path = "noise.json"
+judge_slot = "judge"
+auto_open_pr = true
+max_proposal_attempts = 3
+stage_names = ["explore", "verify", "synthesize"]
+holdout_rule = "no-worse-and-reviewbench-test-gain"
+gate_deselect_macos = ["tests/test_artifact_visibility.py::test_closing_session_bounds_finished_runs_and_drops_finalized_live_copies"]
+
+[primary_metric]
+name = "grounded_f1"
+direction = "maximize"
+target_gain = 0.02
+
+[[guards]]
+name = "grounded_precision"
+metric = "grounded_precision"
+direction = "maximize"
+margin_kind = "noise_derived"
+noise_key = "precision_margin"
+
+[[guards]]
+name = "augmented_precision"
+metric = "augmented_precision"
+direction = "maximize"
+margin_kind = "noise_derived"
+noise_key = "precision_margin"
+
+[[guards]]
+name = "wrong_findings_per_case"
+metric = "wrong_findings_per_case"
+direction = "minimize"
+margin_kind = "noise_derived"
+noise_key = "wrong_findings_margin"
+
+[[guards]]
+name = "findings_per_case"
+metric = "findings_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+margin_value = 2.0
+
+[[guards]]
+name = "unfinished"
+metric = "unfinished"
+direction = "minimize"
+margin_kind = "noise_derived"
+noise_key = "incomplete_margin"
+
+[[guards]]
+name = "cost_per_case"
+metric = "cost_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+margin_value = 1.25
+
+[[guards]]
+name = "seconds_per_case"
+metric = "seconds_per_case"
+direction = "minimize"
+margin_kind = "ratio"
+margin_value = 1.25
+
+[slots.reviewer]
+comparable = true
+[slots.reviewer.config]
+harness = "daydream"
+backend = "pi"
+provider = "openrouter"
+model = "deepseek/deepseek-v4.1-flash-1017"
+effort = "default"
+system1 = "off"
+
+[slots.judge]
+comparable = true
+[slots.judge.config]
+harness = "pi"
+provider = "openai"
+model = "gpt-6.1-sol"
+effort = "default"
+
+[slots.proposer]
+comparable = false
+[slots.proposer.config]
+cli = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+
+[budgets]
+rounds_max = 3
+iteration_max_wall_hours = 48
+iteration_max_cost_usd_equiv = 1500
+run_max_iterations = 10
+run_max_cost_usd_equiv = 6500
+run_max_wall_hours = 120
+plateau_iterations = 5
+invalid_streak_stop = 3
+limit_backoff_minutes = 60
+max_unmerged_winners = 1
+concurrency = 2
+trial_retries = 1
+trial_max_wall_seconds = 5400
+
+[splits]
+corpus_version = "reviewbench-4f04392"
+min_matched_fraction = 0.8
+holdout_rounds = 3
+holdout_max_uses = 10
+baseline_max_age_days = 14
+keep_rejected_jobs = 3
+futility_stop = true
+accept_z = 2.0
+canary_cases = 10
+canary_every = 5
+climb_cases = ["semitexa_semitexa-core_38-bc76e026", "VeyronSakai_UniCortex_162-e74a1d69", "mareklesko_ProxmoxMCP-Plus_1-b44013c3", "chrisdevchroma_gsd-ng_16-3a6681c0", "dotnet_efcore_38115-009f4190", "laser-base_laser-core_393-345c5421", "taskless_skills_16-d7b6f3f5", "hughdidit_DAISy-Agency_274-1c88a238", "thomHayner_bicycle-repair-stations_6-567f44d4", "Gibbs-Morris_mississippi_471-fdc4ff8d"]
+check_cases = ["cardstack_boxel_4369-e9a6ef34", "tile-ai_TileOPs_864-574d04dc", "konturio_disaster-ninja-fe_1081-d2c0c636", "github_copilot-sdk_1049-4f18d31b", "Asjas_course-platform_946-ef3adc91", "NightHawkATL_ntp-dashboard_84-2f4b8699", "vndee_memex_6-e392a168", "rcrsr_rill_53-2ed44caf", "auspatious_ldn-lulc_44-bc5877c7", "LegionIO_legion-interlink_16-c3dafce0"]
+
+[harness]
+layout = "external_repo"
+location = "https://github.com/existential-birds/daydream"
+baseline_commit = "529850353a1aed11af39fc3052340c511f62ca3a"
+editable_paths = ["daydream/", "tests/"]
+protected_paths = ["Makefile"]
+max_diff_files = 5
+max_diff_lines = 500
+gate_timeout_seconds = 300
+smoke_case = "semitexa_semitexa-core_38-bc76e026"

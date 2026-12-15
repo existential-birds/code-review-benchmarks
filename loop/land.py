@@ -426,6 +426,13 @@ def body(
         slots.judge_name(start['slots']['judge']) if 'judge' in (start.get('slots') or {}) else None
     )
 
+    agent_arg: Path | str = loaded.path
+    try:
+        agent_arg = loaded.path.resolve().relative_to(ROOT.resolve())
+    except ValueError:
+        pass
+    replay_command = f'python -m loop replay --agent {shlex.quote(str(agent_arg))} {shlex.quote(run)}'
+
     sections = [
         '## Summary',
         '',
@@ -474,6 +481,12 @@ def body(
         + (f'; judge `{judge_label}`.' if judge_label else '.'),
         f'- Candidate build ID: `{candidate.get("build_id") or scored}`.',
         f'- Ledger: run `{run}`, iteration {n}, line SHA-256 `{line_sha256}`.',
+        '',
+        'To replay offline from the run records:',
+        '',
+        '```sh',
+        replay_command,
+        '```',
     ]
     return '\n'.join(sections) + '\n'
 

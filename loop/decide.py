@@ -256,9 +256,10 @@ def _resolve_noise_margin(
         for key in keys:
             if key in guard_margins:
                 return float(guard_margins[key])
+    noise_overrides = getattr(limits, '_noise_overrides', {})
     lookup_keys = (guard.noise_key, guard.name) if guard.noise_key else (guard.name,)
     for key in lookup_keys:
-        if key is not None and key in settings.DERIVED:
+        if key is not None and (key in settings.DERIVED or key in noise_overrides):
             return float(limits[key])
     if noise_record is not None:
         margins = noise_record.get('guard_margins')

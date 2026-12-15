@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "run": "replay-fixture-1",
+  "files": {
+    "artifacts/baseline/summary.json": "cb2b127f8acdf96045cded994b626057f0b960d348871a6f4c2b86ed7cd6598a",
+    "artifacts/baseline/trials.jsonl": "9c7cd55cbef4833d812d9756778fd27919ee30259ef19f0c812aef05441fdfe3",
+    "artifacts/baseline-check/summary.json": "bfc1bc0662f94ab70b9357e585a7a992641437c36565e95940e3e069845a8ae4",
+    "artifacts/baseline-check/trials.jsonl": "0a5d674c31a7de20fe01ca87926a6f90f48b0aada6be28d3c638826644f9c64b",
+    "artifacts/iter-1-climb/summary.json": "da2687ea93fa64a411a56ebb1bc29b2d042069b0d8f3c67e3719ddc783812560",
+    "artifacts/iter-1-climb/trials.jsonl": "2d92c4032b35b512adfa897e98c68f2fae39c588ef795f5f32bb0a3d7c84457a",
+    "artifacts/iter-2-check/summary.json": "d29775b16aabd28f504f9c51b84aa9ed422cdf570a01c86a15813d3c467df2a1",
+    "artifacts/iter-2-check/trials.jsonl": "c2bf573ce755414a8b9cf823a7c0df112185a3b569ff888bcd3622de094f5347",
+    "artifacts/iter-2-climb/summary.json": "8c479d8568d52de801ef3c4c70f36a562f3a4caf20128978b27dcb5559338a66",
+    "artifacts/iter-2-climb/trials.jsonl": "74756441db51cb974a92f6e86549a7db6fc425fe6c84743dc1a017319ae1bb40",
+    "ledger.jsonl": "9e2d03ce5609cd1ec5369261038b55f6b180eb5e17b980655d408af3dfaeee4d",
+    "noise.json": "cc9a37242db4caf97e7f94c43067b964d90c686d61a7e3d30aa3eedf4f885fc1",
+    "patches/1.patch": "e0d465f89b82879261203c3108cf81e7b6189990f92aafdcd500a66eee482d58",
+    "patches/2.patch": "721b4f13a0b3bada2c7b7fb901b7236b3f0d83c25747c67c2bc6fa33f4037572",
+    "resumes.jsonl": "2a588c7b4ea2e9bb5893936e41431acbde7c7ae5e2e4aa0b3c247c4dc8da71dc",
+    "settings.toml": "b828b859abfc0928a8dd61cdedc29dc320b41cd34bf7d9c31cf26fbf32ef76a9"
+  }
+}

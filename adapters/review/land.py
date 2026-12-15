@@ -225,6 +225,8 @@ def body(
     entry: Mapping[str, Any],
     line_sha256: str,
     landed: Mapping[str, Any],
+    *,
+    agent_path: Path | None = None,
 ) -> str:
     """The pull request's body, from Daydream's template: everything but held-out numbers and cases."""
     proposal, candidate, cost = entry['proposal'], entry['candidate'], entry.get('cost', {})
@@ -244,6 +246,14 @@ def body(
     name = f'{run}-{n}-rescore'
     build_file = f'.cache/daydream-candidates/{scored}/build.json'
     planned = climb['rounds']['planned']
+    resolved_agent: Path | str = Path('adapters/review/agent.toml') if agent_path is None else agent_path
+    try:
+        resolved_agent = Path(resolved_agent).resolve().relative_to(ROOT.resolve())
+    except ValueError:
+        pass
+    replay_command = (
+        f'.venv/bin/python -m loop replay --agent {shlex.quote(str(resolved_agent))} {shlex.quote(run)}'
+    )
     commands = '\n'.join((
         f'git clone {SUITE_URL} && cd code-review-benchmarks && git checkout {start["suite_commit"]}',
         'make setup && make reviewbench-source',
@@ -316,6 +326,12 @@ def body(
             f'- {semver}',
             f'- {changelog_answer}',
             '',
+            'To replay offline from the run records:',
+            '',
+            '```sh',
+            replay_command,
+            '```',
+            '',
             'To score it again:',
             '',
             '```sh',
@@ -335,10 +351,12 @@ def render_body(
     entry: Mapping[str, Any],
     line_sha256: str,
     landed: Mapping[str, Any],
+    *,
+    agent_path: Path | None = None,
 ) -> str:
     """Fetch Daydream's PR template at ``origin/main`` and fill it for the confirmed winner."""
     template = guard.git(clone, 'show', f'origin/main:{TEMPLATE}')
-    return body(template, run, n, start, entry, line_sha256, landed)
+    return body(template, run, n, start, entry, line_sha256, landed, agent_path=agent_path)
 
 
 def bump(tag: str, root: Path = ROOT) -> dict[str, Any]:

@@ -1,0 +1,6 @@
+diff --git a/daydream/prompts/handoff.md b/daydream/prompts/handoff.md
+--- a/daydream/prompts/handoff.md
++++ b/daydream/prompts/handoff.md
+@@ -1 +1,2 @@
+ Summarize findings for verification.
++Preserve open questions across specialist handoffs.

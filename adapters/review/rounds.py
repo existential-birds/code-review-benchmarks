@@ -672,6 +672,170 @@ def summarise(
     )
 
 
+def _find_schema1_trials_path(summary_path: Path, run_dir: Path | None = None) -> Path:
+    candidates = [summary_path.with_name('trials.jsonl')]
+    if run_dir is not None:
+        eval_name = summary_path.parent.name
+        candidates.extend([
+            run_dir / 'trials' / f'{eval_name}.jsonl',
+            run_dir / f'{eval_name}-trials.jsonl',
+        ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    raise ValueError(
+        f'Missing per-trial records for Schema 1 summary {summary_path} '
+        f'(expected {candidates[0]})'
+    )
+
+
+def _trial_token_count(trial: Mapping[str, Any], flat_key: str, *usage_keys: str) -> int:
+    if trial.get(flat_key) is not None:
+        return int(trial[flat_key])
+    usage = trial.get('usage')
+    if isinstance(usage, Mapping):
+        for key in usage_keys:
+            if usage.get(key) is not None:
+                return int(usage[key])
+    return 0
+
+
+def rescore_schema1_summary(
+    summary_path: Path,
+    summary_data: Mapping[str, Any],
+    *,
+    benchmark: str = 'reviewbench',
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Recompute a Schema 1 review ``summary.json`` from persisted ``read_trial`` JSONL records."""
+    if benchmark not in BENCHMARKS:
+        raise ValueError(f'Unknown benchmark {benchmark!r}; choose one of {sorted(BENCHMARKS)}')
+    bench = BENCHMARKS[benchmark]
+    trials_path = _find_schema1_trials_path(summary_path, run_dir=run_dir)
+    raw_lines = trials_path.read_text(encoding='utf-8').splitlines()
+    trials: list[dict[str, Any]] = []
+    for line_no, raw in enumerate(raw_lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            item = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise ValueError(f'{trials_path}: line {line_no}: invalid JSON ({error})') from None
+        if not isinstance(item, dict):
+            raise ValueError(f'{trials_path}: line {line_no}: trial record must be a JSON object')
+        trials.append(item)
+    if not trials:
+        raise ValueError(f'No per-trial records in {trials_path}')
+
+    recorded_cases = summary_data.get('cases')
+    if not isinstance(recorded_cases, Mapping) or not recorded_cases:
+        raise ValueError(f'Schema 1 summary {summary_path} is missing cases mapping')
+    expected_cases = list(recorded_cases.keys())
+    request = summary_data.get('request')
+    if isinstance(request, Mapping) and isinstance(request.get('cases'), list):
+        if list(request['cases']) != expected_cases:
+            raise ValueError(f'Schema 1 summary {summary_path} request.cases does not match cases keys')
+
+    by_round: dict[int, list[dict[str, Any]]] = {}
+    for idx, trial in enumerate(trials, 1):
+        round_num = trial.get('round')
+        if type(round_num) is not int or round_num < 1:
+            raise ValueError(f'{trials_path}: record {idx} has invalid round number {round_num!r}')
+        by_round.setdefault(round_num, []).append(trial)
+
+    expected_rounds = len(summary_data.get('rounds') or ())
+    sorted_rounds = sorted(by_round)
+    if sorted_rounds != list(range(1, len(sorted_rounds) + 1)):
+        raise ValueError(f'{trials_path}: round numbers {sorted_rounds} are not contiguous starting at 1')
+    if expected_rounds and len(sorted_rounds) != expected_rounds:
+        raise ValueError(
+            f'{trials_path}: has {len(sorted_rounds)} rounds, but {summary_path} records {expected_rounds}'
+        )
+
+    sides = {
+        trial.get('side')
+        for trial in trials
+        if trial.get('side') is not None or trial.get('reward') is not None
+    }
+    if len(sides) > 1 or None in sides:
+        raise ValueError(f'One build per summary, not {sorted(map(str, sides))}')
+
+    rounds_list: list[dict[str, Any]] = []
+    cases_map: dict[str, list[Any]] = {case: [None] * len(sorted_rounds) for case in expected_cases}
+    for number in sorted_rounds:
+        round_trials = sorted(by_round[number], key=lambda item: str(item.get('task') or ''))
+        tasks = [str(item.get('task') or '') for item in round_trials]
+        if any(not task for task in tasks) or len(set(tasks)) != len(tasks) or not set(tasks) <= set(expected_cases):
+            raise ValueError(f'{trials_path}: round {number} tasks are invalid or not a single pass over cases')
+
+        for item in round_trials:
+            reward = item.get('reward')
+            if reward is not None and item.get('ratios') is not None:
+                expected_ratios = bench.report.trial_ratios(reward)
+                recorded_ratios = item['ratios']
+                if not isinstance(recorded_ratios, Mapping) or set(recorded_ratios) != set(expected_ratios):
+                    raise ValueError(
+                        f'{trials_path}: round {number} case {item["task"]!r} ratios keys differ from reward'
+                    )
+                for rkey, eval_val in expected_ratios.items():
+                    rval = recorded_ratios.get(rkey)
+                    if (eval_val is None) != (rval is None) or (
+                        eval_val is not None and abs(float(eval_val) - float(rval)) > 1e-9
+                    ):
+                        raise ValueError(
+                            f'{trials_path}: round {number} case {item["task"]!r} ratio {rkey} '
+                            f'({rval}) disagrees with reward ({eval_val})'
+                        )
+
+        status = Counter(str(item.get('status') or 'failed') for item in round_trials)
+        evaluated = sum(item.get('reward') is not None for item in round_trials)
+        costs = [
+            float(item['usage']['cost_usd'])
+            for item in round_trials
+            if isinstance(item.get('usage'), Mapping) and item['usage'].get('cost_usd') is not None
+        ]
+        job_name = next(
+            (str(item['job']) for item in round_trials if item.get('job')),
+            f'{summary_path.parent.name}-round-{number}',
+        )
+        rounds_list.append(
+            dict(
+                round=number,
+                job=job_name,
+                expected=len(expected_cases),
+                missing=len(expected_cases) - len(round_trials),
+                evaluated=evaluated,
+                failed=len(round_trials) - status['complete'] - status['completed_empty'] - status['incomplete'],
+                incomplete=status['incomplete'],
+                completed_empty=status['completed_empty'],
+                omitted_findings=sum(int(item.get('omitted_findings') or 0) for item in round_trials),
+                elapsed_seconds=sum(float(item.get('elapsed_seconds') or 0.0) for item in round_trials),
+                cost_usd=sum(costs) if costs else None,
+                cost_trials=len(costs),
+                n_input_tokens=sum(_trial_token_count(item, 'n_input_tokens', 'input_tokens', 'prompt_tokens') for item in round_trials),
+                n_cache_tokens=sum(_trial_token_count(item, 'n_cache_tokens', 'cache_tokens', 'cached_tokens') for item in round_trials),
+                n_output_tokens=sum(_trial_token_count(item, 'n_output_tokens', 'output_tokens', 'completion_tokens') for item in round_trials),
+                **bench.pool([item.get('reward') for item in round_trials]),
+            )
+        )
+        for item in round_trials:
+            if item.get('reward') is not None:
+                cases_map[str(item['task'])][number - 1] = bench.counts(item['reward'])
+
+    recomputed: dict[str, Any] = {
+        key: summary_data[key]
+        for key in ('request', 'catalog', 'jobs', 'catalog_identity')
+        if key in summary_data
+    }
+    recomputed.update(
+        side=next(iter(sides), None),
+        rounds=rounds_list,
+        scores={key: shared.spread([entry[key] for entry in rounds_list]) for key in bench.metrics},
+        cases=cases_map,
+    )
+    return recomputed
+
+
 def outcome(
     job: str,
     catalog: Path,
