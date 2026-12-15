@@ -39,6 +39,7 @@ from loop import (
     noise,
     paths as loop_paths,
     proposers,
+    restore,
     rounds,
     settings,
     slots,
@@ -1036,6 +1037,28 @@ def start(
                     file=sys.stderr,
                 )
                 return 1
+            base_build = _baseline_build_result(active, loaded)
+            try:
+                base_manifest, base_meta = restore.store_baseline_snapshot(
+                    folder,
+                    loaded,
+                    base_build,
+                    root=active_root,
+                    require_build_artifacts=callable(getattr(active, 'baseline_build', None)),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError) as error:
+                ledger.append(
+                    folder,
+                    'refusal',
+                    {
+                        'gate': 'validation',
+                        'reason': f'Baseline artifact snapshot failed: {error}',
+                        'detail': str(error),
+                    },
+                    agent=loaded.name,
+                )
+                print(f'Refusing to start {run}: {error}', file=sys.stderr)
+                return 2
             sig_b = inspect.signature(baseline)
             summary = (
                 baseline(run, baseline_name, loaded, adapter=active)
@@ -1044,8 +1067,10 @@ def start(
             )
             sig_g = inspect.signature(pin_gap)
             pin_gap(summary, loaded, adapter=active) if 'adapter' in sig_g.parameters else pin_gap(summary, loaded)
-            base_build = _baseline_build_result(active, loaded)
             base_commit = base_build.commit or loaded.harness.baseline_commit
+            baseline_info: dict[str, Any] = {'commit': base_commit, 'build_id': base_build.build_id}
+            if base_meta.get('tree_hash'):
+                baseline_info['tree_hash'] = base_meta['tree_hash']
             agent_payload: dict[str, Any] = {'canary': result}
             if 'judge' in result:
                 agent_payload['judge'] = result['judge']
@@ -1057,8 +1082,9 @@ def start(
                     comparable_slots=loaded.comparable_slots(),
                     slots=loaded.comparable_slots(),
                     suite_commit=commit,
-                    baseline={'commit': base_commit, 'build_id': base_build.build_id},
+                    baseline=baseline_info,
                     baseline_commit=base_commit,
+                    baseline_snapshot_sha256=base_manifest.manifest_sha256,
                     baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
                     noise_record_sha256=hashlib.sha256(noise_path.read_bytes()).hexdigest(),
                     agent_payload=agent_payload,
