@@ -1,5 +1,11 @@
 # Code Review Benchmarks
 
+<p align="center">
+  <a href="https://github.com/existential-birds/code-review-benchmarks/tags"><img alt="Latest version" src="https://img.shields.io/github/v/tag/existential-birds/code-review-benchmarks?sort=semver&amp;label=Version&amp;color=FFD64D&amp;style=for-the-badge&amp;logo=github&amp;logoColor=FFD64D&amp;labelColor=16132B"></a>
+  <a href="https://github.com/existential-birds/code-review-benchmarks/blob/main/.github/workflows/tests.yml"><img alt="CI disabled" src="https://img.shields.io/badge/CI-Disabled-B7BCCB?style=for-the-badge&amp;logo=githubactions&amp;logoColor=B7BCCB&amp;labelColor=16132B"></a>
+  <a href="https://github.com/existential-birds/code-review-benchmarks/blob/main/LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/License-Apache_2.0-E39DFD?style=for-the-badge&amp;logo=apache&amp;logoColor=E39DFD&amp;labelColor=16132B"></a>
+</p>
+
 Measures how well [Daydream](https://github.com/existential-birds/daydream) reviews
 code, so we can tell whether a new version or configuration is actually better.
 Each pull request in a benchmark becomes a [Harbor](https://github.com/harbor-framework/harbor)
