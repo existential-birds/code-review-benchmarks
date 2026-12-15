@@ -136,11 +136,9 @@ def test_loader_rejects_unknown_missing_and_mistyped_settings(tmp_path):
     text = settings.FILE.read_text()
     for written, overrides, message in (
             (text.replace('concurrency = 2', 'concurency = 2'), {}, r"Unknown loop settings in budgets: \['concurency'\]"),
-            (text.replace('[derived.reviewer]', 'sigmaa = 0.01\n[derived.reviewer]'), {},
-             r'Unknown loop settings in \[derived\]'),
+            ('[derived]\nsigma = 0.01\n' + text, {}, r"Unknown loop settings in settings: \['derived'\]"),
             ('temperature = 0\n' + text, {}, r"Unknown loop settings in settings: \['temperature'\]"),
-            (text + 'temperature = 0\n', {}, r"\[derived\.reviewer\] fields must be nonblank text: \['temperature'\]"),
-            ('derived = 1\n' + text.split('# Derived by the noise')[0], {}, r'\[derived\] must be a table'),
+            ('derived = 1\n' + text, {}, r"Unknown loop settings in settings: \['derived'\]"),
             (text, {'rounds_maximum': 4}, r'Unknown loop settings in overrides'),
             (text.replace('concurrency = 2\n', ''), {}, r"Missing required setting: 'budgets\.concurrency'"),
             (text, {'concurrency': True}, r"Setting 'budgets\.concurrency' has wrong type"),
@@ -186,13 +184,13 @@ def test_review_adapter_slot_checks_moved_out_of_loop():
 
 def test_derived_values_are_refused_until_measured(tmp_path):
     unmeasured = tmp_path / 'settings.toml'
-    unmeasured.write_text(settings.FILE.read_text().split('[derived]')[0] + '[derived]\n')
+    unmeasured.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'missing-noise.json'))
     loaded = settings.load(unmeasured)
     for name in settings.DERIVED:
-        with pytest.raises(LookupError, match=f'{name} is unset .*/issues/82'):
+        with pytest.raises(LookupError, match='Missing noise record'):
             loaded[name]
     for asked in (lambda: loaded.accept_threshold(3), lambda: loaded['accept_threshold']):
-        with pytest.raises(LookupError, match='(sigma|rounds) is unset .*/issues/82'):
+        with pytest.raises(LookupError, match='Missing noise record'):
             asked()
     measured = settings.load(sigma=0.01, rounds=2)
     assert measured.accept_threshold() == measured['accept_threshold'] == pytest.approx(0.02)
@@ -202,29 +200,36 @@ def test_derived_values_are_refused_until_measured(tmp_path):
 def test_derived_values_measured_under_other_slots_are_refused(tmp_path):
     # The committed values measured the configured Pi reviewer (#82); Codex (#45) is refused.
     assert settings.load()['sigma'] > 0
-    with pytest.raises(LookupError, match=r"reviewer slot .*'pi'.* not the configured .*'codex'.*/issues/82"):
+    with pytest.raises(LookupError, match=r"reviewer slot .*'pi'.* not the configured .*'codex'"):
         settings.load(reviewer=dict(review_slots.LEGACY_REVIEWER))['sigma']
     other_judge = dict(settings.load()['judge'], model='gpt-7')
-    with pytest.raises(LookupError, match="judged by 'openai/gpt-6.1-sol', not the configured 'openai/gpt-7'"):
+    with pytest.raises(LookupError, match=r"judge slot .*'gpt-6\.1-sol'.* not the configured .*'gpt-7'"):
         settings.load(judge=other_judge)['rounds']
-    # A file that doesn't say what it measured hands out nothing; a caller's own value is its own.
+    # A noise record lacking the configured comparable slots is refused; a caller's override still applies.
+    base_record = json.loads((ROOT / 'adapters/review/noise.json').read_text(encoding='utf-8'))
+    bad_record = {**base_record, 'comparable_slots': {'judge': base_record['comparable_slots']['judge']}}
+    (tmp_path / 'noise.json').write_text(json.dumps(bad_record), encoding='utf-8')
     unrecorded = tmp_path / 'settings.toml'
-    unrecorded.write_text(settings.FILE.read_text().split('judge = "openai/gpt-6.1-sol"\n\n[derived.reviewer]')[0])
-    with pytest.raises(LookupError, match='lacks measured comparable slots'):
+    unrecorded.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'noise.json'))
+    with pytest.raises(LookupError, match='was made under the reviewer slot None'):
         settings.load(unrecorded)['sigma']
     assert settings.load(unrecorded, sigma=0.5)['sigma'] == 0.5
 
 
 def test_the_committed_derived_values_are_the_noise_measurements():
     noise_data = json.loads((ROOT / 'loop/noise.json').read_text())
+    record_data = json.loads((ROOT / 'adapters/review/noise.json').read_text())
     derived = noise_data['derived']
     loaded = settings.load()
     measured = noise_data['measured']
     assert {'reviewer': review_slots.reviewer(measured['reviewer']), 'judge': measured['judge']} == {
         'reviewer': loaded['reviewer'], 'judge': review_slots.judge_name(loaded['judge'])}
+    assert record_data['sigma'] == derived['sigma']
+    assert record_data['recommended_rounds'] == derived['rounds']
     for name in settings.DERIVED:
         assert loaded[name] == derived[name]
     for rounds_count, threshold in derived['accept_threshold'].items():
+        assert record_data['accept_thresholds'][rounds_count] == derived['accept_threshold'][rounds_count]
         assert loaded.accept_threshold(int(rounds_count)) == pytest.approx(threshold)
 
 

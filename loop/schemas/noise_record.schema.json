@@ -56,6 +56,21 @@
       "type": "object",
       "additionalProperties": { "type": "number", "minimum": 0 }
     },
-    "canary_reference": { "type": ["object", "null"] }
+    "canary_reference": { "type": ["object", "null"] },
+    "cases_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "spreads": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["n", "mean", "sd", "sd_upper"],
+        "properties": {
+          "n": { "type": "integer", "minimum": 0 },
+          "mean": { "type": ["number", "null"] },
+          "sd": { "type": ["number", "null"] },
+          "sd_upper": { "type": ["number", "null"] }
+        }
+      }
+    }
   }
 }

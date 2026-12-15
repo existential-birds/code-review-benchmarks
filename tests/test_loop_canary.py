@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from loop import canary, noise, rounds, sets, settings
+from adapters.review import noise as review_noise
+from loop import canary, rounds, sets, settings
 import test_loop_noise
 import test_loop_rounds
 from test_loop_rounds import counts, write_job
@@ -22,7 +23,7 @@ def test_the_canary_cases_are_the_climb_sets_first_and_the_ones_noise_references
     assert first == climb[:loaded['canary_cases']]
     # Rounds list their cases by name; the noise measurement still references these.
     steady = {case: [test_loop_noise.counts(5, 4, 4)] * 5 for case in sorted(climb)}
-    derived = noise.derive(test_loop_noise.summary(steady), test_loop_noise.summary(steady, side=None), loaded)
+    derived = review_noise.derive(test_loop_noise.summary(steady), test_loop_noise.summary(steady, side=None), loaded)
     assert derived['canary']['cases'] == first
 
 
@@ -35,7 +36,7 @@ def oracle(workspace, monkeypatch):
                  'case-b': dict(matched_count=2.0, matched_tp_count=1.0, unmatched_tp_count=0.4,
                                 golden_covered_count=1.0)}
     (workspace / 'noise.json').write_text(json.dumps(dict(derived={'sigma': 0.01}, canary=dict(
-        cases=['case-a', 'case-b'], counts=list(noise.CANARY_COUNTS), judge=JUDGE, reference=reference,
+        cases=['case-a', 'case-b'], counts=list(review_noise.CANARY_COUNTS), judge=JUDGE, reference=reference,
         tolerance=1.6))))
     plan, calls = [], []
     def harbor(command, check):
@@ -129,7 +130,7 @@ def test_record_replaces_only_the_reference_from_a_fully_scored_round(oracle, ca
     assert after['canary'] == before['canary'] | dict(
         judge=JUDGE, source=dict(summary=summary, job='canary-1-round-1-attempt-1'),
         catalog={key: identity[key] for key in canary.IDENTITY},
-        reference={case: {key: MOVED[case][key] for key in noise.CANARY_COUNTS} for case in MOVED})
+        reference={case: {key: MOVED[case][key] for key in review_noise.CANARY_COUNTS} for case in MOVED})
     code, result, _ = check(capsys, '--summary', summary, '--noise', str(oracle.noise))
     assert code == 0 and result['verdict'] == 'stable'
 
