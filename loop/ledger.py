@@ -55,7 +55,7 @@ LEGACY_SCHEMA_VERSION = 1
 RUNS = Path(__file__).resolve().parents[1] / 'loop-runs'
 
 V1_KINDS = ('run-start', 'iteration', 'confirmation', 'stop', 'landing', 'merge')
-KINDS = (*V1_KINDS, 'refusal', 'override', 'forced-run')
+KINDS = (*V1_KINDS, 'refusal', 'override', 'forced-run', 'strength')
 VERDICTS = ('accepted-on-dev', 'rejected', 'invalid')
 CONFIRMATIONS = ('confirmed', 'not-confirmed', 'regressed')
 CORE_STOPS = (
@@ -123,6 +123,7 @@ MERGE_ALLOWED = frozenset({'iteration', 'url', 'merge_commit'})
 STOP_ALLOWED = frozenset({'reason', 'detail'})
 REFUSAL_ALLOWED = frozenset({'precondition', 'gate', 'reason', 'detail', 'report', 'missing', 'iteration'})
 OVERRIDE_ALLOWED = frozenset({'override', 'report', 'strength_report', 'reason', 'operator', 'gate', 'detail'})
+STRENGTH_ALLOWED = frozenset({'report', 'strength_report', 'trigger', 'iteration', 'verdict', 'detail'})
 
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _SCHEMA_KEYWORDS = frozenset({'$schema', '$id', 'type', 'properties', 'required', 'additionalProperties', 'allOf',
@@ -455,6 +456,23 @@ def _check_v2(
                 raise ValueError(f'{kind} {text_key} must be a string')
         return
 
+    if kind == 'strength':
+        unknown = set(payload) - STRENGTH_ALLOWED
+        if unknown:
+            raise ValueError(f'A strength entry has unknown fields {sorted(unknown)}')
+        report = payload.get('report') if 'report' in payload else payload.get('strength_report')
+        if not isinstance(report, dict):
+            raise ValueError('A strength entry requires a report (report or strength_report) object')
+        for text_key in ('trigger', 'verdict'):
+            if text_key in payload and payload[text_key] is not None and not _nonempty_str(payload[text_key]):
+                raise ValueError(f'strength {text_key} must be a non-empty string')
+        if 'detail' in payload and payload['detail'] is not None and not isinstance(payload['detail'], str):
+            raise ValueError('strength detail must be a string')
+        if 'iteration' in payload and payload['iteration'] is not None and (
+                type(payload['iteration']) is not int or payload['iteration'] < 0):
+            raise ValueError('strength iteration must be a non-negative integer')
+        return
+
     if kind == 'stop':
         unknown = set(payload) - STOP_ALLOWED
         if unknown or 'reason' not in payload:
@@ -709,7 +727,7 @@ def append(
             or runs_dir is not None
             or payload_validator is not None
             or stop_reasons is not None
-            or kind in ('refusal', 'override', 'forced-run')
+            or kind in ('refusal', 'override', 'forced-run', 'strength')
         )
         if entries:
             existing_version = entries[0]['schema_version']

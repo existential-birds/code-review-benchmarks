@@ -43,6 +43,7 @@ from loop import (
     rounds,
     settings,
     slots,
+    strength,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,6 +121,83 @@ def canary_round(
     return dict(hook(loaded.agent, name, out_dir))
 
 
+_UNPATCHED_CANARY_ROUND = canary_round
+
+
+def _uses_strength_gate(loaded: settings.Settings, adapter: contract.AgentAdapter) -> bool:
+    del adapter
+    if canary_round is not _UNPATCHED_CANARY_ROUND:
+        return False
+    return loaded.judge_slot is not None
+
+
+def _strength_gate(
+    name: str,
+    loaded: settings.Settings,
+    state: dict[str, Any],
+    *,
+    adapter: contract.AgentAdapter,
+    patterns: Sequence[re.Pattern[str]],
+    paths: loop_paths.AgentPaths,
+) -> strength.StrengthEvaluation:
+    out_dir = paths.artifacts_dir / name
+    while True:
+        try:
+            evaluation = strength.check_strength(loaded, adapter, out_dir)
+        except Exception as error:
+            if limited([str(error)], [name], patterns=patterns, paths=paths):
+                _wait(state, loaded, f'The strength check {name}')
+                continue
+            raise
+        canary_info = evaluation.report.details.get('canary')
+        if isinstance(canary_info, Mapping) and canary_info.get('verdict') == 'invalid':
+            err_msg = str(canary_info.get('error') or '')
+            if limited([err_msg], [name], patterns=patterns, paths=paths):
+                _wait(state, loaded, f'The strength check {name}')
+                continue
+        return evaluation
+
+
+def _append_strength_refusal(
+    folder: Path,
+    loaded: settings.Settings,
+    evaluation: strength.StrengthEvaluation,
+    *,
+    iteration_count: int = 0,
+) -> None:
+    payload: dict[str, Any] = {
+        'gate': 'strength',
+        'precondition': 'judge_strength',
+        'reason': evaluation.reason_text,
+        'detail': '; '.join(evaluation.reasons),
+        'report': strength.to_dict(evaluation.report),
+    }
+    if iteration_count > 0:
+        payload['iteration'] = iteration_count
+    ledger.append(folder, 'refusal', payload, agent=loaded.name)
+
+
+def _append_strength_override(
+    folder: Path,
+    loaded: settings.Settings,
+    evaluation: strength.StrengthEvaluation,
+) -> None:
+    report_dict = strength.to_dict(evaluation.report)
+    ledger.append(
+        folder,
+        'override',
+        {
+            'override': 'force-weak-judge',
+            'gate': 'strength',
+            'reason': evaluation.reason_text,
+            'detail': '; '.join(evaluation.reasons),
+            'report': report_dict,
+            'strength_report': report_dict,
+        },
+        agent=loaded.name,
+    )
+
+
 def iterate(
     run: str,
     loaded: settings.Settings,
@@ -127,6 +205,9 @@ def iterate(
     adapter: contract.AgentAdapter | None = None,
     run_started_at: datetime | None = None,
     run_prior_cost_usd: float | None = None,
+    force_weak_judge: bool = False,
+    judge_unverified: bool | None = None,
+    check_strength: bool = True,
 ) -> dict[str, Any]:
     active = adapter or _adapter(loaded)
     active_root = _ACTIVE_ROOT.get() or ROOT
@@ -137,6 +218,9 @@ def iterate(
         root=active_root,
         run_started_at=run_started_at,
         run_prior_cost_usd=run_prior_cost_usd,
+        force_weak_judge=force_weak_judge,
+        judge_unverified=judge_unverified,
+        check_strength=check_strength,
     )
 
 
@@ -808,16 +892,21 @@ def _call_iterate(
     *,
     run_started_at: datetime,
     run_prior_cost_usd: float,
+    judge_unverified: bool = False,
+    check_strength: bool = True,
 ) -> Mapping[str, Any]:
     sig = inspect.signature(iterate)
     if 'adapter' in sig.parameters:
-        return iterate(
-            run,
-            loaded,
-            adapter=adapter,
-            run_started_at=run_started_at,
-            run_prior_cost_usd=run_prior_cost_usd,
-        )
+        kwargs: dict[str, Any] = {
+            'adapter': adapter,
+            'run_started_at': run_started_at,
+            'run_prior_cost_usd': run_prior_cost_usd,
+        }
+        if 'judge_unverified' in sig.parameters:
+            kwargs['judge_unverified'] = judge_unverified
+        if 'check_strength' in sig.parameters:
+            kwargs['check_strength'] = check_strength
+        return iterate(run, loaded, **kwargs)
     return iterate(run, loaded)
 
 
@@ -828,19 +917,69 @@ def drive(
     resumed: bool,
     *,
     adapter: contract.AgentAdapter | None = None,
+    force_weak_judge: bool = False,
 ) -> tuple[str, str]:
     """Repeat iterations until a stop rule says why not; return the reason and its detail."""
     active = adapter or _adapter(loaded)
     paths = _paths(loaded)
     folder = paths.run_dir(run)
     patterns = _limit_patterns(loaded, active)
+    uses_strength = _uses_strength_gate(loaded, active)
     canaried: int | None = None
+    judge_unverified = bool(force_weak_judge)
+
+    init_entries = ledger.read(folder)
+    if init_entries:
+        init_start = ledger._body(init_entries[0])
+        if init_start.get('forced_weak_judge') or any(
+            e['kind'] in ('override', 'forced-run') and ledger._body(e).get('override') == 'force-weak-judge'
+            for e in init_entries
+        ):
+            judge_unverified = True
+
     if resumed:
-        entries = ledger.read(folder)
-        result = _canary(canary_name(run, len(entries)), loaded, state, adapter=active, patterns=patterns, paths=paths)
-        if result['verdict'] == 'drifted':
-            raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
-        canaried = sum(entry['kind'] == 'iteration' for entry in entries)
+        entries = init_entries
+        iter_count = sum(entry['kind'] == 'iteration' for entry in entries)
+        if uses_strength:
+            evaluation = _strength_gate(
+                canary_name(run, len(entries)),
+                loaded,
+                state,
+                adapter=active,
+                patterns=patterns,
+                paths=paths,
+            )
+            report_dict = strength.to_dict(evaluation.report)
+            if evaluation.passed:
+                ledger.append(
+                    folder,
+                    'strength',
+                    {
+                        'trigger': 'resume',
+                        'iteration': iter_count,
+                        'verdict': evaluation.report.verdict,
+                        'report': report_dict,
+                    },
+                    agent=loaded.name,
+                )
+            elif force_weak_judge:
+                _append_strength_override(folder, loaded, evaluation)
+                judge_unverified = True
+            else:
+                _append_strength_refusal(folder, loaded, evaluation, iteration_count=iter_count)
+                raise Stop('strength-check-failed', evaluation.reason_text)
+        else:
+            result = _canary(
+                canary_name(run, len(entries)),
+                loaded,
+                state,
+                adapter=active,
+                patterns=patterns,
+                paths=paths,
+            )
+            if result['verdict'] == 'drifted':
+                raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
+        canaried = iter_count
 
     while True:
         entries = ledger.read(folder)
@@ -857,23 +996,53 @@ def drive(
             continue
         if stop := due(entries, loaded, now()):
             return stop
+        every = strength.effective_strength_every(loaded) if uses_strength else loaded['canary_every']
         if (
-            loaded['canary_every'] > 0
+            every > 0
             and iterations
-            and len(iterations) % loaded['canary_every'] == 0
+            and len(iterations) % every == 0
             and canaried != len(iterations)
         ):
             canaried = len(iterations)
-            result = _canary(
-                canary_name(run, len(entries)),
-                loaded,
-                state,
-                adapter=active,
-                patterns=patterns,
-                paths=paths,
-            )
-            if result['verdict'] == 'drifted':
-                raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
+            if uses_strength:
+                evaluation = _strength_gate(
+                    canary_name(run, len(entries)),
+                    loaded,
+                    state,
+                    adapter=active,
+                    patterns=patterns,
+                    paths=paths,
+                )
+                report_dict = strength.to_dict(evaluation.report)
+                if evaluation.passed:
+                    ledger.append(
+                        folder,
+                        'strength',
+                        {
+                            'trigger': 'periodic',
+                            'iteration': len(iterations),
+                            'verdict': evaluation.report.verdict,
+                            'report': report_dict,
+                        },
+                        agent=loaded.name,
+                    )
+                elif force_weak_judge:
+                    _append_strength_override(folder, loaded, evaluation)
+                    judge_unverified = True
+                else:
+                    _append_strength_refusal(folder, loaded, evaluation, iteration_count=len(iterations))
+                    raise Stop('strength-check-failed', evaluation.reason_text)
+            else:
+                result = _canary(
+                    canary_name(run, len(entries)),
+                    loaded,
+                    state,
+                    adapter=active,
+                    patterns=patterns,
+                    paths=paths,
+                )
+                if result['verdict'] == 'drifted':
+                    raise Stop('judge-drift', f'The canary {result["job"]} moved {", ".join(result["moved"])}')
 
         run_started_at = datetime.fromisoformat(start_env['time'])
         prior_cost = sum(spend(item.get('cost', {})) for item in iterations)
@@ -883,6 +1052,8 @@ def drive(
             active,
             run_started_at=run_started_at,
             run_prior_cost_usd=prior_cost,
+            judge_unverified=judge_unverified,
+            check_strength=not uses_strength,
         )
         entry = ledger._body(raw_entry)
         n = entry['iteration']
@@ -906,12 +1077,20 @@ def finish(
     resumed: bool,
     *,
     adapter: contract.AgentAdapter | None = None,
+    force_weak_judge: bool = False,
 ) -> int:
     """Drive the run to a stop, record it and print the run report."""
     active = adapter or _adapter(loaded)
     folder = _paths(loaded).run_dir(run)
     try:
-        reason, detail = drive(run, loaded, dict(waited=False), resumed, adapter=active)
+        reason, detail = drive(
+            run,
+            loaded,
+            dict(waited=False),
+            resumed,
+            adapter=active,
+            force_weak_judge=force_weak_judge,
+        )
     except Stop as stop:
         reason, detail = stop.args
     except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
@@ -996,6 +1175,7 @@ def start(
     adapter: contract.AgentAdapter | None = None,
     adapter_spec: str | None = None,
     root: Path | None = None,
+    force_weak_judge: bool = False,
 ) -> int:
     active = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
     active_root = root or ROOT
@@ -1007,6 +1187,7 @@ def start(
         paths = loop_paths.agent_paths(active_root, loaded.name)
         folder = paths.run_dir(run)
         patterns = _limit_patterns(loaded, active)
+        uses_strength = _uses_strength_gate(loaded, active)
         with lock(run, loaded.name):
             if (folder / 'ledger.jsonl').exists() and any(
                 e['kind'] == 'run-start' for e in ledger.read(folder)
@@ -1018,25 +1199,83 @@ def start(
             sig_p = inspect.signature(prereqs)
             prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
             prune(run, loaded, expired=True)
-            try:
-                result = _canary(
-                    canary_name(run, 0),
-                    loaded,
-                    dict(waited=False),
-                    adapter=active,
-                    patterns=patterns,
-                    paths=paths,
-                )
-            except Stop as stop:
-                raise RuntimeError(f'The run did not start: {stop.args[1]}') from None
-            if result['verdict'] == 'drifted':
-                print(json.dumps(result, indent=2, allow_nan=False))
-                print(
-                    f'The judge drifted on {", ".join(result["moved"])}, so the run did not start. A person decides '
-                    'whether the judge changed: python -m loop.canary --record',
-                    file=sys.stderr,
-                )
-                return 1
+            strength_report_dict: dict[str, Any]
+            forced_override_eval: strength.StrengthEvaluation | None = None
+            agent_payload: dict[str, Any] = {}
+            if uses_strength:
+                if not isinstance(active, contract.JudgeStrengthChecker):
+                    reason = (
+                        f'Adapter for agent {loaded.name!r} declares judge_slot {loaded.judge_slot!r} '
+                        'but does not implement JudgeStrengthChecker.check_judge_strength'
+                    )
+                    ledger.append(
+                        folder,
+                        'refusal',
+                        {
+                            'gate': 'strength',
+                            'precondition': 'judge_strength',
+                            'reason': reason,
+                            'detail': reason,
+                        },
+                        agent=loaded.name,
+                    )
+                    raise TypeError(reason)
+                try:
+                    evaluation = _strength_gate(
+                        canary_name(run, 0),
+                        loaded,
+                        dict(waited=False),
+                        adapter=active,
+                        patterns=patterns,
+                        paths=paths,
+                    )
+                except Stop as stop:
+                    raise RuntimeError(f'The run did not start: {stop.args[1]}') from None
+                strength_report_dict = strength.to_dict(evaluation.report)
+                if not evaluation.passed and not force_weak_judge:
+                    _append_strength_refusal(folder, loaded, evaluation)
+                    print(json.dumps(strength_report_dict, indent=2, allow_nan=False))
+                    print(
+                        f'Judge strength check refused run {run}: {evaluation.reason_text}',
+                        file=sys.stderr,
+                    )
+                    return 1
+                if not evaluation.passed and force_weak_judge:
+                    forced_override_eval = evaluation
+                    print(
+                        f'WARNING: forcing run {run} with weak judge: {evaluation.reason_text}',
+                        file=sys.stderr,
+                    )
+                canary_info = evaluation.report.details.get('canary')
+                if isinstance(canary_info, Mapping):
+                    agent_payload['canary'] = dict(canary_info)
+                    if 'judge' in canary_info:
+                        agent_payload['judge'] = canary_info['judge']
+            else:
+                try:
+                    result = _canary(
+                        canary_name(run, 0),
+                        loaded,
+                        dict(waited=False),
+                        adapter=active,
+                        patterns=patterns,
+                        paths=paths,
+                    )
+                except Stop as stop:
+                    raise RuntimeError(f'The run did not start: {stop.args[1]}') from None
+                if result['verdict'] == 'drifted':
+                    print(json.dumps(result, indent=2, allow_nan=False))
+                    print(
+                        f'The judge drifted on {", ".join(result["moved"])}, so the run did not start. A person decides '
+                        'whether the judge changed: python -m loop.canary --record',
+                        file=sys.stderr,
+                    )
+                    return 1
+                agent_payload = {'canary': result}
+                if 'judge' in result:
+                    agent_payload['judge'] = result['judge']
+                strength_report_dict = strength.to_dict(strength.skipped_report(loaded.agent))
+
             base_build = _baseline_build_result(active, loaded)
             try:
                 base_manifest, base_meta = restore.store_baseline_snapshot(
@@ -1071,27 +1310,31 @@ def start(
             baseline_info: dict[str, Any] = {'commit': base_commit, 'build_id': base_build.build_id}
             if base_meta.get('tree_hash'):
                 baseline_info['tree_hash'] = base_meta['tree_hash']
-            agent_payload: dict[str, Any] = {'canary': result}
-            if 'judge' in result:
-                agent_payload['judge'] = result['judge']
-            ledger.append(
-                folder,
-                'run-start',
-                dict(
-                    settings=effective(loaded),
-                    comparable_slots=loaded.comparable_slots(),
-                    slots=loaded.comparable_slots(),
-                    suite_commit=commit,
-                    baseline=baseline_info,
-                    baseline_commit=base_commit,
-                    baseline_snapshot_sha256=base_manifest.manifest_sha256,
-                    baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
-                    noise_record_sha256=hashlib.sha256(noise_path.read_bytes()).hexdigest(),
-                    agent_payload=agent_payload,
-                ),
-                agent=loaded.name,
+            start_fields: dict[str, Any] = dict(
+                settings=effective(loaded),
+                comparable_slots=loaded.comparable_slots(),
+                slots=loaded.comparable_slots(),
+                suite_commit=commit,
+                baseline=baseline_info,
+                baseline_commit=base_commit,
+                baseline_snapshot_sha256=base_manifest.manifest_sha256,
+                baseline_summary_sha256=hashlib.sha256(summary.read_bytes()).hexdigest(),
+                noise_record_sha256=hashlib.sha256(noise_path.read_bytes()).hexdigest(),
+                strength_report=strength_report_dict,
+                forced_weak_judge=bool(forced_override_eval is not None),
             )
-            return finish(run, loaded, resumed=False, adapter=active)
+            if agent_payload:
+                start_fields['agent_payload'] = agent_payload
+            ledger.append(folder, 'run-start', start_fields, agent=loaded.name)
+            if forced_override_eval is not None:
+                _append_strength_override(folder, loaded, forced_override_eval)
+            return finish(
+                run,
+                loaded,
+                resumed=False,
+                adapter=active,
+                force_weak_judge=force_weak_judge,
+            )
     finally:
         _ACTIVE_ROOT.reset(token_root)
         _EXPLICIT_ADAPTER.reset(token_explicit)
@@ -1107,6 +1350,7 @@ def resume(
     adapter: contract.AgentAdapter | None = None,
     adapter_spec: str | None = None,
     root: Path | None = None,
+    force_weak_judge: bool = False,
 ) -> int:
     active = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
     active_root = root or ROOT
@@ -1147,7 +1391,13 @@ def resume(
                     + '\n'
                 )
             prune(run, loaded, expired=True)
-            return finish(run, loaded, resumed=True, adapter=active)
+            return finish(
+                run,
+                loaded,
+                resumed=True,
+                adapter=active,
+                force_weak_judge=force_weak_judge,
+            )
     finally:
         _ACTIVE_ROOT.reset(token_root)
         _EXPLICIT_ADAPTER.reset(token_explicit)
@@ -1191,6 +1441,11 @@ def main(
     )
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     parser.add_argument('--adapter', default=None, help='Optional adapter module[:attr] specification')
+    parser.add_argument(
+        '--force-weak-judge',
+        action='store_true',
+        help='Proceed even if the judge strength gate fails, recording an override and marking every iteration judge_unverified',
+    )
     arguments = parser.parse_args(argv)
     if arguments.resume and arguments.baseline_name:
         parser.error('--baseline-name starts a run; a resumed run keeps its baseline')
@@ -1222,6 +1477,7 @@ def main(
                 adapter=adapter,
                 adapter_spec=arguments.adapter,
                 root=active_root,
+                force_weak_judge=arguments.force_weak_judge,
             )
         loaded = settings.load(**overrides) if arguments.agent is None else settings.load(arguments.agent, **overrides)
         return start(
@@ -1231,6 +1487,7 @@ def main(
             adapter=adapter,
             adapter_spec=arguments.adapter,
             root=active_root,
+            force_weak_judge=arguments.force_weak_judge,
         )
     except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
         print(error, file=sys.stderr)

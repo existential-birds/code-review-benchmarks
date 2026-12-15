@@ -1,12 +1,12 @@
-"""loop.canary over recorded oracle rounds, from the stand-in harbor run of test_loop_rounds."""
+"""Review canary through ``adapters.review`` over recorded oracle rounds (#780)."""
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from adapters.review import noise as review_noise
-from loop import canary, rounds, sets, settings
+from adapters.review import ReviewAdapter, canary as review_canary, noise as review_noise, strength as review_strength
+from loop import canary, contract, rounds, sets, settings
 import test_loop_noise
 import test_loop_rounds
 from test_loop_rounds import counts, write_job
@@ -30,25 +30,53 @@ def test_the_canary_cases_are_the_climb_sets_first_and_the_ones_noise_references
 @pytest.fixture
 def oracle(workspace, monkeypatch):
     """noise.json's canary block, and a harbor run that scores each round's oracle trials as told."""
-    monkeypatch.setattr(canary, 'CASES', workspace / 'cases.txt')
-    reference = {'case-a': dict(matched_count=1.8, matched_tp_count=1.2, unmatched_tp_count=0.0,
-                                golden_covered_count=1.0),
-                 'case-b': dict(matched_count=2.0, matched_tp_count=1.0, unmatched_tp_count=0.4,
-                                golden_covered_count=1.0)}
-    (workspace / 'noise.json').write_text(json.dumps(dict(derived={'sigma': 0.01}, canary=dict(
-        cases=['case-a', 'case-b'], counts=list(review_noise.CANARY_COUNTS), judge=JUDGE, reference=reference,
-        tolerance=1.6))))
+    monkeypatch.setattr(review_canary, 'CASES', workspace / 'cases.txt')
+    reference = {
+        'case-a': dict(
+            matched_count=1.8,
+            matched_tp_count=1.2,
+            unmatched_tp_count=0.0,
+            golden_covered_count=1.0,
+        ),
+        'case-b': dict(
+            matched_count=2.0,
+            matched_tp_count=1.0,
+            unmatched_tp_count=0.4,
+            golden_covered_count=1.0,
+        ),
+    }
+    (workspace / 'noise.json').write_text(
+        json.dumps(
+            dict(
+                derived={'sigma': 0.01},
+                canary=dict(
+                    cases=['case-a', 'case-b'],
+                    counts=list(review_noise.CANARY_COUNTS),
+                    judge=JUDGE,
+                    reference=reference,
+                    tolerance=1.6,
+                ),
+            )
+        ),
+        encoding='utf-8',
+    )
     plan, calls = [], []
+
     def harbor(command, check):
         calls.append(command)
-        write_job(Path('jobs') / command[command.index('--job-name') + 1], Path(command[command.index('-p') + 1]),
-                  plan.pop(0), record=False)
+        write_job(
+            Path('jobs') / command[command.index('--job-name') + 1],
+            Path(command[command.index('-p') + 1]),
+            plan.pop(0),
+            record=False,
+        )
+
     monkeypatch.setattr(rounds, 'subprocess', SimpleNamespace(run=harbor))
-    return SimpleNamespace(noise=workspace / 'noise.json', plan=plan, calls=calls)
+    return SimpleNamespace(noise=workspace / 'noise.json', cases=workspace / 'cases.txt', plan=plan, calls=calls)
 
 
 def check(capsys, *arguments) -> tuple[int, dict, str]:
-    code = canary.main(list(arguments))
+    code = review_canary.main(list(arguments))
     out, err = capsys.readouterr()
     return code, json.loads(out), err
 
@@ -59,7 +87,8 @@ def test_counts_within_the_tolerance_are_stable(oracle, capsys):
     assert code == 0 and result['verdict'] == 'stable' and result['moved'] == result['unscored'] == []
     assert (result['job'], result['judge'], result['tolerance']) == ('canary-1-round-1-attempt-1', JUDGE, 1.6)
     assert result['cases']['case-a']['matched_count'] == pytest.approx(
-        dict(reference=1.8, observed=1, delta=-0.8))
+        dict(reference=1.8, observed=1, delta=-0.8)
+    )
     assert '-c' in oracle.calls[0] and str(rounds.ORACLE_CONFIG) in oracle.calls[0]
 
 
@@ -103,10 +132,12 @@ def test_a_round_that_isnt_the_oracles_or_this_judges_is_refused(oracle, capsys)
     assert check(capsys, '--name', 'canary-1', '--noise', str(oracle.noise))[0] == 0
     summary = Path('artifacts/loop/canary-1/summary.json')
     state = json.loads(summary.read_text())
-    for change, message in (({'request': {'build': 'pinned'}}, "--build oracle, not 'pinned'"),
-                            ({'catalog_identity': {'judge': 'other/judge'}}, f'judge {JUDGE}, not other/judge'),
-                            ({'cases': {'case-a': state['cases']['case-a']}}, "include the canary cases ['case-b']"),
-                            ({'rounds': state['rounds'] * 2}, 'one finished round, not 2')):
+    for change, message in (
+        ({'request': {'build': 'pinned'}}, "--build oracle, not 'pinned'"),
+        ({'catalog_identity': {'judge': 'other/judge'}}, f'judge {JUDGE}, not other/judge'),
+        ({'cases': {'case-a': state['cases']['case-a']}}, "include the canary cases ['case-b']"),
+        ({'rounds': state['rounds'] * 2}, 'one finished round, not 2'),
+    ):
         Path('changed.json').write_text(json.dumps(state | change))
         code, result, _ = check(capsys, '--summary', 'changed.json', '--noise', str(oracle.noise))
         assert code == 2 and result['verdict'] == 'invalid' and message in result['error']
@@ -123,14 +154,23 @@ def test_record_replaces_only_the_reference_from_a_fully_scored_round(oracle, ca
     code, result, _ = check(capsys, '--summary', summary, '--noise', str(oracle.noise), '--record')
     after = json.loads(oracle.noise.read_text())
     identity = json.loads(Path(summary).read_text())['catalog_identity']
-    assert code == 0 and result == dict(recorded=str(oracle.noise), canary=after['canary'], replaced=dict(
-        reference=before['canary']['reference'], judge='old/judge',
-        catalog=dict(reviewbench_revision=None, split=None), source=None))
+    assert code == 0 and result == dict(
+        recorded=str(oracle.noise),
+        canary=after['canary'],
+        replaced=dict(
+            reference=before['canary']['reference'],
+            judge='old/judge',
+            catalog=dict(reviewbench_revision=None, split=None),
+            source=None,
+        ),
+    )
     assert after['derived'] == before['derived']
     assert after['canary'] == before['canary'] | dict(
-        judge=JUDGE, source=dict(summary=summary, job='canary-1-round-1-attempt-1'),
-        catalog={key: identity[key] for key in canary.IDENTITY},
-        reference={case: {key: MOVED[case][key] for key in review_noise.CANARY_COUNTS} for case in MOVED})
+        judge=JUDGE,
+        source=dict(summary=summary, job='canary-1-round-1-attempt-1'),
+        catalog={key: identity[key] for key in review_canary.IDENTITY},
+        reference={case: {key: MOVED[case][key] for key in review_noise.CANARY_COUNTS} for case in MOVED},
+    )
     code, result, _ = check(capsys, '--summary', summary, '--noise', str(oracle.noise))
     assert code == 0 and result['verdict'] == 'stable'
 
@@ -140,12 +180,17 @@ def test_a_round_from_another_revision_or_split_than_the_reference_is_refused(or
     assert check(capsys, '--name', 'canary-1', '--noise', str(oracle.noise))[0] == 0
     identity = json.loads(Path('artifacts/loop/canary-1/summary.json').read_text())['catalog_identity']
     data = json.loads(oracle.noise.read_text())
-    for key in canary.IDENTITY:
+    for key in review_canary.IDENTITY:
         # A reference derived by loop.noise shares the measurement's catalog.
-        data['catalog'] = {name: identity[name] for name in canary.IDENTITY} | {key: 'other'}
+        data['catalog'] = {name: identity[name] for name in review_canary.IDENTITY} | {key: 'other'}
         oracle.noise.write_text(json.dumps(data))
-        code, result, _ = check(capsys, '--summary', 'artifacts/loop/canary-1/summary.json',
-                                '--noise', str(oracle.noise))
+        code, result, _ = check(
+            capsys,
+            '--summary',
+            'artifacts/loop/canary-1/summary.json',
+            '--noise',
+            str(oracle.noise),
+        )
         assert code == 2 and result['verdict'] == 'invalid' and f'recorded on {key} other' in result['error']
 
 
@@ -187,3 +232,41 @@ def test_a_name_whose_round_failed_is_scored_afresh(oracle, capsys):
     assert code == 2 and result['verdict'] == 'invalid'
     code, result, _ = check(capsys, '--name', 'canary-1', '--noise', str(oracle.noise))
     assert code == 0 and result['verdict'] == 'stable' and len(oracle.calls) == 2
+
+
+def test_review_adapter_strength_check_preserves_canary_pass_and_drift(oracle):
+    loaded = settings.load()
+    adapter = ReviewAdapter(noise_path=oracle.noise, canary_cases_path=oracle.cases)
+    assert isinstance(adapter, contract.JudgeStrengthChecker)
+
+    oracle.plan.append(STEADY)
+    passed_report = adapter.check_judge_strength(loaded.agent, Path('artifacts/loop/strength-pass'))
+    assert passed_report.verdict == 'pass'
+    assert passed_report.details['canary']['verdict'] == 'stable'
+    assert passed_report.details['planted_item_check']['passed'] is True
+    assert passed_report.details['mutation_check']['passed'] is True
+    assert passed_report.canary_cases == ('case-a', 'case-b')
+
+    oracle.plan.append(MOVED)
+    drifted_report = adapter.check_judge_strength(loaded.agent, Path('artifacts/loop/strength-drift'))
+    assert drifted_report.verdict == 'fail'
+    assert drifted_report.details['canary']['verdict'] == 'drifted'
+    assert drifted_report.details['canary']['moved'] == ['case-a']
+    assert drifted_report.details['mutation_check']['passed'] is False
+    assert any('case-a' in r and '1.6' in r for r in drifted_report.reasons)
+
+    # Recorded summary with an unscored case also fails through review_strength.
+    catalog = Path('artifacts/loop/strength-pass/catalog')
+    write_job(Path('jobs/lost-adapter'), catalog, {'case-a': STEADY['case-a'], 'case-b': None}, record=False)
+    lost_summary = dict(request={'build': 'oracle'}, **rounds.summarise(catalog, ['lost-adapter'], oracle=True))
+    unscored_report = review_strength.check_judge_strength(
+        loaded.agent,
+        Path('artifacts/loop/strength-unscored'),
+        noise_path=oracle.noise,
+        summary=lost_summary,
+    )
+    assert unscored_report.verdict == 'fail'
+    assert unscored_report.details['canary']['unscored'] == ['case-b']
+
+    # loop.canary wrapper remains CLI-compatible.
+    assert canary.IDENTITY == review_canary.IDENTITY

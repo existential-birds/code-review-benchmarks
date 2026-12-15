@@ -22,7 +22,9 @@
         "landing",
         "merge",
         "refusal",
-        "forced-run"
+        "override",
+        "forced-run",
+        "strength"
       ]
     },
     "payload": { "type": "object" }
@@ -98,6 +100,7 @@
               }
             },
             "cost": { "type": "object" },
+            "judge_unverified": { "type": "boolean" },
             "unverified_judge": { "type": "boolean" },
             "agent_payload": { "type": "object" }
           }
@@ -157,6 +160,7 @@
             "url": { "type": "string", "minLength": 1 },
             "branch": { "type": "string", "minLength": 1 },
             "commit": { "type": "string", "minLength": 1 },
+            "judge_unverified": { "type": "boolean" },
             "unverified_judge": { "type": "boolean" }
           }
         }
@@ -185,8 +189,31 @@
           "additionalProperties": false,
           "required": ["gate", "reason"],
           "properties": {
+            "precondition": { "type": "string", "minLength": 1 },
             "gate": { "type": "string", "enum": ["strength", "noise", "prerequisites", "validation"] },
             "reason": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" },
+            "report": { "type": ["object", "null"] },
+            "missing": { "type": ["string", "array"] },
+            "iteration": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    {
+      "properties": {
+        "kind": { "enum": ["override", "forced-run"] },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["override"],
+          "properties": {
+            "override": { "const": "force-weak-judge" },
+            "reason": { "type": "string", "minLength": 1 },
+            "report": { "type": "object" },
+            "strength_report": { "type": "object" },
+            "operator": { "type": "string", "minLength": 1 },
+            "gate": { "type": "string", "minLength": 1 },
             "detail": { "type": "string" }
           }
         }
@@ -194,16 +221,18 @@
     },
     {
       "properties": {
-        "kind": { "const": "forced-run" },
+        "kind": { "const": "strength" },
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["override", "reason", "strength_report"],
+          "required": ["report"],
           "properties": {
-            "override": { "const": "force-weak-judge" },
-            "reason": { "type": "string", "minLength": 1 },
+            "report": { "type": "object" },
             "strength_report": { "type": "object" },
-            "operator": { "type": "string", "minLength": 1 }
+            "trigger": { "type": "string", "minLength": 1 },
+            "iteration": { "type": "integer", "minimum": 0 },
+            "verdict": { "type": "string", "minLength": 1 },
+            "detail": { "type": "string" }
           }
         }
       }

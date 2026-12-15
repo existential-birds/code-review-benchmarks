@@ -32,7 +32,7 @@ import sys
 import time
 from typing import Any
 
-from loop import contract, decide, guard, ledger, paths as loop_paths, propose, restore, rounds, settings, slots
+from loop import contract, decide, guard, ledger, paths as loop_paths, propose, restore, rounds, settings, slots, strength
 
 ROOT = Path(__file__).resolve().parents[1]
 CLONE = Path('.cache/loop/daydream')
@@ -695,6 +695,9 @@ def iterate(
     root: Path = ROOT,
     run_started_at: datetime | None = None,
     run_prior_cost_usd: float | None = None,
+    force_weak_judge: bool = False,
+    judge_unverified: bool | None = None,
+    check_strength: bool = True,
 ) -> dict[str, Any]:
     """Run one iteration of the run and return its ledger entry."""
     active_adapter = adapter or loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
@@ -706,7 +709,70 @@ def iterate(
     if run_prior_cost_usd is not None:
         base['run_prior_cost_usd'] = run_prior_cost_usd
 
+    entries = ledger.read(folder)
+    start_body = ledger._body(entries[0])
+    iterations_before = [ledger._body(e) for e in entries if e['kind'] == 'iteration']
+    forced_in_ledger = bool(start_body.get('forced_weak_judge')) or any(
+        e['kind'] in ('override', 'forced-run') and ledger._body(e).get('override') == 'force-weak-judge'
+        for e in entries
+    )
+    is_forced = bool(force_weak_judge or judge_unverified or forced_in_ledger)
+
     active_adapter.check_prerequisites(loaded.agent)
+
+    if (
+        check_strength
+        and loaded.judge_slot is not None
+        and isinstance(active_adapter, contract.JudgeStrengthChecker)
+    ):
+        every = strength.effective_strength_every(loaded)
+        due_periodic = bool(every > 0 and iterations_before and len(iterations_before) % every == 0)
+        if (force_weak_judge and not forced_in_ledger) or due_periodic:
+            out_dir = paths.artifacts_dir / f'{run}-strength-{len(entries)}'
+            evaluation = strength.check_strength(loaded, active_adapter, out_dir)
+            report_dict = strength.to_dict(evaluation.report)
+            if evaluation.passed:
+                ledger.append(
+                    folder,
+                    'strength',
+                    {
+                        'trigger': 'iterate',
+                        'iteration': len(iterations_before),
+                        'verdict': evaluation.report.verdict,
+                        'report': report_dict,
+                    },
+                    agent=loaded.name,
+                )
+            elif force_weak_judge:
+                ledger.append(
+                    folder,
+                    'override',
+                    {
+                        'override': 'force-weak-judge',
+                        'gate': 'strength',
+                        'reason': evaluation.reason_text,
+                        'detail': '; '.join(evaluation.reasons),
+                        'report': report_dict,
+                        'strength_report': report_dict,
+                    },
+                    agent=loaded.name,
+                )
+                is_forced = True
+            else:
+                ledger.append(
+                    folder,
+                    'refusal',
+                    {
+                        'gate': 'strength',
+                        'precondition': 'judge_strength',
+                        'reason': evaluation.reason_text,
+                        'detail': '; '.join(evaluation.reasons),
+                        'report': report_dict,
+                        **({'iteration': len(iterations_before)} if iterations_before else {}),
+                    },
+                    agent=loaded.name,
+                )
+                raise RuntimeError(f'Judge strength check refused iteration: {evaluation.reason_text}')
     work: dict[str, Any] = dict(
         run=run,
         fields=dict(iteration=base['iteration'], proposer=loaded['proposer']),
@@ -757,6 +823,8 @@ def iterate(
             if interrupted is None:
                 verdict = 'invalid'
                 reasons = [f'Snapshot verification failed: {error}']
+    if is_forced:
+        payload_fields['judge_unverified'] = True
     try:
         entry = ledger.append(
             folder,
@@ -792,6 +860,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--run', required=True, type=ledger._run_name, help='The run, a folder name under loop-runs/')
     parser.add_argument('--agent', type=Path, default=None, help='Path to agent settings TOML')
     parser.add_argument('--adapter', default=None, help='Optional adapter module[:attr] specification')
+    parser.add_argument(
+        '--force-weak-judge',
+        action='store_true',
+        help='Proceed even if the judge strength check fails, recording an override and marking iterations judge_unverified',
+    )
     arguments = parser.parse_args(argv)
 
     def interrupt(number: int, frame: object) -> None:
@@ -802,7 +875,13 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(number, interrupt)
     try:
         loaded = settings.load() if arguments.agent is None else settings.load(arguments.agent)
-        entry = iterate(arguments.run, loaded, adapter_spec=arguments.adapter, root=ROOT)
+        entry = iterate(
+            arguments.run,
+            loaded,
+            adapter_spec=arguments.adapter,
+            root=ROOT,
+            force_weak_judge=arguments.force_weak_judge,
+        )
     except (OSError, LookupError, RuntimeError, ValueError, TypeError) as error:
         print(json.dumps(dict(error=str(error)), indent=2))
         return 2

@@ -126,6 +126,12 @@ HARNESS_KEYS = frozenset({
     'smoke_case',
 })
 
+STRENGTH_KEYS = frozenset({
+    'min_agreement',
+    'max_false_admit_rate',
+    'strength_every',
+})
+
 GUARD_RATIO_TO_GUARD = {
     'max_cost_ratio': 'cost_per_case',
     'max_seconds_ratio': 'seconds_per_case',
@@ -219,7 +225,7 @@ def _check_unknown(table: Mapping[str, object], allowed: set[str] | frozenset[st
 def _parse_primary_metric(raw: object) -> contract.MetricSpec:
     if not isinstance(raw, dict):
         raise ValueError("Setting 'primary_metric' must be a table")
-    _check_unknown(raw, {'name', 'direction', 'target_gain'}, 'primary_metric')
+    _check_unknown(raw, {'name', 'direction', 'target_gain', 'judged'}, 'primary_metric')
     name = _require_str(_require_key(raw, 'name', 'primary_metric'), 'primary_metric.name')
     direction = _require_str(_require_key(raw, 'direction', 'primary_metric'), 'primary_metric.direction')
     if direction not in DIRECTIONS:
@@ -231,7 +237,13 @@ def _parse_primary_metric(raw: object) -> contract.MetricSpec:
         'primary_metric.target_gain',
         exclusive_minimum=0.0,
     )
-    return contract.MetricSpec(name=name, direction=direction, target_gain=target_gain)  # type: ignore[arg-type]
+    judged = _require_bool(raw.get('judged', False), 'primary_metric.judged')
+    return contract.MetricSpec(
+        name=name,
+        direction=direction,  # type: ignore[arg-type]
+        target_gain=target_gain,
+        judged=judged,
+    )
 
 
 def _parse_guards(raw: object) -> tuple[contract.GuardSpec, ...]:
@@ -243,7 +255,7 @@ def _parse_guards(raw: object) -> tuple[contract.GuardSpec, ...]:
         prefix = f'guards[{index}]'
         if not isinstance(entry, dict):
             raise ValueError(f'Setting {prefix!r} must be a table')
-        _check_unknown(entry, {'name', 'metric', 'direction', 'margin_kind', 'margin_value', 'noise_key'}, prefix)
+        _check_unknown(entry, {'name', 'metric', 'direction', 'margin_kind', 'margin_value', 'noise_key', 'judged'}, prefix)
         name = _require_str(_require_key(entry, 'name', prefix), f'{prefix}.name')
         if name in seen_names:
             raise ValueError(f'Duplicate guard name in {prefix}.name: {name!r}')
@@ -271,6 +283,7 @@ def _parse_guards(raw: object) -> tuple[contract.GuardSpec, ...]:
         noise_key: str | None = None
         if 'noise_key' in entry and entry['noise_key'] is not None:
             noise_key = _require_str(entry['noise_key'], f'{prefix}.noise_key')
+        judged = _require_bool(entry.get('judged', False), f'{prefix}.judged')
         parsed.append(
             contract.GuardSpec(
                 name=name,
@@ -279,6 +292,7 @@ def _parse_guards(raw: object) -> tuple[contract.GuardSpec, ...]:
                 margin_kind=margin_kind,  # type: ignore[arg-type]
                 margin_value=margin_value,
                 noise_key=noise_key,
+                judged=judged,
             )
         )
     return tuple(parsed)
@@ -394,7 +408,9 @@ def _parse_budgets(raw: object) -> contract.BudgetsSpec:
 def _parse_splits(raw: object) -> contract.SplitsSpec:
     if not isinstance(raw, dict):
         raise ValueError("Setting 'splits' must be a table")
-    _check_unknown(raw, SPLIT_KEYS, 'splits')
+    _check_unknown(raw, SPLIT_KEYS | {'strength_every'}, 'splits')
+    if 'strength_every' in raw and raw['strength_every'] is not None:
+        _require_int(raw['strength_every'], 'splits.strength_every', minimum=0)
     return contract.SplitsSpec(
         climb_cases=_require_str_list(
             _require_key(raw, 'climb_cases', 'splits'), 'splits.climb_cases', nonempty=True
@@ -455,6 +471,30 @@ def _parse_harness(raw: object) -> contract.HarnessSpec:
     )
 
 
+def _parse_strength(raw: object, *, fallback_every: int = 0) -> contract.StrengthSpec:
+    if raw is None:
+        return contract.StrengthSpec(strength_every=fallback_every)
+    if not isinstance(raw, dict):
+        raise ValueError("Setting 'strength' must be a table")
+    _check_unknown(raw, STRENGTH_KEYS, 'strength')
+    min_agreement: float | None = None
+    if 'min_agreement' in raw and raw['min_agreement'] is not None:
+        min_agreement = _require_float(raw['min_agreement'], 'strength.min_agreement', minimum=0.0, maximum=1.0)
+    max_false_admit_rate: float | None = None
+    if 'max_false_admit_rate' in raw and raw['max_false_admit_rate'] is not None:
+        max_false_admit_rate = _require_float(
+            raw['max_false_admit_rate'], 'strength.max_false_admit_rate', minimum=0.0, maximum=1.0
+        )
+    strength_every = fallback_every
+    if 'strength_every' in raw and raw['strength_every'] is not None:
+        strength_every = _require_int(raw['strength_every'], 'strength.strength_every', minimum=0)
+    return contract.StrengthSpec(
+        min_agreement=min_agreement,
+        max_false_admit_rate=max_false_admit_rate,
+        strength_every=strength_every,
+    )
+
+
 def _build_agent(data: Mapping[str, object]) -> contract.AgentSettings:
     name = _require_str(_require_key(data, 'name'), 'name')
     if not AGENT_NAME_RE.fullmatch(name):
@@ -463,7 +503,13 @@ def _build_agent(data: Mapping[str, object]) -> contract.AgentSettings:
     guards = _parse_guards(_require_key(data, 'guards'))
     parsed_slots = _parse_slots(_require_key(data, 'slots'))
     budgets = _parse_budgets(_require_table(data, 'budgets'))
-    splits = _parse_splits(_require_table(data, 'splits'))
+    raw_splits = _require_table(data, 'splits')
+    splits = _parse_splits(raw_splits)
+    split_strength_every = (
+        int(raw_splits['strength_every'])
+        if 'strength_every' in raw_splits and raw_splits['strength_every'] is not None
+        else 0
+    )
     stage_names = _require_str_list(_require_key(data, 'stage_names'), 'stage_names', nonempty=True)
     if len(set(stage_names)) != len(stage_names):
         raise ValueError("Setting 'stage_names' must not contain duplicates")
@@ -476,10 +522,19 @@ def _build_agent(data: Mapping[str, object]) -> contract.AgentSettings:
         slot_roles = {slot.role for slot in parsed_slots}
         if judge_slot not in slot_roles:
             raise ValueError(f"Setting 'judge_slot' names unknown slot {judge_slot!r}; declared slots: {sorted(slot_roles)}")
+    has_judged_metric = primary_metric.judged or any(guard.judged for guard in guards)
+    if has_judged_metric and judge_slot is None:
+        judged_names = ([primary_metric.name] if primary_metric.judged else []) + [
+            guard.name for guard in guards if guard.judged
+        ]
+        raise ValueError(
+            f"Settings declare judged metric(s) {judged_names} without a 'judge_slot'"
+        )
     auto_open_pr = _require_bool(data.get('auto_open_pr', True), 'auto_open_pr')
     max_proposal_attempts = _require_int(
         data.get('max_proposal_attempts', 3), 'max_proposal_attempts', minimum=1
     )
+    strength = _parse_strength(data.get('strength'), fallback_every=split_strength_every)
     return contract.AgentSettings(
         name=name,
         primary_metric=primary_metric,
@@ -494,6 +549,7 @@ def _build_agent(data: Mapping[str, object]) -> contract.AgentSettings:
         judge_slot=judge_slot,
         auto_open_pr=auto_open_pr,
         max_proposal_attempts=max_proposal_attempts,
+        strength=strength,
     )
 
 
@@ -576,6 +632,10 @@ class Settings:
     def max_proposal_attempts(self) -> int:
         return self.agent.max_proposal_attempts
 
+    @property
+    def strength(self) -> contract.StrengthSpec:
+        return self.agent.strength
+
     def comparable_slots(self) -> dict[str, dict[str, str]]:
         return self.agent.comparable_slots()
 
@@ -642,6 +702,12 @@ class Settings:
         if name in ('records_dataset', 'noise_record_path', 'judge_slot', 'auto_open_pr',
                     'max_proposal_attempts', 'stage_names'):
             return getattr(self.agent, name)
+        if name == 'min_agreement':
+            return self.agent.strength.min_agreement
+        if name == 'max_false_admit_rate':
+            return self.agent.strength.max_false_admit_rate
+        if name == 'strength_every':
+            return self.agent.strength.strength_every or self.agent.splits.canary_every
         if name in self._extra:
             return self._extra[name]
         raise KeyError(f'Unknown loop setting: {name}')
@@ -673,6 +739,12 @@ class Settings:
                     snapshot[key] = self[key]
         for key, value in self._noise_overrides.items():
             snapshot.setdefault(key, value)
+        if self.agent.strength.min_agreement is not None:
+            snapshot['min_agreement'] = self.agent.strength.min_agreement
+        if self.agent.strength.max_false_admit_rate is not None:
+            snapshot['max_false_admit_rate'] = self.agent.strength.max_false_admit_rate
+        if self.agent.strength.strength_every:
+            snapshot['strength_every'] = self.agent.strength.strength_every
         return snapshot
 
 
@@ -706,8 +778,11 @@ def _apply_override(
         if section == 'harness' and field in HARNESS_KEYS:
             raw['harness'][field] = value
             return field
-        if section == 'primary_metric' and field in {'name', 'direction', 'target_gain'}:
+        if section == 'primary_metric' and field in {'name', 'direction', 'target_gain', 'judged'}:
             raw['primary_metric'][field] = value
+            return field
+        if section == 'strength' and field in STRENGTH_KEYS:
+            raw.setdefault('strength', {})[field] = value
             return field
         raise ValueError(f'Unknown loop settings in overrides: {[key]}')
     if key in DERIVED or key in _noise_guard_keys(raw.get('guards', ())):
@@ -747,6 +822,9 @@ def _apply_override(
         raise ValueError(f'Unknown loop settings in overrides: {[key]}')
     if key in raw.get('slots', {}):
         raw['slots'][key] = {'comparable': raw['slots'][key]['comparable'], 'config': value}
+        return key
+    if key in STRENGTH_KEYS:
+        raw.setdefault('strength', {})[key] = value
         return key
     if key in ('name', 'records_dataset', 'noise_record_path', 'judge_slot',
                'auto_open_pr', 'max_proposal_attempts', 'stage_names'):
@@ -794,6 +872,7 @@ def load(
         'judge_slot',
         'auto_open_pr',
         'max_proposal_attempts',
+        'strength',
     }
     _check_unknown(data, known_root, 'settings')
 
@@ -823,6 +902,7 @@ def load(
             'budgets': dict(data['budgets']),
             'splits': dict(data['splits']),
             'harness': dict(data['harness']),
+            **({'strength': dict(data['strength'])} if isinstance(data.get('strength'), dict) else {}),
         }
         for okey, oval in overrides.items():
             overridden.add(_apply_override(mutable_raw, noise_overrides, raw_extra, okey, oval))

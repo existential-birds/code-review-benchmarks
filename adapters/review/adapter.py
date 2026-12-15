@@ -17,9 +17,10 @@ from adapters.review import (
     metrics as review_metrics,
     rounds as review_rounds,
     snapshots as review_snapshots,
+    strength as review_strength,
 )
 from benchmarks.daydream import build as daydream_build
-from loop import canary, confirm as loop_confirm, contract, guard, land, rounds, settings as settings_mod
+from loop import confirm as loop_confirm, contract, guard, land, settings as settings_mod
 
 AGENT_TOML = Path(__file__).with_name('agent.toml')
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,10 +64,14 @@ class ReviewAdapter:
         root: Path | None = None,
         benchmark: str = 'reviewbench',
         subprocess_run: Callable[..., Any] | None = None,
+        noise_path: Path | None = None,
+        canary_cases_path: Path | None = None,
     ) -> None:
         self.root = Path(root) if root is not None else REPO_ROOT
         self.benchmark = benchmark
         self._subprocess_run = subprocess_run
+        self._noise_path = noise_path
+        self._canary_cases_path = canary_cases_path
 
     def check_prerequisites(self, settings: contract.AgentSettings) -> None:
         os.environ.setdefault('REVIEWER_CODEX_AUTH_DIR', os.environ.get('CODEX_HOME') or str(Path.home() / '.codex'))
@@ -292,24 +297,26 @@ class ReviewAdapter:
         del settings
         return USAGE_LIMIT_PATTERNS
 
+    def judge_provenance(self, settings: contract.AgentSettings) -> dict[str, Any]:
+        return review_strength.judge_provenance(settings)
+
+    def check_judge_strength(self, settings: contract.AgentSettings, out_dir: Path) -> contract.StrengthReport:
+        return review_strength.check_judge_strength(
+            settings,
+            out_dir,
+            noise_path=self._noise_path,
+            cases_path=self._canary_cases_path,
+        )
+
     def run_canary(self, settings: contract.AgentSettings, name: str, out_dir: Path) -> dict[str, Any]:
         del out_dir
-        loaded = _to_settings(settings)
-        try:
-            block = canary.canary_block(canary.NOISE)
-            summary = rounds.run(
-                'oracle',
-                canary.CASES,
-                1,
-                name,
-                loaded=loaded,
-                concurrency=settings.budgets.concurrency,
-            )
-            return dict(canary.compare(block, summary))
-        except canary.NoReference as error:
-            return dict(verdict='no-reference', error=str(error))
-        except (ValueError, RuntimeError, OSError) as error:
-            return dict(verdict='invalid', error=str(error))
+        result, _ = review_strength.run_canary_round(
+            settings,
+            name,
+            noise_path=self._noise_path,
+            cases_path=self._canary_cases_path,
+        )
+        return result
 
     def pin_gap(self, summary_path: Path, settings: contract.AgentSettings, root: Path) -> str | None:
         loaded = _to_settings(settings)
