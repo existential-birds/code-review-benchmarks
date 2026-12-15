@@ -78,7 +78,7 @@ $(SETUP): benchmarks/daydream/build.json pyproject.toml benchmarks/pi/package-lo
 	uv pip install --python $(PY) --require-hashes -r .cache/daydream/runtime-requirements.lock
 	uv pip install --python $(PY) "harbor @ git+https://github.com/harbor-framework/harbor@$(HARBOR_COMMIT)"
 	uv pip install --python $(PY) --no-deps ".cache/daydream/$(DAYDREAM_WHEEL)" ".cache/daydream/$(DAYDREAM_ATIF_WHEEL)"
-	uv pip install --python $(PY) -e '.[test]'
+	uv pip install --python $(PY) -C editable_mode=compat -e '.[test]'
 	npm ci --omit=dev --prefix benchmarks/pi
 	touch $@
 

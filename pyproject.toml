@@ -3,32 +3,33 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "code-review-benchmarks"
+name = "general-loop"
 version = "0.1.0"
-description = "Harbor-based benchmarks for Daydream's code reviews"
+description = "General improvement loop core, plugin contract, conformance kit, and graph-spec validator"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-dependencies = ["typing-extensions==4.16.0", "huggingface-hub==2.7.0"]
+dependencies = [
+    "typing-extensions>=4.16.0",
+    "huggingface-hub>=2.7.0",
+    "jsonschema>=4.26.0",
+]
 
 [project.optional-dependencies]
-test = ["pytest==9.0.3", "jsonschema==4.26.0", "mypy==2.4.1"]
+test = ["pytest==9.0.3", "mypy==2.4.1"]
 
 [project.entry-points.pytest11]
 loop_conformance = "loop.conformance_plugin"
 
 [tool.setuptools.packages.find]
-include = ["adapters*", "benchmarks*", "loop*", "loop_spec*"]
+include = ["loop", "loop.*", "loop_spec", "loop_spec.*"]
 
 [tool.setuptools.package-data]
-"adapters.review" = ["*.toml", "*.json"]
-"benchmarks.aacr" = ["holdout.txt", "templates/**/*"]
-"benchmarks.daydream" = ["build.json"]
-"benchmarks.pi" = ["*.mjs", "package*.json"]
-"loop" = ["*.txt", "schemas/*.json"]
-"loop_spec" = ["*.json", "schemas/*.json"]
+"loop" = ["py.typed", "*.md", "*.txt", "schemas/*.json"]
+"loop_spec" = ["py.typed", "*.json", "schemas/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 
 [tool.ruff]
 extend-exclude = ["benchmarks/aacr/upstream", "benchmarks/reviewbench/upstream"]

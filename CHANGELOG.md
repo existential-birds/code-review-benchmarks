@@ -98,6 +98,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gc pruned `.git/shallow` while the next `--deepen` fetch read it, so 15 cases that needed deeper
   history failed with "shallow file has changed since we read it".
 
+## [loop-v0.1.0] - 2026-12-15
+
+### Added
+
+- Standalone `general-loop` (`0.1.0`) distribution packaging `loop` and `loop_spec` with PEP 561
+  `py.typed` markers, versioned JSON Schemas (`loop/schemas/*.json`, `loop_spec/schemas/*.json`),
+  proposer prompt/seed resources, `[project.entry-points.pytest11]`
+  `loop_conformance = "loop.conformance_plugin"`, and zero `adapters`, `benchmarks`, Harbor,
+  ReviewBench, AACR, or Daydream code or dependencies, so downstream repositories can pin
+  `loop-v0.1.0` directly
+  ([existential-birds/daydream-cloud#786](https://github.com/existential-birds/daydream-cloud/issues/786)).
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
@@ -162,4 +174,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`GLOSSARY.md`) ([#13](https://github.com/existential-birds/code-review-benchmarks/pull/13)).
 
 [Unreleased]: https://github.com/existential-birds/code-review-benchmarks/compare/v0.1.0...HEAD
+[loop-v0.1.0]: https://github.com/existential-birds/code-review-benchmarks/releases/tag/loop-v0.1.0
 [0.1.0]: https://github.com/existential-birds/code-review-benchmarks/releases/tag/v0.1.0
