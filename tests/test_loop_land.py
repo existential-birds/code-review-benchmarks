@@ -212,6 +212,8 @@ def test_a_dry_run_writes_an_unsigned_branch_and_a_body_with_the_dev_numbers_and
     assert f'the scored commit `{daydream.scored}` with the changelog line added;' in text and 'signature' not in text
     # The checklist: answered with evidence, or N/A with a reason, every item kept.
     assert '- [x] Repository PR template followed' in text
+    assert '- [x] Root and workflow gate `make check` completed successfully' in text
+    assert f'clean clone of `{daydream.scored}` in 81.5 seconds' in text
     assert review_land.answer('`make check` completed', dict(gate=False)).startswith('- [ ] ')
     assert '(N/A if no test files changed) N/A: no test files changed' in text
     assert '- [ ] Documentation updated (if applicable) (for a person' in text

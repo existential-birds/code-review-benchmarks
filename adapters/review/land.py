@@ -89,13 +89,13 @@ def sign(clone: Path, worktree: Path) -> str:
 def recheck_rebased(loaded: settings.Settings, worktree: Path, main: str, commit: str) -> dict[str, Any]:
     """Re-run review guard and gate after rebasing onto a moved ``origin/main``."""
     names = guard.benchmark_names(loaded=loaded)
-    gate = guard.check(worktree, main, commit, loaded, names)
-    if not gate['accepted']:
+    checked = guard.check(worktree, main, commit, loaded, names)
+    if not checked['accepted']:
         raise land.Stop(
             'After the rebase onto origin/main the guard refused it: '
-            + '; '.join(f'{refusal["check"]}: {refusal["detail"]}' for refusal in gate['refusals'])
+            + '; '.join(f'{refusal["check"]}: {refusal["detail"]}' for refusal in checked['refusals'])
         )
-    return dict(gate)
+    return {**checked['gate'], 'commit': checked['commit']}
 
 
 def finalize_commit(
@@ -274,10 +274,11 @@ def body(
         else f'Changelog: N/A, since no file under `{PACKAGE}` changed.'
     )
     gate = landed['gate']
+    gate_passed = gate.get('returncode') == 0 and not gate.get('timed_out')
     gate_line = (
-        f'- `make check` passed in the guard\'s clean clone of `{gate["commit"]}` in '
-        f'{(gate.get("gate") or {}).get("seconds")} seconds, with a throwaway HOME (`loop.guard`).'
-        if gate.get('accepted')
+        f'- `make check` passed in the guard\'s clean clone of `{gate.get("commit", scored)}` in '
+        f'{gate.get("seconds")} seconds, with a throwaway HOME (`loop.guard`).'
+        if gate_passed
         else '- `make check` was not run by the loop on this commit.'
     )
     judge_label = start.get('judge') or (
@@ -340,7 +341,7 @@ def body(
         )),
     }
     tests = any(path.startswith('tests/') for path in landed['files'])
-    return fill(template, sections, dict(gate=bool(gate.get('accepted')), tests=tests, notable=landed['notable']))
+    return fill(template, sections, dict(gate=gate_passed, tests=tests, notable=landed['notable']))
 
 
 def render_body(
