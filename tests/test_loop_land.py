@@ -358,7 +358,9 @@ def test_bump_prepares_the_pin_change_on_a_branch_and_runs_nothing(git, tmp_path
     assert '- [ ] Ran the relevant documented repository checks' in body and '`make test` — [result]' in body
     assert '- [x]' not in body
     # The pilot is a climb-set case on the dev split; no held-out case is scored for a bump.
-    [pilot] = [step for step in json.loads(capsys.readouterr().out)['steps'] if '--task' in step]
+    steps = json.loads(capsys.readouterr().out)['steps']
+    assert steps[-1].startswith('gh pr create --draft ')
+    [pilot] = [step for step in steps if '--task' in step]
     assert pilot.endswith(f'--split dev --task {sets.read(sets.CLIMB)[0]}')
 
 

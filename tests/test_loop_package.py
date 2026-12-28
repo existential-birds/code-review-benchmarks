@@ -30,11 +30,10 @@ def test_the_core_imports_only_itself_and_what_it_declares() -> None:
     """Neither package may reach ``adapters`` or ``benchmarks``, nor the other package."""
     declared = {re.split(r'[^\w-]', requirement)[0].replace('-', '_') for requirement
                 in tomllib.loads((ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['dependencies']}
-    allowed = {'loop': declared, 'loop_spec': set()}
     undeclared = {
         str(path.relative_to(ROOT)): extra
         for package in PACKAGES for path in (ROOT / package).rglob('*.py')
-        if (extra := _imports(path) - sys.stdlib_module_names - {package} - allowed[package])
+        if (extra := _imports(path) - sys.stdlib_module_names - {package} - declared)
     }
     # Only pytest loads the plugin.
     assert undeclared == {'loop/conformance_plugin.py': {'pytest'}}
@@ -47,6 +46,9 @@ def installed(tmp_path_factory: pytest.TempPathFactory) -> Path:
     shutil.copy(ROOT / 'pyproject.toml', source)
     for package in (*PACKAGES, 'adapters'):
         shutil.copytree(ROOT / package, source / package, ignore=shutil.ignore_patterns('__pycache__'))
+    for folder in ('benchmarks', 'tests', 'docs', 'experiments'):
+        (source / folder).mkdir()
+        (source / folder / '__init__.py').touch()
     subprocess.run(['uv', 'build', '--wheel', '--quiet', '--out-dir', str(dist), str(source)], check=True)
     wheel, = dist.glob('*.whl')
     shutil.unpack_archive(wheel, site, 'zip')

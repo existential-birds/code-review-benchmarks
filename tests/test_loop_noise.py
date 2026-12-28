@@ -332,13 +332,17 @@ def agent(tmp_path, git, monkeypatch):
 
 
 def test_the_noise_command_measures_the_baseline_and_settings_read_its_record(agent, real_git):
+    # Keeps the measured rounds out of the repository's artifacts.
+    runner = ('import pathlib, runpy\nimport loop.noise\nloop.noise.ROOT = pathlib.Path.cwd()\n'
+              'runpy.run_module("loop", run_name="__main__", alter_sys=True)\n')
     done = subprocess.run(
-        [sys.executable, '-m', 'loop', 'noise', '--agent', str(agent.toml), '--rounds', '3',
+        [sys.executable, '-c', runner, 'noise', '--agent', str(agent.toml), '--rounds', '3',
          '--adapter', 'test_loop_noise:recorded_rounds'],
         cwd=agent.root, capture_output=True, text=True,
         env=os.environ | {'PYTHONPATH': f'{ROOT}{os.pathsep}{ROOT / "tests"}',
                           'PATH': f'{real_git.parent}{os.pathsep}{os.environ["PATH"]}'})
     assert done.returncode == 0, done.stderr
+    assert list((agent.root / 'artifacts/loop/fake-noise').iterdir())
     record = json.loads((agent.toml.parent / 'noise.json').read_text())
     assert json.loads(done.stdout) == record
     assert (record['build_id'], record['cases'], record['rounds_measured']) == (agent.base, ['c1', 'c2', 'c3', 'c4'], 3)

@@ -503,6 +503,7 @@ def test_the_codex_container_gets_only_its_folders_and_login_and_no_privileges(t
         'CODEX_HOME=/codex',
     ]
     assert not any('secret-' in part for part in command)
+    assert '--rm' in command  # Or every attempt leaves a container behind.
     assert values(command, '--cap-drop') == ['ALL'] and values(command, '--security-opt') == ['no-new-privileges']
     assert values(command, '--user') == [f'{os.getuid()}:{os.getgid()}']
     # Nobody is there to approve an edit, and the copy it works in is no Git repository.
