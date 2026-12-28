@@ -15,6 +15,7 @@ import shutil
 import sys
 from types import SimpleNamespace
 
+from jsonschema import Draft202012Validator
 import pytest
 
 from adapters.review import ReviewAdapter, rounds as review_rounds, strength as review_strength
@@ -31,6 +32,7 @@ STABLE = dict(verdict='stable', job='canary-job', judge='pi/judge', tolerance=1,
               cases={'case-a': {'matched': {'observed': 4, 'delta': 0}}})
 DRIFTED = STABLE | dict(verdict='drifted', moved=['case-a'], cases={'case-a': {'matched': {'observed': 1, 'delta': -3}}})
 MOVED = 'canary case case-a moved (matched delta -3, tolerance 1)'
+LEDGER_ENTRY = Draft202012Validator(contract.load_schema('ledger_entry'))
 LIMIT = "Error: You've hit your usage limit. Upgrade to Pro or try again later."
 WORN = (f'reviewbench-test gave 10 verdicts, holdout_max_uses: fresh held-out cases are needed '
         f'({confirmation.FRESH_CASES_ISSUE})')
@@ -120,6 +122,10 @@ def loop(tmp_path, monkeypatch, pinned_wheel):
         done.iterations[:], done.confirms[:], done.canaries[:] = iterations, confirms, canaries
         code = looprun.main(list(arguments))
         assert not done.iterations and not done.confirms and not done.canaries
+        # Whatever the run recorded is what the published schema describes.
+        for path in (tmp_path / 'loop-runs').glob('*/ledger.jsonl'):
+            for line in path.read_text().splitlines():
+                LEDGER_ENTRY.validate(json.loads(line))
         return code
     done.run = run
     done.entries = lambda name='run-a': ledger.read(tmp_path / 'loop-runs' / name)

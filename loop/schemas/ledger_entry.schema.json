@@ -36,26 +36,25 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": [
-            "settings",
-            "comparable_slots",
-            "suite_commit",
-            "baseline_commit",
-            "baseline_snapshot_sha256",
-            "baseline_summary_sha256",
-            "noise_record_sha256",
-            "strength_report"
+          "required": ["settings", "suite_commit"],
+          "allOf": [
+            { "anyOf": [{ "required": ["slots"] }, { "required": ["comparable_slots"] }] },
+            { "anyOf": [{ "required": ["baseline"] }, { "required": ["baseline_commit"] }] }
           ],
           "properties": {
             "settings": { "type": "object" },
+            "slots": { "type": ["object", "array"] },
             "comparable_slots": { "type": "object" },
+            "baseline": { "type": ["object", "string", "null"], "minLength": 1 },
             "suite_commit": { "type": "string", "minLength": 1 },
-            "baseline_commit": { "type": "string", "minLength": 1 },
-            "baseline_snapshot_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-            "baseline_summary_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
-            "noise_record_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "baseline_commit": { "type": ["string", "null"], "minLength": 1 },
+            "baseline_snapshot_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+            "baseline_summary_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+            "noise_record_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
             "strength_report": { "type": ["object", "null"] },
-            "forced_weak_judge": { "type": "boolean" }
+            "forced_weak_judge": { "type": ["boolean", "null"] },
+            "stop_reasons": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+            "agent_payload": { "type": ["object", "null"] }
           }
         }
       }
@@ -78,10 +77,10 @@
                 "reasons": { "type": "array", "items": { "type": "string" } }
               }
             },
-            "proposer": { "type": "object" },
-            "proposal": { "type": "object" },
+            "proposer": { "type": ["object", "null"] },
+            "proposal": { "type": ["object", "null"] },
             "candidate": {
-              "type": "object",
+              "type": ["object", "null"],
               "required": ["commit", "patch_id"],
               "properties": {
                 "commit": { "type": "string", "minLength": 1 },
@@ -89,9 +88,12 @@
                 "snapshot_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
               }
             },
-            "validation": { "type": "object" },
+            "validation": { "type": ["object", "null"] },
+            "diagnosis": { "type": ["object", "null"] },
+            "snapshot": { "type": ["object", "null"] },
+            "change_summary": { "type": ["object", "null"] },
             "scores": {
-              "type": "object",
+              "type": ["object", "null"],
               "additionalProperties": false,
               "required": ["climb"],
               "properties": {
@@ -99,10 +101,10 @@
                 "check": { "type": "object" }
               }
             },
-            "cost": { "type": "object" },
-            "judge_unverified": { "type": "boolean" },
-            "unverified_judge": { "type": "boolean" },
-            "agent_payload": { "type": "object" }
+            "cost": { "type": ["object", "null"] },
+            "judge_unverified": { "type": ["boolean", "null"] },
+            "unverified_judge": { "type": ["boolean", "null"] },
+            "agent_payload": { "type": ["object", "null"] }
           }
         }
       }
@@ -129,20 +131,7 @@
           "additionalProperties": false,
           "required": ["reason"],
           "properties": {
-            "reason": {
-              "type": "string",
-              "enum": [
-                "plateau",
-                "budget",
-                "held-out-regression",
-                "judge-drift",
-                "strength-check-failed",
-                "winner-awaiting-merge",
-                "winner-merged",
-                "held-out-worn",
-                "infrastructure"
-              ]
-            },
+            "reason": { "type": "string", "minLength": 1 },
             "detail": { "type": "string" }
           }
         }
@@ -187,10 +176,11 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["gate", "reason"],
+          "required": ["reason"],
+          "anyOf": [{ "required": ["precondition"] }, { "required": ["gate"] }],
           "properties": {
             "precondition": { "type": "string", "minLength": 1 },
-            "gate": { "type": "string", "enum": ["strength", "noise", "prerequisites", "validation"] },
+            "gate": { "type": "string", "minLength": 1 },
             "reason": { "type": "string", "minLength": 1 },
             "detail": { "type": "string" },
             "report": { "type": ["object", "null"] },

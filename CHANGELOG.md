@@ -99,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The guard also checks a candidate's commit message and file names for benchmark and review-case names.
 - The smoke test no longer accepts another case's trial in place of the one it asked for.
 - The AACR pilot no longer runs a held-out case.
+- `loop/schemas/ledger_entry.schema.json` accepts the `run-start`, `iteration`, `stop` and `refusal` entries the ledger writes.
 - Allow the `fix` Conventional Commit type in [`loop/propose.py`](loop/propose.py) (`MESSAGE`), matching [`loop/schemas/proposal.schema.json`](loop/schemas/proposal.schema.json) ([existential-birds/daydream-cloud#785](https://github.com/existential-birds/daydream-cloud/issues/785)).
 
 - Resolve `refs/remotes/origin/<branch>` before local branch refs in worktree checkouts for `in_repo_dir` harnesses ([`loop/propose.py`](loop/propose.py), [`adapters/toy/adapter.py`](adapters/toy/adapter.py), [`adapters/toy/confirm.py`](adapters/toy/confirm.py)) and bind `noise_record_path` in [`loop/replay.py`](loop/replay.py) to the verified `run_dir/noise.json` when the recorded cache path is absent on a clean checkout ([existential-birds/daydream-cloud#785](https://github.com/existential-birds/daydream-cloud/issues/785)).
