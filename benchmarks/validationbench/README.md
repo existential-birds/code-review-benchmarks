@@ -64,7 +64,8 @@ Try one pull request first, then score it as [below](#judge-and-compare):
   -i <task> -k 1 --job-name <pilot-name>
 ```
 
-A full run is every pull request three times, as published:
+A full run is every pull request three times, as in all the published results but
+Gemini's, which reviewed each once:
 
 ```sh
 .venv/bin/harbor run -c experiments/validationbench.yaml -p artifacts/validationbench/<fresh-catalog> \
