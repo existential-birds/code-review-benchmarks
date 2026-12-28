@@ -159,12 +159,12 @@ def write_job(root: Path, trials: list, planned: int) -> Path:
         for path, value in {
             'result.json': dict(task_id={'path': f'artifacts/catalog/{task}'}, task_name=f'greptile/{task}',
                 trial_name=trial.name, finished_at='2026-12-28T00:00:00Z', verifier_environment_mode='separate',
-                exception_info=None if scores else {'exception_type': 'RuntimeError'},
-                verifier_result={'rewards': scores} if scores else None),
+                exception_info={'exception_type': 'RuntimeError'} if scores is None else None,
+                verifier_result=None if scores is None else {'rewards': scores}),
             'config.json': {'agent': {}},
-            'agent/execution.json': dict(status='complete' if scores else 'failed', elapsed_seconds=60.0 * (number + 1),
+            'agent/execution.json': dict(status='failed' if scores is None else 'complete', elapsed_seconds=60.0 * (number + 1),
                 usage={'cost_usd': 0.5}, build={'source_commit': 'd' * 40, 'version': '0.52.0'}, reviewer=PI),
-            **({'verifier/reward.json': scores, 'verifier/grading.json': {'unmatchedComments': []}} if scores else {}),
+            **({} if scores is None else {'verifier/reward.json': scores, 'verifier/grading.json': {'unmatchedComments': []}}),
         }.items():
             (trial / path).parent.mkdir(parents=True, exist_ok=True)
             (trial / path).write_text(json.dumps(value))
@@ -221,9 +221,11 @@ def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_result
     monkeypatch.setattr(judge, 'FULL_RUN', (2, 2))
     first, second = (NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], reward(0, 0, 1, 0))
     for name, trials in {'unscored': [first, first, second, (NAMES[1], None)],
+                         'empty': [first, first, second, (NAMES[1], {})],
                          'uneven': [first, first, first, second]}.items():
         judge.judge(write_job(tmp_path / name, trials, 4), upstream, tmp_path / 'judged')
-        assert 'Greptile' not in capsys.readouterr().out
+        printed = capsys.readouterr().out
+        assert 'Greptile' not in printed and ('1 of 4 planned reviews have no score' in printed) == (name != 'uneven')
     job = write_job(tmp_path, [first, first, second, second], 4)
     judge.judge(job, upstream, tmp_path / 'judged')
     printed = capsys.readouterr().out.splitlines()

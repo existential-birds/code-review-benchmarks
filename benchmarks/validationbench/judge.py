@@ -40,8 +40,10 @@ COLUMNS = ('reviewer', 'settings', 'recall', 'precision', 'f1', 'price_usd', 'me
 
 
 def read_trials(job: Path) -> dict[Path, dict]:
-    """Every trial in the job, read as every benchmark's round report reads it."""
-    return {path.parent: rounds.read_trial(path.parent, lambda reward: {}) for path in sorted(job.glob('*/result.json'))}
+    """Every trial in the job, read as every benchmark's round report reads it. An empty reward is no
+    score, as in upstream's metric."""
+    trials = {path.parent: rounds.read_trial(path.parent, lambda reward: {}) for path in sorted(job.glob('*/result.json'))}
+    return {trial: {**read, 'reward': read['reward'] or None} for trial, read in trials.items()}
 
 
 def stage(trials: dict[Path, dict], upstream: Path, destination: Path) -> list[Path]:
