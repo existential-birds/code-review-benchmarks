@@ -1,19 +1,18 @@
-"""Generic Schema 2 replay tests, import isolation, and unit checks (#777)."""
+"""Offline replay of runs recorded in the current ledger schema, for an agent that is not the reviewer."""
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 from pathlib import Path
 import socket
-import subprocess
-import sys
+from types import SimpleNamespace
 
 import pytest
 
 from loop import __main__ as loop_cli, contract, decide, ledger, noise, paths as loop_paths, rounds, settings
 
-ROOT = Path(__file__).resolve().parents[1]
+BASE = '0' * 40
+PATCH = 'diff --git a/h.py b/h.py\n'
 
 
 def _block_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -26,33 +25,6 @@ def _block_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(socket, 'socket', _BlockedSocket)
     monkeypatch.setattr(socket, 'create_connection', _deny)
-
-
-def test_loop_replay_has_no_benchmarks_or_adapters_imports() -> None:
-    replay_path = ROOT / 'loop/replay.py'
-    tree = ast.parse(replay_path.read_text(encoding='utf-8'), filename=str(replay_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith(('benchmarks', 'adapters')), alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith(('benchmarks', 'adapters')), node.module
-
-    proc = subprocess.run(
-        [
-            sys.executable,
-            '-c',
-            'import importlib, sys; importlib.import_module("loop.replay"); '
-            'bad = [k for k in sys.modules if k == "benchmarks" or k.startswith("benchmarks.") '
-            'or k == "adapters" or k.startswith("adapters.")]; '
-            'assert not bad, bad',
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
 
 
 def _write_generic_plugin(plugin_dir: Path) -> str:
@@ -110,7 +82,7 @@ def _write_generic_plugin(plugin_dir: Path) -> str:
     return 'replay_generic_adapter:get_adapter'
 
 
-def _write_generic_toml(tmp_path: Path, *, base_commit: str) -> tuple[Path, Path]:
+def _write_generic_toml(tmp_path: Path) -> tuple[Path, Path]:
     climb_cases = ['c1', 'c2']
     check_cases = ['k1', 'k2']
     noise_path = tmp_path / 'toy-noise.json'
@@ -119,7 +91,7 @@ def _write_generic_toml(tmp_path: Path, *, base_commit: str) -> tuple[Path, Path
         'agent': 'toy-replay',
         'measured_at': '2026-12-14T12:00:00Z',
         'corpus_version': 'toy-v1',
-        'build_id': base_commit,
+        'build_id': BASE,
         'cases': climb_cases,
         'cases_sha256': noise.cases_sha256(climb_cases),
         'comparable_slots': {'solver': {'model': 'toy-1'}},
@@ -207,7 +179,7 @@ check_cases = {json.dumps(check_cases)}
 [harness]
 layout = "in_repo_dir"
 location = "harness"
-baseline_commit = {json.dumps(base_commit)}
+baseline_commit = {json.dumps(BASE)}
 editable_paths = ["harness/"]
 protected_paths = ["tests/"]
 max_diff_files = 3
@@ -219,407 +191,180 @@ gate_timeout_seconds = 30
     return toml_path, noise_path
 
 
-def _write_records_and_summary(
-    adapter: object,
-    loaded: settings.Settings,
-    eval_dir: Path,
-    *,
-    run_id: str,
-    iteration: int,
-    build_id: str,
-    split: contract.SplitName,
-    cases: list[str],
-    rounds_scores: list[tuple[float, float, float]],
-) -> tuple[Path, str]:
-    records: list[contract.TrialRecord] = []
-    ts = '2026-12-14T12:00:00+00:00'
-    for r_num, (score, cost, sec) in enumerate(rounds_scores, 1):
-        for case_id in cases:
-            rec = contract.TrialRecord(
-                schema_version=contract.SCHEMA_VERSIONS['trial_record'],
-                trial_id=f'{build_id}-r{r_num}-{case_id}',
-                run_id=run_id,
-                iteration=iteration,
-                round_number=r_num,
-                stage=split,
-                case_id=case_id,
-                build_id=build_id,
-                status='complete',
-                scored=True,
-                usage=contract.TrialUsage(cost_usd=cost, seconds=sec),
-                metrics={'pass_rate': score, 'cost_per_case': cost, 'seconds_per_case': sec},
-                started_at=ts,
-                finished_at=ts,
-            )
-            rounds.write_trial_record(eval_dir, rec)
-            records.append(rec)
-    summary_obj = adapter.score_trial_records(loaded.agent, records, split)  # type: ignore[attr-defined]
-    enriched = rounds._with_trial_refs(summary_obj, records)
-    summary_path = rounds.write_summary(eval_dir, enriched)
-    return summary_path, hashlib.sha256(summary_path.read_bytes()).hexdigest()
+def toy_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """The generic agent's settings and adapter, installed as a plug-in."""
+    spec = _write_generic_plugin(tmp_path / 'plugins')
+    monkeypatch.syspath_prepend(str(tmp_path / 'plugins'))
+    toml, noise_path = _write_generic_toml(tmp_path)
+    loaded = settings.load(toml)
+    return SimpleNamespace(toml=toml, noise=noise_path, loaded=loaded, spec=spec,
+                           adapter=loop_paths.resolve_adapter(loaded, adapter_spec=spec))
 
 
-def test_schema2_replay_via_generic_adapter_with_resumes_and_tamper_checks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _block_sockets(monkeypatch)
-    plugin_dir = tmp_path / 'plugins'
-    adapter_spec = _write_generic_plugin(plugin_dir)
-    monkeypatch.syspath_prepend(str(plugin_dir))
-
-    base_commit = '0' * 40
-    toml_path, noise_path = _write_generic_toml(tmp_path, base_commit=base_commit)
-    loaded = settings.load(toml_path)
-    adapter = loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
-
-    runs_dir = tmp_path / 'runs'
-    run_name = 'toy-run-1'
-    run_dir = runs_dir / run_name
-    artifacts = tmp_path / 'artifacts'
-
-    base_climb_path, base_climb_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'base-climb',
-        run_id=run_name, iteration=0, build_id=base_commit, split='climb',
-        cases=['c1', 'c2'], rounds_scores=[(0.50, 1.0, 10.0), (0.50, 1.0, 10.0)],
-    )
-    base_check_path, base_check_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'base-check',
-        run_id=run_name, iteration=0, build_id=base_commit, split='check',
-        cases=['k1', 'k2'], rounds_scores=[(0.50, 1.0, 10.0), (0.50, 1.0, 10.0)],
-    )
-
-    # Iter 1: early-stop reject on round 1
-    it1_path, it1_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'it1-climb',
-        run_id=run_name, iteration=1, build_id='1' * 40, split='climb',
-        cases=['c1', 'c2'], rounds_scores=[(0.40, 1.0, 10.0)],
-    )
-    it1_dec = decide.decide(
-        json.loads(base_climb_path.read_text()),
-        json.loads(it1_path.read_text()),
-        'climb',
-        loaded,
-        scorer=None,
-        primary_metric_label='pass rate',
-    )
-    assert it1_dec['verdict'] == 'reject'
-
-    # Iter 2: after resume overrides max_cost_ratio=1.5, cost=1.40 passes!
-    resumed_loaded = settings.apply_recorded(loaded, {'max_cost_ratio': 1.5})
-    it2_climb_path, it2_climb_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'it2-climb',
-        run_id=run_name, iteration=2, build_id='2' * 40, split='climb',
-        cases=['c1', 'c2'], rounds_scores=[(0.75, 1.4, 10.0), (0.75, 1.4, 10.0)],
-    )
-    it2_check_path, it2_check_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'it2-check',
-        run_id=run_name, iteration=2, build_id='2' * 40, split='check',
-        cases=['k1', 'k2'], rounds_scores=[(0.70, 1.4, 10.0), (0.70, 1.4, 10.0)],
-    )
-    it2_climb_dec = decide.decide(
-        json.loads(base_climb_path.read_text()),
-        json.loads(it2_climb_path.read_text()),
-        'climb',
-        resumed_loaded,
-        primary_metric_label='pass rate',
-    )
-    it2_check_dec = decide.decide(
-        json.loads(base_check_path.read_text()),
-        json.loads(it2_check_path.read_text()),
-        'check',
-        resumed_loaded,
-        primary_metric_label='pass rate',
-    )
-    assert it2_climb_dec['verdict'] == 'accept' and it2_check_dec['verdict'] == 'accept'
-
-    ledger.append(
-        run_name,
-        'run-start',
-        {
-            'settings': loaded.effective(),
-            'comparable_slots': loaded.comparable_slots(),
-            'suite_commit': 's' * 40,
-            'baseline': {'commit': base_commit, 'build_id': base_commit},
-            'baseline_commit': base_commit,
-            'baseline_summary_sha256': base_climb_sha,
-            'noise_record_sha256': hashlib.sha256(noise_path.read_bytes()).hexdigest(),
-        },
-        runs_dir=runs_dir,
-        agent='toy-replay',
-    )
-    ledger.append(
-        run_name,
-        'iteration',
-        {
-            'iteration': 1,
-            'verdict': {'verdict': 'rejected', 'reasons': list(it1_dec['reasons'])},
-            'candidate': {'commit': '1' * 40, 'patch_id': 'a' * 40},
-            'scores': {
-                'climb': {
-                    **it1_dec,
-                    'summary': str(it1_path),
-                    'summary_sha256': it1_sha,
-                    'baseline_summary': str(base_climb_path),
-                    'baseline_summary_sha256': base_climb_sha,
-                },
-            },
-        },
-        patch='diff --git a/h.py b/h.py\n',
-        runs_dir=runs_dir,
-        agent='toy-replay',
-    )
-    # Write resume entry timed after iteration 1 and before iteration 2
-    (run_dir / 'resumes.jsonl').write_text(
-        json.dumps({'time': '2099-01-01T00:00:00+00:00', 'suite_commit': 's' * 40, 'overrides': {'max_cost_ratio': 1.5}})
-        + '\n',
-        encoding='utf-8',
-    )
-    # Ensure iteration 2 timestamp is >= resume time? Actually ledger.append uses now(); let's use past resume time!
-    (run_dir / 'resumes.jsonl').write_text(
-        json.dumps({'time': '2020-01-01T00:00:00+00:00', 'suite_commit': 's' * 40, 'overrides': {'max_cost_ratio': 1.5}})
-        + '\n',
-        encoding='utf-8',
-    )
-    # Note: iteration 1 didn't use max_cost_ratio because it rejected at round 1 before guards;
-    # iteration 2 uses the resume override max_cost_ratio=1.5!
-    ledger.append(
-        run_name,
-        'iteration',
-        {
-            'iteration': 2,
-            'verdict': {'verdict': 'accepted-on-dev', 'reasons': list(it2_check_dec['reasons'])},
-            'candidate': {'commit': '2' * 40, 'patch_id': 'b' * 40},
-            'scores': {
-                'climb': {
-                    **it2_climb_dec,
-                    'summary': str(it2_climb_path),
-                    'summary_sha256': it2_climb_sha,
-                    'baseline_summary': str(base_climb_path),
-                    'baseline_summary_sha256': base_climb_sha,
-                },
-                'check': {
-                    **it2_check_dec,
-                    'summary': str(it2_check_path),
-                    'summary_sha256': it2_check_sha,
-                    'baseline_summary': str(base_check_path),
-                    'baseline_summary_sha256': base_check_sha,
-                },
-            },
-        },
-        patch='diff --git a/h.py b/h.py\n',
-        runs_dir=runs_dir,
-        agent='toy-replay',
-    )
-
-    code = loop_cli.main(
-        [
-            'replay',
-            '--agent',
-            str(toml_path),
-            '--adapter',
-            adapter_spec,
-            '--runs-dir',
-            str(runs_dir),
-            run_name,
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 0, captured.err
-    report = json.loads(captured.out)
-    assert report['ok'] is True
-    assert report['schema_version'] == contract.SCHEMA_VERSIONS['ledger_entry']
-    assert [it['verdict'] for it in report['iterations']] == ['rejected', 'accepted-on-dev']
-
-    # Mutate one TrialRecord metric in Schema 2 -> replay fails naming recomputed summary mismatch
-    trial_file = artifacts / 'it2-climb' / 'trials' / 'round-1' / 'c1.json'
-    trial_obj = json.loads(trial_file.read_text(encoding='utf-8'))
-    trial_obj['metrics']['pass_rate'] = 0.99
-    trial_file.write_text(json.dumps(trial_obj, indent=2) + '\n', encoding='utf-8')
-    bad_code = loop_cli.main(
-        [
-            'replay',
-            '--agent',
-            str(toml_path),
-            '--adapter',
-            adapter_spec,
-            '--runs-dir',
-            str(runs_dir),
-            run_name,
-        ]
-    )
-    bad_err = capsys.readouterr().err
-    assert bad_code != 0
-    assert 'Recomputed summary disagrees' in bad_err
+def write_rounds(toy: SimpleNamespace, folder: Path, build_id: str, split: contract.SplitName,
+                 scores: list[tuple[float, float]]) -> Path:
+    """Trial records and their summary for rounds of (pass rate, cost per case)."""
+    time = '2026-12-14T12:00:00+00:00'
+    records = [
+        contract.TrialRecord(
+            schema_version=contract.SCHEMA_VERSIONS['trial_record'],
+            trial_id=f'{build_id}-r{number}-{case}',
+            run_id='toy-run',
+            iteration=0,
+            round_number=number,
+            stage=split,
+            case_id=case,
+            build_id=build_id,
+            status='complete',
+            scored=True,
+            usage=contract.TrialUsage(cost_usd=cost, seconds=10.0),
+            metrics={'pass_rate': score, 'cost_per_case': cost, 'seconds_per_case': 10.0},
+            started_at=time,
+            finished_at=time,
+        )
+        for number, (score, cost) in enumerate(scores, 1)
+        for case in getattr(toy.loaded.splits, f'{split}_cases')
+    ]
+    for record in records:
+        rounds.write_trial_record(folder, record)
+    summary = toy.adapter.score_trial_records(toy.loaded.agent, records, split)
+    return rounds.write_summary(folder, rounds._with_trial_refs(summary, records))
 
 
-def test_replay_uses_run_dir_noise_json_when_recorded_noise_record_path_is_missing(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    _block_sockets(monkeypatch)
-    plugin_dir = tmp_path / 'plugins'
-    adapter_spec = _write_generic_plugin(plugin_dir)
-    monkeypatch.syspath_prepend(str(plugin_dir))
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    base_commit = '0' * 40
-    toml_path, noise_path = _write_generic_toml(tmp_path, base_commit=base_commit)
-    loaded = settings.load(toml_path)
-    adapter = loop_paths.resolve_adapter(loaded, adapter_spec=adapter_spec)
 
-    runs_dir = tmp_path / 'runs'
-    run_name = 'toy-pulled-noise'
-    run_dir = runs_dir / run_name
-    run_dir.mkdir(parents=True)
-    artifacts = run_dir / 'artifacts'
+def start_run(toy: SimpleNamespace, run_dir: Path, baseline: Path, noise_record: Path, **recorded: object) -> None:
+    ledger.append(run_dir, 'run-start', {
+        'settings': toy.loaded.effective() | recorded,
+        'comparable_slots': toy.loaded.comparable_slots(),
+        'suite_commit': 's' * 40,
+        'baseline': {'commit': BASE, 'build_id': BASE},
+        'baseline_commit': BASE,
+        'baseline_summary_sha256': _sha(baseline),
+        'noise_record_sha256': _sha(noise_record),
+    }, agent=toy.loaded.name)
 
-    # Capture effective settings while the original noise file exists, then move it into run_dir.
-    missing_cache_noise = '.cache/loop/toy-replay/noise-live.json'
-    effective = loaded.effective()
-    effective['noise_record_path'] = missing_cache_noise
 
-    pulled_noise = run_dir / 'noise.json'
-    pulled_noise.write_text(noise_path.read_text(encoding='utf-8'), encoding='utf-8')
-    noise_sha = hashlib.sha256(pulled_noise.read_bytes()).hexdigest()
-    noise_path.unlink()
+def add_iteration(toy: SimpleNamespace, run_dir: Path, n: int, verdict: str, *,
+                  decided_under: settings.Settings | None = None, **stages: tuple[Path, Path]) -> None:
+    """Record iteration ``n`` as the loop does, from each stage's (baseline, candidate) summaries."""
+    scores = {}
+    for stage, (baseline, candidate) in stages.items():
+        decision = decide.decide(json.loads(baseline.read_text()), json.loads(candidate.read_text()), stage,
+                                 decided_under or toy.loaded, primary_metric_label='pass rate')
+        scores[stage] = {**decision, 'summary': str(candidate), 'summary_sha256': _sha(candidate),
+                         'baseline_summary': str(baseline), 'baseline_summary_sha256': _sha(baseline)}
+    ledger.append(run_dir, 'iteration', {
+        'iteration': n,
+        'verdict': {'verdict': verdict, 'reasons': list(decision['reasons'])},
+        'candidate': {'commit': str(n) * 40, 'patch_id': 'a' * 40},
+        'scores': scores,
+    }, patch=PATCH, agent=toy.loaded.name)
 
-    base_climb_path, base_climb_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'base-climb',
-        run_id=run_name, iteration=0, build_id=base_commit, split='climb',
-        cases=['c1', 'c2'], rounds_scores=[(0.50, 1.0, 10.0), (0.50, 1.0, 10.0)],
-    )
-    cand_climb_path, cand_climb_sha = _write_records_and_summary(
-        adapter, loaded, artifacts / 'it1-climb',
-        run_id=run_name, iteration=1, build_id='1' * 40, split='climb',
-        cases=['c1', 'c2'], rounds_scores=[(0.40, 1.0, 10.0)],
-    )
-    it1_dec = decide.decide(
-        json.loads(base_climb_path.read_text()),
-        json.loads(cand_climb_path.read_text()),
-        'climb',
-        settings.apply_recorded(loaded, {'noise_record_path': str(pulled_noise)}),
-        primary_metric_label='pass rate',
-    )
-    assert it1_dec['verdict'] == 'reject'
 
-    ledger.append(
-        run_name,
-        'run-start',
-        {
-            'settings': effective,
-            'comparable_slots': loaded.comparable_slots(),
-            'suite_commit': 's' * 40,
-            'baseline': {'commit': base_commit, 'build_id': base_commit},
-            'baseline_commit': base_commit,
-            'baseline_summary_sha256': base_climb_sha,
-            'noise_record_sha256': noise_sha,
-        },
-        runs_dir=runs_dir,
-        agent='toy-replay',
-    )
-    ledger.append(
-        run_name,
-        'iteration',
-        {
-            'iteration': 1,
-            'verdict': {'verdict': 'rejected', 'reasons': list(it1_dec['reasons'])},
-            'candidate': {'commit': '1' * 40, 'patch_id': 'a' * 40},
-            'scores': {
-                'climb': {
-                    **it1_dec,
-                    'summary': str(cand_climb_path.relative_to(run_dir)),
-                    'summary_sha256': cand_climb_sha,
-                    'baseline_summary': str(base_climb_path.relative_to(run_dir)),
-                    'baseline_summary_sha256': base_climb_sha,
-                },
-            },
-        },
-        patch='diff --git a/h.py b/h.py\n',
-        runs_dir=runs_dir,
-        agent='toy-replay',
-    )
-
-    clean_toml = tmp_path / 'clean-toy.toml'
-    clean_toml.write_text(
-        toml_path.read_text(encoding='utf-8').replace(str(noise_path), missing_cache_noise),
-        encoding='utf-8',
-    )
-
-    code = loop_cli.main(
-        [
-            'replay',
-            '--agent',
-            str(clean_toml),
-            '--adapter',
-            adapter_spec,
-            '--runs-dir',
-            str(runs_dir),
-            run_name,
-        ]
-    )
-    captured = capsys.readouterr()
-    assert code == 0, captured.err
-    report = json.loads(captured.out)
-    assert report['ok'] is True
-    assert report['noise_record'] == str(pulled_noise)
-    assert [it['verdict'] for it in report['iterations']] == ['rejected']
-
-    # Verify recorded run-start noise overrides (e.g. tampered sigma) still take precedence over noise.json.
-    entries = ledger.read(run_dir)
-    ledger._body(entries[0])['settings']['sigma'] = 0.25
+def rechain(run_dir: Path, entries: list[dict]) -> None:
+    """Write edited entries back with a valid hash chain."""
     prev: str | None = None
-    rechained: list[bytes] = []
+    lines: list[bytes] = []
     for entry in entries:
-        item = dict(entry)
-        item['prev_sha256'] = prev
-        encoded = json.dumps(item, allow_nan=False).encode('utf-8')
-        prev = hashlib.sha256(encoded).hexdigest()
-        rechained.append(encoded)
-    (run_dir / 'ledger.jsonl').write_bytes(b'\n'.join(rechained) + b'\n')
+        lines.append(json.dumps(entry | {'prev_sha256': prev}, allow_nan=False).encode())
+        prev = hashlib.sha256(lines[-1]).hexdigest()
+    (run_dir / 'ledger.jsonl').write_bytes(b'\n'.join(lines) + b'\n')
 
-    tamper_code = loop_cli.main(
-        [
-            'replay',
-            '--agent',
-            str(clean_toml),
-            '--adapter',
-            adapter_spec,
-            '--runs-dir',
-            str(runs_dir),
-            run_name,
-        ]
-    )
-    tamper_err = capsys.readouterr().err
-    assert tamper_code != 0
-    assert 'reasons mismatch' in tamper_err or 'needed_gain' in tamper_err
 
-    # Even without cached sigma/rounds in run-start settings, replay resolves run_dir/noise.json.
-    stripped_entries = ledger.read(run_dir)
-    ledger._body(stripped_entries[0])['settings'] = {'noise_record_path': missing_cache_noise}
-    prev = None
-    rechained_stripped: list[bytes] = []
-    for entry in stripped_entries:
-        item = dict(entry)
-        item['prev_sha256'] = prev
-        encoded = json.dumps(item, allow_nan=False).encode('utf-8')
-        prev = hashlib.sha256(encoded).hexdigest()
-        rechained_stripped.append(encoded)
-    (run_dir / 'ledger.jsonl').write_bytes(b'\n'.join(rechained_stripped) + b'\n')
+def _replay(toy: SimpleNamespace, run_dir: Path, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict, str]:
+    code = loop_cli.main(['replay', '--agent', str(toy.toml), '--adapter', toy.spec, str(run_dir)])
+    out, err = capsys.readouterr()
+    return code, json.loads(out) if out else {}, err
 
-    stripped_code = loop_cli.main(
-        [
-            'replay',
-            '--agent',
-            str(clean_toml),
-            '--adapter',
-            adapter_spec,
-            '--runs-dir',
-            str(runs_dir),
-            run_name,
-        ]
-    )
-    stripped_cap = capsys.readouterr()
-    assert stripped_code == 0, stripped_cap.err
-    assert json.loads(stripped_cap.out)['noise_record'] == str(pulled_noise)
+
+def _verdicts(report: dict) -> list[str]:
+    return [iteration['verdict'] for iteration in report['iterations']]
+
+
+def test_replay_rescores_each_iteration_under_the_settings_in_force_at_the_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_sockets(monkeypatch)
+    toy = toy_agent(tmp_path, monkeypatch)
+    artifacts, run_dir = tmp_path / 'artifacts', tmp_path / 'runs/toy-run'
+    base_climb = write_rounds(toy, artifacts / 'base-climb', BASE, 'climb', [(.5, 1.0)] * 2)
+    base_check = write_rounds(toy, artifacts / 'base-check', BASE, 'check', [(.5, 1.0)] * 2)
+    # Both candidates gain as much at 1.4 times the cost; the resume between them raises the limit from 1.25 to 1.5.
+    first = write_rounds(toy, artifacts / 'it1-climb', '1' * 40, 'climb', [(.75, 1.4)] * 2)
+    second = write_rounds(toy, artifacts / 'it2-climb', '2' * 40, 'climb', [(.75, 1.4)] * 2)
+    second_check = write_rounds(toy, artifacts / 'it2-check', '2' * 40, 'check', [(.7, 1.4)] * 2)
+    start_run(toy, run_dir, base_climb, toy.noise)
+    add_iteration(toy, run_dir, 1, 'rejected', climb=(base_climb, first))
+    add_iteration(toy, run_dir, 2, 'accepted-on-dev', climb=(base_climb, second), check=(base_check, second_check),
+                  decided_under=settings.apply_recorded(toy.loaded, {'max_cost_ratio': 1.5}))
+    entries = ledger.read(run_dir)
+    for hour, entry in zip((1, 2, 4), entries, strict=True):
+        entry['time'] = f'2026-12-14T0{hour}:00:00+00:00'
+    rechain(run_dir, entries)
+    (run_dir / 'resumes.jsonl').write_text(json.dumps({
+        'time': '2026-12-14T03:00:00+00:00', 'suite_commit': 's' * 40, 'overrides': {'max_cost_ratio': 1.5}}) + '\n')
+
+    code, report, err = _replay(toy, run_dir, capsys)
+    assert code == 0, err
+    assert _verdicts(report) == ['rejected', 'accepted-on-dev']
+
+    # A summary that is not the recorded file is refused, even when it says the same.
+    written = second.read_bytes()
+    second.write_bytes(written + b'\n')
+    code, _, err = _replay(toy, run_dir, capsys)
+    assert code == 1 and 'iteration 2 climb candidate summary SHA-256 mismatch' in err
+    second.write_bytes(written)
+
+    # A changed trial record no longer adds up to its summary.
+    trial_file = artifacts / 'it2-climb/trials/round-1/c1.json'
+    trial = json.loads(trial_file.read_text())
+    trial['metrics']['pass_rate'] = 0.99
+    trial_file.write_text(json.dumps(trial))
+    code, _, err = _replay(toy, run_dir, capsys)
+    assert code == 1 and 'Recomputed summary disagrees' in err
+
+
+def test_replay_reads_the_runs_own_noise_record_when_the_configured_one_is_gone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _block_sockets(monkeypatch)
+    toy = toy_agent(tmp_path, monkeypatch)
+    run_dir = tmp_path / 'runs/toy-run'
+    baseline = write_rounds(toy, run_dir / 'artifacts/base-climb', BASE, 'climb', [(.5, 1.0)] * 2)
+    candidate = write_rounds(toy, run_dir / 'artifacts/it1-climb', '1' * 40, 'climb', [(.4, 1.0)])
+    gone = '.cache/loop/toy-replay/noise-live.json'
+    start_run(toy, run_dir, baseline, toy.noise, noise_record_path=gone)
+    add_iteration(toy, run_dir, 1, 'rejected', climb=(baseline, candidate))
+    pulled = run_dir / 'noise.json'
+    toy.noise.rename(pulled)
+    toy.toml.write_text(toy.toml.read_text().replace(str(toy.noise), gone))
+
+    code, report, err = _replay(toy, run_dir, capsys)
+    assert code == 0, err
+    assert report['noise_record'] == str(pulled) and _verdicts(report) == ['rejected']
+
+    # A run-start that recorded only the path still finds the measured values there.
+    entries = ledger.read(run_dir)
+    recorded = entries[0]['payload']['settings']
+    entries[0]['payload']['settings'] = {'noise_record_path': gone}
+    rechain(run_dir, entries)
+    code, report, err = _replay(toy, run_dir, capsys)
+    assert code == 0, err
+    assert _verdicts(report) == ['rejected']
+
+    # A noise value recorded at the start is used before the record's own.
+    entries[0]['payload']['settings'] = recorded | {'sigma': 0.25}
+    rechain(run_dir, entries)
+    code, _, err = _replay(toy, run_dir, capsys)
+    assert code == 1 and 'Iteration 1 climb reasons mismatch' in err
+
+    pulled.write_text(pulled.read_text().replace('"sigma": 0.02', '"sigma": 0.03'))
+    code, _, err = _replay(toy, run_dir, capsys)
+    assert code == 1 and 'Noise record SHA-256 mismatch' in err

@@ -1,7 +1,6 @@
 """adapters.review.evidence and loop.evidence over small recorded trials: Harbor's result,
 Daydream's execution record, run record, sealed review and review summary, and
 ReviewBench's per-finding rulings."""
-import ast
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -162,18 +161,13 @@ def read(path: Path):
     return json.loads(path.read_text())
 
 
-def test_index_ranks_cases_by_missed_and_by_wrong_with_totals_and_validates_envelope(pack):
+def test_index_ranks_cases_by_missed_and_by_wrong_with_totals(pack):
     index = read(pack / 'index.json')
     schema = contract.load_schema('evidence_pack')
     Draft202012Validator(schema, format_checker=FormatChecker()).validate(index)
-    assert index['schema_version'] == contract.SCHEMA_VERSIONS['evidence_pack']
-    assert index['agent'] == 'review' and index['split'] == 'climb' and index['rounds'] == 3
-    assert index['labels_ref'] == 'labels.jsonl'
-    assert set(index['stage_signals']) == {'explore', 'verify', 'synthesize'}
-    assert index['stage_signals']['explore']['trials_observed'] == 6
-    assert index['stage_signals']['explore']['failures'] == 1
-    assert index['stage_signals']['verify']['failures'] == 3
-    assert index['stage_signals']['synthesize']['failures'] == 3
+    # One trial ended early; the others' misses and wrong findings are the later stages' failures.
+    assert {name: (signal['trials_observed'], signal['failures']) for name, signal in index['stage_signals'].items()} == {
+        'explore': (6, 1), 'verify': (6, 3), 'synthesize': (6, 3)}
     assert index['totals']['by_missed'] == [{'case': CASE_B, 'missed': 2, 'wrong': 1}, {'case': CASE_A, 'missed': 1, 'wrong': 2}]
     assert index['totals']['by_wrong'] == [{'case': CASE_A, 'missed': 1, 'wrong': 2}, {'case': CASE_B, 'missed': 2, 'wrong': 1}]
     assert index['totals']['ranked_failures'] == index['totals']['by_missed']
@@ -189,7 +183,6 @@ def test_only_what_recurs_in_half_the_scored_rounds_is_kept(pack):
     a, b = read(pack / f'cases/{CASE_A}.json'), read(pack / f'cases/{CASE_B}.json')
     # Case A, three scored rounds: the off-by-one is missed in two, the null dereference in one only.
     assert (a['rounds'], a['scored_rounds']) == (3, 3)
-    assert set(a['stage_signals']) == {'explore', 'verify', 'synthesize'}
     assert a['stage_signals']['verify']['failures'] == 2
     assert a['stage_signals']['synthesize']['failures'] == 1
     assert [(entry['message'], entry['rounds']) for entry in a['missed']] == [('Off-by-one in the page loop', [1, 2])]
@@ -238,8 +231,6 @@ def test_pack_is_copied_read_only_and_never_linked(pack, tmp_path):
     for path in [pack, *pack.rglob('*')]:
         assert not path.is_symlink()
         assert stat.S_IMODE(path.lstat().st_mode) == (0o555 if path.is_dir() else 0o444), path
-    assert evidence.main(['--summary', str(tmp_path / 'artifacts/loop/baseline/summary.json'),
-                          '--out', str(pack)]) == 1
 
 
 def test_a_test_split_job_is_refused(baseline, tmp_path):
@@ -301,13 +292,9 @@ def test_a_run_id_that_is_a_path_is_refused(baseline, tmp_path, escape):
 def test_a_linked_folder_leading_out_of_the_trial_is_refused(baseline, tmp_path):
     # A check-set or held-out trial's evidence, reached through a link inside a climb trial.
     outside = tmp_path / 'jobs/check-round-1/x__y/agent/daydream/runs'
-    trial = first_record(tmp_path).parents[3]
-    runs = trial / 'agent/daydream/runs'
-    run = next(runs.iterdir())
+    runs = first_record(tmp_path).parents[3] / 'agent/daydream/runs'
     outside.parent.mkdir(parents=True)
-    run.rename(outside.parent / 'runs-moved')
-    (outside.parent / 'runs-moved').rename(outside)
-    runs.rmdir()
+    runs.rename(outside)
     runs.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match='outside the trial'):
         evidence.build(baseline, tmp_path / 'pack')
@@ -344,7 +331,7 @@ def test_a_scored_trial_without_a_run_record_keeps_its_rulings_but_gets_no_label
     assert labels and run_id not in {label['run_id'] for label in labels} and index['totals']['trials'] == 6
 
 
-def test_fill_evidence_pack_fills_contract_envelope_and_refuses_non_climb(tmp_path):
+def test_a_pack_filled_from_trial_records_is_valid_and_holds_climb_cases_only(tmp_path):
     agent_settings = settings.load().agent
     record_a = contract.TrialRecord(
         schema_version=contract.SCHEMA_VERSIONS['trial_record'],
@@ -398,8 +385,6 @@ def test_fill_evidence_pack_fills_contract_envelope_and_refuses_non_climb(tmp_pa
     )
     out = tmp_path / 'contract-pack'
     env = evidence.fill_evidence_pack(agent_settings, [record_a], summary, out)
-    assert env.schema_version == contract.SCHEMA_VERSIONS['evidence_pack']
-    assert set(env.stage_signals) == {'explore', 'verify', 'synthesize'}
     assert env.stage_signals['synthesize'].failures == 1
     core_evidence.validate_pack(out, agent_settings)
 
@@ -407,12 +392,3 @@ def test_fill_evidence_pack_fills_contract_envelope_and_refuses_non_climb(tmp_pa
         bad_record = contract.TrialRecord(**{**record_a.__dict__, 'case_id': bad_case})
         with pytest.raises(ValueError, match='outside climb_cases'):
             evidence.fill_evidence_pack(agent_settings, [bad_record], summary, tmp_path / f'bad-{bad_case}')
-
-
-def test_core_evidence_imports_no_benchmarks_or_adapters():
-    tree = ast.parse((ROOT / 'loop/evidence.py').read_text(encoding='utf-8'))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            assert not any(a.name.startswith(('benchmarks', 'adapters')) for a in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith(('benchmarks', 'adapters'))

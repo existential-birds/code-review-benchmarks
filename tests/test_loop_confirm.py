@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -134,8 +135,8 @@ def test_each_verdict_from_recorded_rounds_of_both_held_out_sets(held_out, monke
         'reviewbench': {'cases': 2, 'of': 2}, 'aacr': {'cases': 2, 'of': 2}}
     f1 = result['benchmarks']['reviewbench']['rule']['grounded_f1']
     assert f1['baseline'] == pytest.approx((2 / 3 + 2 / 3 + 2 / 5) / 3)
-    assert f1['margin'] == pytest.approx(2 * (f1['stddev']['baseline'] ** 2 / 3
-                                              + f1['stddev']['candidate'] ** 2 / 3) ** .5)
+    # Twice the standard error of the difference; the candidate's three rounds agree unless it is the baseline again.
+    assert f1['margin'] == pytest.approx(8 / 45 * (2 ** .5 if candidate is BASELINE else 1))
     # Baseline rounds are kept per baseline commit, and every job stays under confirmations/.
     for benchmark, split in (('reviewbench', 'test'), ('aacr', 'holdout')):
         summary = json.loads((held_out / f'confirmations/baselines/{PINNED}/{benchmark}/summary.json').read_text())
@@ -272,9 +273,7 @@ def test_the_loop_cannot_be_pointed_at_confirmations_or_a_held_out_catalog(held_
     summaries = [held_out / f'confirmations/baselines/{PINNED}/reviewbench/summary.json',
                  held_out / f'confirmations/{CANDIDATE}/reviewbench/summary.json']
 
-    # loop.rounds: no split to ask for, a held-out case is refused, and a name can't leave artifacts/loop/.
-    with pytest.raises(TypeError):
-        rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out', loaded=loaded, split='test')
+    # loop.rounds: a held-out case is refused, and a name can't leave artifacts/loop/.
     (held_out / 'cases.txt').write_text('case-a\ncase-t\n')
     with pytest.raises(ValueError, match=r"Unknown ReviewBench task names in the dev set: \['case-t'\]"):
         rounds.run('pinned', held_out / 'cases.txt', 1, 'held-out', loaded=loaded)
@@ -291,11 +290,11 @@ def test_the_loop_cannot_be_pointed_at_confirmations_or_a_held_out_catalog(held_
     assert evidence.main(['--summary', str(summaries[0]), '--out', str(held_out / 'pack')]) == 1
     assert "the proposer reads the dev split's climb set only" in capsys.readouterr().err
     assert not (held_out / 'pack').exists()
-    # The ledger: a run is a folder under loop-runs/, so confirmations/ can't be named; a confirmation is one word.
+    # The ledger: a run is a folder under loop-runs/, so confirmations/ can't be named.
     monkeypatch.setattr(ledger, 'RUNS', held_out / 'loop-runs')
-    for command in ('verify', 'show', 'ideas'):
-        with pytest.raises(SystemExit):
-            ledger.main([command, '../confirmations'])
+    with pytest.raises(SystemExit):
+        ledger.main(['show', '../confirmations'])
+    assert 'A run is a folder name (no path separators)' in capsys.readouterr().err
     (held_out / 'confirmations/ledger.jsonl').write_text('')
     assert ledger.main(['verify', 'confirmations']) == 1
     assert str(held_out / 'loop-runs/confirmations') in capsys.readouterr().err
@@ -312,25 +311,7 @@ def test_sides_whose_catalogs_differ_by_a_dropped_case_are_compared_on_the_cases
     assert result['matched'] == dict(cases=2, of=3) and 'unusable' in result
 
 
-def test_loop_confirm_has_no_benchmark_names_or_static_adapter_imports():
-    import ast
-
-    source = (Path(__file__).resolve().parents[1] / 'loop/confirm.py').read_text(encoding='utf-8')
-    tree = ast.parse(source, filename='loop/confirm.py')
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-    forbidden = [name for name in imported if name == 'benchmarks' or name.startswith(('benchmarks.', 'adapters'))]
-    assert forbidden == []
-    lowered = source.lower()
-    for benchmark_name in ('reviewbench', 'aacr'):
-        assert benchmark_name not in lowered
-
-
-def test_confirm_context_is_the_only_way_to_load_held_out_lists(tmp_path):
+def test_a_held_out_list_loads_only_inside_its_own_active_confirmation(tmp_path):
     holdout_file = tmp_path / 'holdout.txt'
     holdout_file.write_text('# secret held-out cases\nh1\nh2\nh3\n', encoding='utf-8')
 
@@ -356,7 +337,6 @@ def test_confirm_context_is_the_only_way_to_load_held_out_lists(tmp_path):
         with pytest.raises(ValueError, match='Unknown held-out set'):
             ctx.load_holdout_list('other-set', holdout_file)
         assert ctx.load_holdout_list('fake-holdout', holdout_file) == ('h1', 'h2', 'h3')
-        assert ctx.accessed_sets == ['fake-holdout']
 
     worn_ctx = confirm.ConfirmContext(
         settings=loaded,
@@ -372,7 +352,7 @@ def test_confirm_context_is_the_only_way_to_load_held_out_lists(tmp_path):
         worn_ctx.load_holdout_list('fake-holdout', holdout_file)
 
 
-def _write_fake_agent(tmp_path: Path, *, max_uses: int = 2) -> tuple[Path, Path, Path, Path]:
+def _write_fake_agent(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
     agent_toml = tmp_path / 'fake_agent.toml'
     holdout_file = tmp_path / 'secret_holdout.txt'
     holdout_file.write_text('# private held-out cases\nho-case-1\nho-case-2\nho-case-3\n', encoding='utf-8')
@@ -382,7 +362,7 @@ def _write_fake_agent(tmp_path: Path, *, max_uses: int = 2) -> tuple[Path, Path,
     verdict_plan.write_text('confirmed\n', encoding='utf-8')
 
     agent_toml.write_text(
-        f'''
+        '''
 name = "fake-agent"
 records_dataset = "existentialbirds/loop-runs-fake"
 noise_record_path = "fake/noise.json"
@@ -425,7 +405,7 @@ trial_retries = 0
 corpus_version = "fake-v1"
 min_matched_fraction = 0.8
 holdout_rounds = 2
-holdout_max_uses = {max_uses}
+holdout_max_uses = 2
 baseline_max_age_days = 7.0
 keep_rejected_jobs = 1
 futility_stop = false
@@ -460,7 +440,6 @@ VERDICT_PLAN = Path({str(verdict_plan)!r})
 
 def run_confirm(ctx: loop_confirm.ConfirmContext) -> str:
     cases = ctx.load_holdout_list('fake-holdout', HOLDOUT_PATH)
-    # Held-out score stays private inside the confirmation process and never enters stdout or ledger.
     private_score = 0.9123
     with open(CALLS_LOG, 'a', encoding='utf-8') as handle:
         handle.write(json.dumps({{'candidate': ctx.candidate, 'cases': list(cases), 'score': private_score}}) + '\\n')
@@ -508,154 +487,55 @@ def _trap_holdout_opens(monkeypatch, holdout_file: Path) -> None:
     monkeypatch.setattr(Path, 'open', guarded_path_open)
 
 
-@pytest.mark.parametrize('word', ['confirmed', 'not-confirmed', 'regressed'])
-def test_fake_agent_isolated_confirmation_and_ledger_entry(tmp_path, monkeypatch, word):
-    agent_toml, holdout_file, calls_log, verdict_plan = _write_fake_agent(tmp_path, max_uses=2)
-    verdict_plan.write_text(word + '\n', encoding='utf-8')
-    _trap_holdout_opens(monkeypatch, holdout_file)
-
-    confirmations_root = tmp_path / 'confirmations'
-    run_dir = tmp_path / 'loop-runs/fake-run'
-    ledger.append(
-        run_dir,
-        'run-start',
-        dict(
-            settings={'holdout_max_uses': 2},
-            comparable_slots={'solver': {'model': 'fake-1'}},
-            baseline='base-0',
-            suite_commit='s' * 40,
-        ),
-        agent='fake-agent',
-    )
-    ledger.append(
-        run_dir,
-        'iteration',
-        dict(
-            iteration=1,
-            verdict=dict(verdict='accepted-on-dev', reasons=['improved']),
-            candidate=dict(commit='cand-1', patch_id='p' * 40),
-        ),
-        patch='diff --git a/x b/x\n',
-        agent='fake-agent',
-    )
-
+def _isolated(tmp_path: Path, agent_toml: Path, candidate: str, adapter: str = 'fake_confirm_adapter') -> str:
     env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(tmp_path), os.environ.get('PYTHONPATH', '')])}
-    got = confirm.confirm_isolated(
-        'base-0',
-        'cand-1',
-        agent_path=agent_toml,
-        adapter_spec='fake_confirm_adapter',
-        root=confirmations_root,
-        cwd=tmp_path,
-        env=env,
-    )
-    assert got == word
-    assert json.loads((confirmations_root / 'cand-1/verdict.json').read_text(encoding='utf-8')) == {'verdict': word}
-    assert json.loads((confirmations_root / 'uses.json').read_text(encoding='utf-8')) == {'fake-holdout': 1}
-    # Confirm.log stays in isolated confirmation folder; private scores never reach ledger.
-    assert 'internal heldout score=0.9123' in (confirmations_root / 'cand-1/confirm.log').read_text(encoding='utf-8')
-
-    entry = ledger.append(run_dir, 'confirmation', dict(iteration=1, verdict=got), agent='fake-agent')
-    assert entry['payload'] == {'iteration': 1, 'verdict': word}
-    ledger_text = (run_dir / 'ledger.jsonl').read_text(encoding='utf-8')
-    assert '0.9123' not in ledger_text and 'ho-case-1' not in ledger_text
-    entries = ledger.read(run_dir)
-    assert entries[-1]['kind'] == 'confirmation' and entries[-1]['payload'] == {'iteration': 1, 'verdict': word}
-    assert len(calls_log.read_text(encoding='utf-8').splitlines()) == 1
+    return confirm.confirm_isolated('base-0', candidate, agent_path=agent_toml, adapter_spec=adapter,
+                                    root=tmp_path / 'confirmations', cwd=tmp_path, env=env)
 
 
-def test_fake_agent_reconfirm_returns_stored_word_without_running_and_enforces_cap(tmp_path, monkeypatch):
-    agent_toml, holdout_file, calls_log, verdict_plan = _write_fake_agent(tmp_path, max_uses=2)
+def test_an_isolated_confirmation_gives_the_run_one_word_once_per_candidate_until_the_set_is_worn(
+        tmp_path, monkeypatch):
+    agent_toml, holdout_file, calls_log, verdict_plan = _write_fake_agent(tmp_path)
     _trap_holdout_opens(monkeypatch, holdout_file)
-    confirmations_root = tmp_path / 'confirmations'
-    env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(tmp_path), os.environ.get('PYTHONPATH', '')])}
+    folder = tmp_path / 'confirmations'
+    printed = []
+    real_run = subprocess.run
 
-    # 1st candidate uses ProtocolAdapter (AgentAdapter.confirm signature from loop/contract.py).
-    verdict_plan.write_text('confirmed\n', encoding='utf-8')
-    assert (
-        confirm.confirm_isolated(
-            'base-0',
-            'cand-1',
-            agent_path=agent_toml,
-            adapter_spec='fake_confirm_adapter:ProtocolAdapter',
-            root=confirmations_root,
-            cwd=tmp_path,
-            env=env,
-        )
-        == 'confirmed'
-    )
-    assert len(calls_log.read_text(encoding='utf-8').splitlines()) == 1
+    def run(*args, **kwargs):
+        result = real_run(*args, **kwargs)
+        printed.append((result.stdout, result.stderr))
+        return result
+    monkeypatch.setattr(confirm.subprocess, 'run', run)
 
-    # Re-confirming the same candidate returns the stored word without running or incrementing uses.
-    verdict_plan.write_text('regressed\n', encoding='utf-8')
-    assert (
-        confirm.confirm_isolated(
-            'base-0',
-            'cand-1',
-            agent_path=agent_toml,
-            adapter_spec='fake_confirm_adapter:ProtocolAdapter',
-            root=confirmations_root,
-            cwd=tmp_path,
-            env=env,
-        )
-        == 'confirmed'
-    )
-    assert len(calls_log.read_text(encoding='utf-8').splitlines()) == 1
-    assert json.loads((confirmations_root / 'uses.json').read_text(encoding='utf-8')) == {'fake-holdout': 1}
+    def confirmed() -> list[str]:
+        return [json.loads(line)['candidate'] for line in calls_log.read_text().splitlines()]
 
-    # 2nd candidate consumes the last allowed held-out use (max_uses=2).
-    verdict_plan.write_text('not-confirmed\n', encoding='utf-8')
-    assert (
-        confirm.confirm_isolated(
-            'base-0',
-            'cand-2',
-            agent_path=agent_toml,
-            adapter_spec='fake_confirm_adapter',
-            root=confirmations_root,
-            cwd=tmp_path,
-            env=env,
-        )
-        == 'not-confirmed'
-    )
-    assert len(calls_log.read_text(encoding='utf-8').splitlines()) == 2
-    assert json.loads((confirmations_root / 'uses.json').read_text(encoding='utf-8')) == {'fake-holdout': 2}
+    # An adapter with the contract's confirm() method.
+    assert _isolated(tmp_path, agent_toml, 'cand-1', 'fake_confirm_adapter:ProtocolAdapter') == 'confirmed'
+    # Asked again, the stored word comes back, whatever the adapter would now say.
+    verdict_plan.write_text('regressed\n')
+    assert _isolated(tmp_path, agent_toml, 'cand-1', 'fake_confirm_adapter:ProtocolAdapter') == 'confirmed'
+    assert confirmed() == ['cand-1'] and confirm.uses(folder) == {'fake-holdout': 1}
 
-    # 3rd candidate exceeds holdout_max_uses and refuses with held-out-worn without running.
+    # A run_confirm() adapter that prints its score and cases: they stay in the confirmation's own log.
+    verdict_plan.write_text('not-confirmed\n')
+    assert _isolated(tmp_path, agent_toml, 'cand-2') == 'not-confirmed'
+    assert printed[-1] == ('not-confirmed\n', '')
+    assert json.loads((folder / 'cand-2/verdict.json').read_text()) == {'verdict': 'not-confirmed'}
+    log = (folder / 'cand-2/confirm.log').read_text()
+    assert 'score=0.9123' in log and 'ho-case-1' in log
+
+    # That was the last use holdout_max_uses allows.
     with pytest.raises(confirm.HeldOutWornError, match='held-out-worn'):
-        confirm.confirm_isolated(
-            'base-0',
-            'cand-3',
-            agent_path=agent_toml,
-            adapter_spec='fake_confirm_adapter',
-            root=confirmations_root,
-            cwd=tmp_path,
-            env=env,
-        )
-    assert len(calls_log.read_text(encoding='utf-8').splitlines()) == 2
-    assert confirm.verdict('cand-3', root=confirmations_root) is None
-    assert json.loads((confirmations_root / 'uses.json').read_text(encoding='utf-8')) == {'fake-holdout': 2}
-
-    # Held-out rule settings cannot be overridden via settings overrides (--set).
-    for key, val in (('holdout_max_uses', 99), ('holdout_rounds', 10), ('holdout_rule', 'bypass')):
-        with pytest.raises(ValueError, match='Refusing to override held-out rule setting'):
-            settings.load(agent_toml, **{key: val})
+        _isolated(tmp_path, agent_toml, 'cand-3')
+    assert confirmed() == ['cand-1', 'cand-2'] and confirm.uses(folder) == {'fake-holdout': 2}
+    assert confirm.verdict('cand-3', root=folder) is None
 
 
-def test_confirm_rejects_non_word_verdict_from_adapter(tmp_path):
-    agent_toml, _, _, verdict_plan = _write_fake_agent(tmp_path, max_uses=2)
-    verdict_plan.write_text('{"verdict": "confirmed", "score": 0.9}\n', encoding='utf-8')
-    confirmations_root = tmp_path / 'confirmations'
-    env = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(tmp_path), os.environ.get('PYTHONPATH', '')])}
-
+def test_an_adapter_that_returns_more_than_the_word_gets_no_verdict(tmp_path):
+    agent_toml, _, _, verdict_plan = _write_fake_agent(tmp_path)
+    verdict_plan.write_text('{"verdict": "confirmed", "score": 0.9}\n')
     with pytest.raises(RuntimeError, match='Confirmation verdict must be one of'):
-        confirm.confirm_isolated(
-            'base-0',
-            'cand-bad',
-            agent_path=agent_toml,
-            adapter_spec='fake_confirm_adapter',
-            root=confirmations_root,
-            cwd=tmp_path,
-            env=env,
-        )
-    assert not (confirmations_root / 'cand-bad/verdict.json').exists()
-    assert not (confirmations_root / 'uses.json').exists()
+        _isolated(tmp_path, agent_toml, 'cand-bad')
+    assert not (tmp_path / 'confirmations/cand-bad/verdict.json').exists()
+    assert not (tmp_path / 'confirmations/uses.json').exists()

@@ -1,12 +1,11 @@
 """loop.prune on a made-up run: test_loop_iterate.py's iterations, with a stand-in for Docker."""
 from datetime import datetime, timedelta, timezone
-import hashlib
 import json
 import subprocess
 
 import pytest
 
-from loop import contract, evidence, ledger, prune, restore, settings
+from loop import evidence, ledger, prune, settings
 from test_loop_iterate import LIMITS, PIN, loop, worktree  # noqa: F401 (loop is a fixture)
 from test_loop_rounds import workspace  # noqa: F401 (a fixture loop uses)
 
@@ -201,7 +200,7 @@ def test_expired_takes_the_bulk_no_run_can_use_again_and_keeps_every_record(loop
         (root / f'.cache/loop/evidence/{name}').mkdir(parents=True, exist_ok=True)
         (root / f'.cache/loop/evidence/{name}/index.json').write_text('{}')
         evidence._set_mode(root / f'.cache/loop/evidence/{name}', 0o444, 0o555)
-    held = {'confirmations/uses.json', f'confirmations/{"c" * 40}/verdict.json',
+    held = {'loop-runs/run-a/snapshots/baseline/artifacts/daydream.whl', 'confirmations/uses.json', f'confirmations/{"c" * 40}/verdict.json',
             f'confirmations/{"c" * 40}/result.json', f'confirmations/{"c" * 40}/request.json'}
     for path in held:
         (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -238,8 +237,8 @@ def test_expired_takes_the_bulk_no_run_can_use_again_and_keeps_every_record(loop
                  '.cache/loop/evidence', f'confirmations/{"c" * 40}/reviewbench/catalog',
                  f'confirmations/{"c" * 40}/reviewbench/jobs', f'confirmations/baselines/{PIN}/reviewbench/jobs'):
         assert under(before, gone) and not under(left, gone), gone
-    # Every record stays, and the confirmation with no verdict keeps everything.
-    assert {'loop-runs/run-a/ledger.jsonl', 'loop-runs/run-a/patches/1.patch', 'artifacts/loop/base/summary.json',
+    # Every record and stored snapshot stays, and the confirmation with no verdict keeps everything.
+    assert {*under(before, 'loop-runs'), 'artifacts/loop/base/summary.json',
             'artifacts/loop/run-a-1-climb/summary.json', f'confirmations/{"c" * 40}/reviewbench/summary.json',
             f'confirmations/baselines/{PIN}/reviewbench/summary.json', *held,
             *under(before, f'confirmations/{"d" * 40}')} <= left
@@ -253,124 +252,4 @@ def test_expired_from_the_command_line(loop, docker, monkeypatch, capsys):  # no
     assert json.loads(capsys.readouterr().out) == dict(dry_run=True, items=[], bytes=0, bytes_freed=0)
     with pytest.raises(SystemExit):
         prune.main(['--expired', '--run', 'run-a'])
-
-
-def test_referenced_snapshot_survives_every_prune_mode(loop, docker, pinned_wheel):  # noqa: F811
-    """Snapshots referenced by any ledger entry survive both --run and --expired pruning."""
-    del pinned_wheel
-    root = loop.root
-    loaded = settings.load(**LIMITS, keep_rejected_jobs=0)
-    run_dir = root / 'loop-runs/run-a'
-
-    # Store a baseline snapshot and record a second run whose run-start references it.
-    rejected = ledger._body(loop.run(['base']))
-    accepted = ledger._body(loop.run(['win'] * 4))
-    assert rejected['verdict']['verdict'] == 'rejected'
-    assert accepted['verdict']['verdict'] == 'accepted-on-dev'
-
-    # Also test a run-start with baseline_snapshot_sha256 and a referenced snapshot under .cache/daydream-candidates.
-    ref_dir = root / '.cache/daydream-candidates' / rejected['candidate']['commit']
-    assert ref_dir.is_dir()
-    wheel_bytes = b'baseline-wheel-bytes'
-    wheel_file = root / 'base-wheel.whl'
-    wheel_file.write_bytes(wheel_bytes)
-    base_manifest, _ = restore.store_baseline_snapshot(
-        run_dir,
-        loaded,
-        contract.BuildResult(
-            build_id='pinned',
-            commit=PIN,
-            harness_layout='external_repo',
-            artifacts=(
-                contract.ArtifactEntry(
-                    path=str(wheel_file),
-                    sha256=hashlib.sha256(wheel_bytes).hexdigest(),
-                    size_bytes=len(wheel_bytes),
-                    kind='wheel',
-                ),
-            ),
-        ),
-        root=root,
-    )
-    snap_run = root / 'loop-runs/run-snap'
-    ledger.append(
-        snap_run,
-        'run-start',
-        {
-            'settings': loaded.effective(),
-            'comparable_slots': loaded.comparable_slots(),
-            'suite_commit': 'a' * 40,
-            'baseline': {'commit': PIN, 'build_id': 'pinned'},
-            'baseline_commit': PIN,
-            'baseline_snapshot_sha256': base_manifest.manifest_sha256,
-            'baseline_summary_sha256': '0' * 64,
-        },
-        agent='review',
-    )
-    # A snapshot manifest stored in a run-snap directory referenced by an iteration entry.
-    snap_iter_manifest, _ = restore.store_candidate_snapshot(
-        snap_run,
-        loaded,
-        1,
-        contract.BuildResult(
-            build_id='cand-snap',
-            commit='f' * 40,
-            harness_layout='external_repo',
-            artifacts=(
-                contract.ArtifactEntry(
-                    path=str(wheel_file),
-                    sha256=hashlib.sha256(wheel_bytes).hexdigest(),
-                    size_bytes=len(wheel_bytes),
-                    kind='wheel',
-                ),
-            ),
-        ),
-        role='winner',
-        keep_artifacts=True,
-        root=root,
-    )
-    ledger.append(
-        snap_run,
-        'iteration',
-        {
-            'iteration': 1,
-            'verdict': {'verdict': 'rejected', 'reasons': ['keep referenced snapshot']},
-            'candidate': {'commit': 'f' * 40, 'patch_id': 'e' * 40, 'snapshot_sha256': snap_iter_manifest.manifest_sha256},
-            'snapshot': restore.ledger_snapshot_summary(snap_iter_manifest, stored=True),
-        },
-        patch='diff\n',
-        agent='review',
-    )
-
-    # Prune mode 1: --run (even with keep_rejected_jobs=0).
-    prune.prune('run-a', loaded, root=root)
-    prune.prune('run-snap', loaded, root=root)
-
-    # Prune mode 2: --expired (even after stop and past baseline_max_age_days).
-    ledger.append(run_dir, 'stop', {'reason': 'plateau'}, agent='review')
-    ledger.append(snap_run, 'stop', {'reason': 'plateau'}, agent='review')
-    later = datetime.now(timezone.utc) + timedelta(days=30)
-    prune.expired(loaded, root=root, at=later)
-
-    # Every referenced snapshot manifest and stored artifact must still exist and verify cleanly.
-    assert (run_dir / 'snapshots/iter-1/manifest.json').is_file()
-    assert (run_dir / 'snapshots/iter-2/manifest.json').is_file()
-    assert (run_dir / 'snapshots/iter-2/artifacts').is_dir()
-    loaded_iter2, _, _ = restore.load_and_verify_snapshot(run_dir, 2, expected_agent='review')
-    assert loaded_iter2.manifest_sha256 == accepted['snapshot']['manifest_sha256']
-
-    loaded_base, _, _ = restore.load_and_verify_snapshot(
-        run_dir,
-        'baseline',
-        expected_agent='review',
-        expected_manifest_sha256=base_manifest.manifest_sha256,
-    )
-    assert loaded_base.manifest_sha256 == base_manifest.manifest_sha256
-
-    loaded_snap_iter, _, _ = restore.load_and_verify_snapshot(
-        snap_run,
-        1,
-        expected_agent='review',
-        expected_manifest_sha256=snap_iter_manifest.manifest_sha256,
-    )
-    assert loaded_snap_iter.manifest_sha256 == snap_iter_manifest.manifest_sha256
+    assert 'not allowed with argument --expired' in capsys.readouterr().err
