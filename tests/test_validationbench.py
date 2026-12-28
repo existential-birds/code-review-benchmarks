@@ -175,22 +175,25 @@ def write_job(root: Path, trials: list, planned: int) -> Path:
 @pytest.fixture
 def stand_in_judge(tmp_path, monkeypatch):
     """Stands in for ``validation-bench-judge``: every trial must point at an upstream task, and gets
-    one more real bug, written back in place as upstream does."""
+    one more real bug, written back in place as upstream does. Returns a function that makes it fail
+    partway, when upstream marks the comments it didn't reach unjudged."""
     script = tmp_path / 'validation-bench-judge'
     script.write_text(f'''#!{sys.executable}
-import json, pathlib, sys
+import json, os, pathlib, sys
+failed = 'JUDGE_FAILS' in os.environ
 for trial in pathlib.Path(sys.argv[1]).iterdir():
     task = json.loads((trial / 'result.json').read_text())['task_id']['path']
     assert (pathlib.Path(task) / 'instruction.md').is_file() and 'validation-bench/tasks' in task
     if '--dry-run' not in sys.argv:
         path = trial / 'verifier/reward.json'
-        path.write_text(json.dumps({{**json.loads(path.read_text()), 'judged_true_positives': 1, 'unjudged_comments': 0}}))
-sys.exit(3)
+        path.write_text(json.dumps({{**json.loads(path.read_text()), 'judged_true_positives': int(not failed), 'unjudged_comments': int(failed)}}))
+sys.exit(3 if failed else 0)
 ''')
     script.chmod(0o755)
     monkeypatch.setattr(judge, 'JUDGE', script)
     for key in judge.JUDGE_KEYS:
         monkeypatch.setenv(key, 'stand-in')
+    return lambda: monkeypatch.setenv('JUDGE_FAILS', '1')
 
 
 def files(folder: Path) -> dict:
@@ -200,8 +203,7 @@ def files(folder: Path) -> dict:
 def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_path, upstream, stand_in_judge, capsys):
     job = write_job(tmp_path, [(NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], reward(0, 0, 1, 0)), (NAMES[1], None)], 4)
     before, output = files(job), tmp_path / 'judged'
-    # A failed judge run is reported, after the scores of what was judged.
-    assert judge.judge(job, upstream, output) == 3
+    assert judge.judge(job, upstream, output) == 0
     assert files(job) == before
     summary = json.loads((output / 'run.json').read_text())
     # Two of five comments matched and two more were judged real; one of two serious bugs was found.
@@ -214,8 +216,8 @@ def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_pat
     assert '2 of 4 planned reviews have no score' in printed
 
 
-def test_only_a_fully_scored_run_is_ranked_among_the_published_results(tmp_path, upstream, stand_in_judge, monkeypatch,
-                                                                       capsys):
+def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_results(
+        tmp_path, upstream, stand_in_judge, monkeypatch, capsys):
     monkeypatch.setattr(judge, 'FULL_RUN', (2, 1))
     unscored = write_job(tmp_path / 'unscored', [(NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], None)], 2)
     judge.judge(unscored, upstream, tmp_path / 'judged')
@@ -226,6 +228,11 @@ def test_only_a_fully_scored_run_is_ranked_among_the_published_results(tmp_path,
     scores = [float(line.split(' | ')[4]) for line in printed[2:]]
     assert scores == sorted(scores, reverse=True) and 61.54 in scores
     assert any(line.startswith('| Greptile') for line in printed) and 'Not ranked' not in ''.join(printed)
+    # Judges that failed partway leave comments counted as wrong, so the same reviews lose their rank.
+    stand_in_judge()
+    assert judge.judge(job, upstream, tmp_path / 'judged') == 3
+    printed = capsys.readouterr().out
+    assert 'Greptile' not in printed and 'Not ranked' in printed and '2 comments have no verdict' in printed
 
 
 def test_judge_needs_both_keys_except_to_count(tmp_path, upstream, stand_in_judge, monkeypatch):

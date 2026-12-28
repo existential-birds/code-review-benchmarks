@@ -87,9 +87,9 @@ matching no labelled bug as wrong. The next step gives the published precision a
 ```
 
 This runs both precision judges, then prints Daydream's row in the leaderboard's columns.
-When all 504 reviews of a full run are scored, it ranks that row among the published
-results. `--dry-run` says how many
-comments would be judged, without needing keys.
+When all 504 reviews of a full run are scored and the judge run finished, it ranks that row
+among the published results. `--dry-run` says how many comments would be judged, without
+needing keys.
 
 The judges run on copies of the graded trials in `artifacts/validationbench/judged/<job>/`,
 in upstream's own unchanged task images, and the Harbor job is left as it was. The summary

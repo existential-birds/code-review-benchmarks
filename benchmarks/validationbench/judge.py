@@ -66,7 +66,7 @@ def _percent(value: float | None) -> float | None:
     return None if value is None else round(value * 100, 2)
 
 
-def summarize(job: Path, trials: dict[Path, dict], staged: list[Path]) -> dict:
+def summarize(job: Path, trials: dict[Path, dict], staged: list[Path], judge_code: int) -> dict:
     """Daydream's scores by upstream's own metric, in the leaderboard's columns."""
     entries = list(trials.values())
     identity = rounds.builds([dict(trials=entries)])
@@ -91,8 +91,10 @@ def summarize(job: Path, trials: dict[Path, dict], staged: list[Path]) -> dict:
             strict=True)),
         source_commit=identity.pop(), reviewer=reviewer, metrics=metrics, planned_trials=planned,
         unscored_trials=planned - len(scored), priced_reviews=len(costs),
-        # Pull requests differ in how hard their bugs are, so a run missing any isn't comparable.
-        full_run=len(tasks) == FULL_RUN[0] and len(scored) == planned == FULL_RUN[0] * FULL_RUN[1])
+        # Pull requests differ in how hard their bugs are, so a run missing any isn't comparable. Nor is one whose
+        # judges failed: upstream then counts every comment they didn't reach as wrong.
+        full_run=(len(tasks) == FULL_RUN[0] and len(scored) == planned == FULL_RUN[0] * FULL_RUN[1]
+                  and judge_code == 0 and metrics.get('judged_trials') == planned))
 
 
 def table(summary: dict) -> str:
@@ -106,8 +108,11 @@ def table(summary: dict) -> str:
     lines += ['| ' + ' | '.join('–' if row[key] in (None, '') else str(row[key]) for key in COLUMNS) + ' |' for row in rows]
     if summary['unscored_trials']:
         lines.append(f"\n{summary['unscored_trials']} of {summary['planned_trials']} planned reviews have no score.")
+    if summary['row']['unjudged']:
+        lines.append(f"\n{summary['row']['unjudged']} comments have no verdict and count as wrong; run this again to judge them.")
     if not summary['full_run']:
-        lines.append(f'\nNot ranked: that takes a score for all {FULL_RUN[0]} pull requests, {FULL_RUN[1]} times each.')
+        lines.append(f'\nNot ranked: that takes a score for all {FULL_RUN[0]} pull requests, {FULL_RUN[1]} times each, '
+                     'and a judge run that finished.')
     return '\n'.join(lines)
 
 
@@ -127,7 +132,7 @@ def judge(job: Path, upstream: Path = UPSTREAM, output: Path = JUDGED, options: 
         raise ValueError(f'{job} has no scored trial to judge')
     code = subprocess.run([str(JUDGE), str(destination), *options]).returncode
     if not dry_run:
-        summary = summarize(job, trials, staged)
+        summary = summarize(job, trials, staged, code)
         (output / f'{job.name}.json').write_text(json.dumps(summary, indent=2) + '\n')
         print(table(summary))
     return code
