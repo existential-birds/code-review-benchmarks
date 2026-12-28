@@ -193,8 +193,9 @@ def test_a_run_refuses_a_broken_graph_rejects_a_worse_prompt_and_confirms_a_bett
                ('ledger_entry', {**entries[3], 'payload': {**better, 'scores': scores}}),
                ('evidence_pack', {**written['evidence_pack'], 'split': 'check'}),
                # Nor a run whose baseline is unknown.
-               ('ledger_entry', {**entries[0], 'payload': {
-                   **ledger._body(entries[0]), 'baseline': None, 'baseline_commit': None}})]
+               *(('ledger_entry', {**entries[0], 'payload': {
+                   **ledger._body(entries[0]), 'baseline': unknown, 'baseline_commit': None}})
+                 for unknown in (None, {}, {'build_id': ''}))]
     for name, record in leaking:
         assert not Draft202012Validator(contract.load_schema(name)).is_valid(record), name
 

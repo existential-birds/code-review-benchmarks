@@ -41,7 +41,11 @@
             { "anyOf": [{ "required": ["slots"] }, { "required": ["comparable_slots"] }] },
             {
               "anyOf": [
-                { "required": ["baseline"], "properties": { "baseline": { "type": ["object", "string"] } } },
+                { "required": ["baseline"], "properties": { "baseline": {
+                  "type": ["object", "string"],
+                  "$comment": "An object names the baseline in at least one non-empty field.",
+                  "not": { "type": "object", "additionalProperties": { "not": { "type": "string", "pattern": "\\S" } } }
+                } } },
                 { "required": ["baseline_commit"], "properties": { "baseline_commit": { "type": "string" } } }
               ]
             }

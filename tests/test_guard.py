@@ -451,7 +451,8 @@ def test_a_passing_candidate_runs_one_smoke_trial_on_the_first_climb_case_by_def
 @pytest.mark.parametrize('file, mention', [
     ('acme_widgets_7-0123abcd.py', 'acme/widgets'),
     ('acme_widgets_7-0123abcd.test.py', 'acme_widgets_7-0123abcd.py'),
-], ids=['alone', 'with-extensions'])
+    ('old.acme_widgets_7-0123abcd.py', 'old.acme_widgets_7-0123abcd'),
+], ids=['alone', 'before-extensions', 'after-a-dot'])
 def test_a_case_name_in_the_commit_message_or_a_file_name_is_refused_without_repeating_it(
     repo, git, gate, file, mention,
 ):

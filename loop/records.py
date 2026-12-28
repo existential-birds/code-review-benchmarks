@@ -438,45 +438,55 @@ def is_excluded_rel_path(rel_posix: str) -> bool:
 def _is_held_out(data: object) -> bool:
     """Whether a trial, a summary or a summary's catalog says it comes from held-out cases."""
     return isinstance(data, Mapping) and (
-        data.get('stage') == 'holdout' or data.get('split') in ('holdout', 'test'))
+        data.get('stage') == 'holdout'
+        or data.get('split') in ('holdout', 'test')
+        or _is_held_out(data.get('catalog_identity'))
+    )
 
 
-def _validate_record_file_content(rel_posix: str, path: Path) -> None:
+def _json_values(path: Path) -> Iterator[Any]:
+    """The file's JSON value, or each line's in a ``.jsonl`` file; ``None`` for one that isn't JSON."""
+    text = path.read_text(encoding='utf-8', errors='replace')
+    for part in filter(str.strip, text.splitlines()) if path.suffix == '.jsonl' else [text]:
+        try:
+            yield json.loads(part)
+        except ValueError:
+            yield None
+
+
+def _validate_record_file_content(rel_posix: str, path: Path, kind: str) -> None:
     """Refuse excluded or held-out content even if placed under an allowed path."""
     if path.is_symlink() or not path.is_file():
         raise RecordsError(f'Refusing non-regular file or symlink in records: {rel_posix}')
+    if path.suffix not in ('.json', '.jsonl'):
+        return
     parts = PurePosixPath(rel_posix).parts
-    if parts[0] == 'snapshots':
-        # A snapshot keeps the agent's own files, so only what says it is held-out is refused.
-        if parts[-1] in ('summary.json', 'trials.jsonl') or parts[-3] == 'trials' and parts[-1].endswith('.json'):
-            text = path.read_text(encoding='utf-8')
-            for data in map(json.loads, filter(str.strip, text.splitlines() if parts[-1].endswith('l') else [text])):
-                if _is_held_out(data) or isinstance(data, Mapping) and _is_held_out(data.get('catalog_identity')):
-                    raise RecordsError(f'Refusing holdout results in run records: {rel_posix}')
-    elif len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or _is_held_out(data) or _is_held_out(data.get('catalog_identity')):
-            raise RecordsError(f'Refusing holdout summary in run records: {rel_posix}')
-    elif len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'trials.jsonl':
-        for line in path.read_text(encoding='utf-8').splitlines():
-            data = json.loads(line) if line.strip() else {}
-            if not isinstance(data, Mapping) or _is_held_out(data):
-                raise RecordsError(f'Refusing holdout trial record in run records: {rel_posix}')
-    elif len(parts) == 5 and parts[0] == 'artifacts' and parts[2] == 'trials' and parts[4].endswith('.json'):
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or _is_held_out(data):
-            raise RecordsError(f'Refusing holdout trial record in run records: {rel_posix}')
-    elif len(parts) == 3 and parts[0] == 'confirmations' and parts[2] == 'verdict.json':
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or set(data) != {'verdict'} or data['verdict'] not in ledger.CONFIRMATIONS:
+    if kind == 'snapshot_artifact' and parts[-1] not in ('summary.json', 'trials.jsonl') and parts[-3] != 'trials':
+        return  # One of the agent's own files, not a round's results.
+    for data in _json_values(path):
+        if _is_held_out(data):
+            raise RecordsError(f'Refusing holdout results in run records: {rel_posix}')
+        if kind in ('round_summary', 'trial_record') and not isinstance(data, Mapping):
+            raise RecordsError(f'Refusing malformed {kind} in run records: {rel_posix}')
+        if kind == 'confirmation_verdict' and (
+            not isinstance(data, Mapping) or set(data) != {'verdict'} or data['verdict'] not in ledger.CONFIRMATIONS
+        ):
             raise RecordsError(f'Refusing malformed confirmation verdict in run records: {rel_posix}')
-    elif len(parts) == 3 and parts[0] == 'confirmations' and parts[2] == 'request.json':
-        data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or not set(data) <= {'baseline', 'candidate', 'limit'}:
+        if kind == 'confirmation_request' and (
+            not isinstance(data, Mapping) or not set(data) <= {'baseline', 'candidate', 'limit'}
+        ):
             raise RecordsError(f'Refusing unexpected confirmation request payload in run records: {rel_posix}')
 
 
 def _classify_allowed_rel_path(rel_posix: str, path: Path | None = None) -> str | None:
+    """The record kind if ``rel_posix`` is allowlisted, else ``None``; refuses what ``path`` holds if it is held-out."""
+    kind = _record_kind(rel_posix)
+    if kind is not None and path is not None:
+        _validate_record_file_content(rel_posix, path, kind)
+    return kind
+
+
+def _record_kind(rel_posix: str) -> str | None:
     """Return the record kind if ``rel_posix`` is strictly allowlisted, else ``None``."""
     if rel_posix == MANIFEST_FILENAME or is_excluded_rel_path(rel_posix):
         return None
@@ -503,17 +513,11 @@ def _classify_allowed_rel_path(rel_posix: str, path: Path | None = None) -> str 
         if parts[2:] == ('meta.json',):
             return 'snapshot_meta'
         if len(parts) >= 4 and parts[2] == 'artifacts':
-            if path is not None:
-                _validate_record_file_content(rel_posix, path)
             return 'snapshot_artifact'
         return None
     if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':
-        if path is not None:
-            _validate_record_file_content(rel_posix, path)
         return 'round_summary'
     if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'trials.jsonl':
-        if path is not None:
-            _validate_record_file_content(rel_posix, path)
         return 'trial_record'
     if (
         len(parts) == 5
@@ -523,18 +527,12 @@ def _classify_allowed_rel_path(rel_posix: str, path: Path | None = None) -> str 
         and parts[4].endswith('.json')
         and not parts[4].startswith('.')
     ):
-        if path is not None:
-            _validate_record_file_content(rel_posix, path)
         return 'trial_record'
     if parts == ('confirmations', 'uses.json'):
         return 'confirmation_uses'
     if len(parts) == 3 and parts[0] == 'confirmations' and parts[2] == 'verdict.json':
-        if path is not None:
-            _validate_record_file_content(rel_posix, path)
         return 'confirmation_verdict'
     if len(parts) == 3 and parts[0] == 'confirmations' and parts[2] == 'request.json':
-        if path is not None:
-            _validate_record_file_content(rel_posix, path)
         return 'confirmation_request'
     return None
 

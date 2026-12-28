@@ -94,7 +94,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A landing's pull request says that `make check` passed when `main` hasn't moved since the baseline.
 - A confirmation error no longer reaches the run's ledger word for word, where it could name held-out cases; it points to `confirm.log`, which is never pushed.
-- `loop.records` refuses a `trials.jsonl` that holds held-out trials and a summary whose catalog is a held-out set, which only the conformance check caught before.
+- `loop.records` refuses held-out trials and summaries in every record file it pushes, including `trials.jsonl`, strength reports and a snapshot's artifacts.
 - The judge strength gate refuses a report without the judge's settings or prompt hash.
 - The guard also checks a candidate's commit message and file names for benchmark and review-case names.
 - The smoke test no longer accepts another case's trial in place of the one it asked for.
