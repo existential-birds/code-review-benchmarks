@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 
+from harbor.verifier.verifier import Verifier
+
 from benchmarks.pi.verifier import PiJudgeVerifier
 
 HOST_RECEIPT = '/tmp/daydream-host-receipt.json'
 
 
-class DaydreamVerifier(PiJudgeVerifier):
+class CompletedReviewVerifier(Verifier):
     """Verify only after the host saw Daydream exit successfully."""
 
     async def verify(self):
@@ -28,3 +30,7 @@ class DaydreamVerifier(PiJudgeVerifier):
             raise RuntimeError('Daydream host invocation did not finish successfully')
         await self.environment.upload_file(receipt_path, HOST_RECEIPT)
         return await super().verify()
+
+
+class DaydreamVerifier(CompletedReviewVerifier, PiJudgeVerifier):
+    """The same check, then the Pi judge's login, for benchmarks this suite's judge scores."""

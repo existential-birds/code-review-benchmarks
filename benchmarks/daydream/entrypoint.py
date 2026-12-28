@@ -120,14 +120,30 @@ def freeze_comparison(case_dir: Path) -> dict:
     The checkout is first made to hold its commit's bytes. Attributes in ``.git/info``
     outrank the repository's own, so no end-of-line, ident, filter or encoding conversion
     applies, and checking every file out again from an empty index rewrites the ones that
-    were converted.
+    were converted. Files the image hid from the reviewer (removed and marked
+    skip-worktree, as Validation Bench does) stay hidden.
+
+    Daydream ignores replacement refs, so a head grafted onto its merge base with
+    ``git replace`` becomes the graft commit itself: the same tree, with the parent it
+    was given.
     """
     case = json.loads((case_dir / 'case.json').read_text())
     repository = Path(case['repository'])
+    head = _git(repository, 'rev-parse', 'HEAD').decode().strip()
+    graft = _git(repository, 'for-each-ref', '--format=%(objectname)', f'refs/replace/{head}').decode().strip()
+    if graft:
+        _git(repository, 'update-ref', '--no-deref', 'HEAD', graft)
+        _git(repository, 'replace', '-d', head)
+    hidden = [os.fsdecode(entry[2:]) for entry in _git(repository, 'ls-files', '-v', '-z').split(b'\0')
+              if entry.startswith(b'S ')]
     (repository / '.git/info').mkdir(exist_ok=True)
     (repository / '.git/info/attributes').write_text('* -text -ident -filter -working-tree-encoding\n')
     for command in (['read-tree', '--empty'], ['reset', '--quiet', '--hard']):
         _git(repository, *command)
+    if hidden:
+        _git(repository, 'update-index', '--skip-worktree', '--', *hidden)
+        for name in hidden:
+            (repository / name).unlink()
     if worktree_status(repository).strip():
         raise ValueError('Task checkout is not clean')
     pinned, patch = comparison(repository, case['base'])
@@ -181,6 +197,16 @@ def _aacr_findings(items: list[dict], case: dict) -> tuple[dict, int, int]:
     return {'review_output': findings}, len(findings), 0
 
 
+def _message(item: dict) -> str:
+    """A finding as one text: its summary, then its description."""
+    summary = item.get('summary', item.get('title', ''))
+    message = '\n\n'.join(text for text in (summary.strip() if isinstance(summary, str) else '',
+                                            _description(item)) if text)
+    if not message:
+        raise ValueError('Finalized finding has no text')
+    return message
+
+
 def _reviewbench_findings(items: list[dict], case: dict) -> tuple[dict, int, int]:
     """ReviewBench requires a HEAD line, so file-level findings are counted, not sent."""
     findings, omitted = [], 0
@@ -189,16 +215,20 @@ def _reviewbench_findings(items: list[dict], case: dict) -> tuple[dict, int, int
         if line is None:
             omitted += 1
             continue
-        summary = item.get('summary', item.get('title', ''))
-        message = '\n\n'.join(text for text in (summary.strip() if isinstance(summary, str) else '',
-                                                _description(item)) if text)
-        if not message:
-            raise ValueError('Finalized finding has no text')
-        findings.append(dict(producer='daydream', file=file, start_line=line, end_line=line, message=message))
+        findings.append(dict(producer='daydream', file=file, start_line=line, end_line=line, message=_message(item)))
     return {'pr': case['pr'], 'agent': 'daydream', 'findings': findings}, len(findings), omitted
 
 
-FORMATS = {'aacr': _aacr_findings, 'reviewbench': _reviewbench_findings}
+def _validation_bench_findings(items: list[dict], case: dict) -> tuple[dict, int, int]:
+    """Validation Bench accepts comments without a line, so every finding is kept. Its scores
+    don't read a comment's severity, and Daydream's scale isn't its P0 to P2, so none is given."""
+    comments = [dict(file_path=_relative_file(item), start_line=_line(item), end_line=_line(item),
+                     severity=None, body=_message(item)) for item in items]
+    return {'comments': comments}, len(comments), 0
+
+
+FORMATS = {'aacr': _aacr_findings, 'reviewbench': _reviewbench_findings,
+           'validation-bench': _validation_bench_findings}
 
 
 def _changed_outside_review(status: str) -> bool:

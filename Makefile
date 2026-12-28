@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 .DELETE_ON_ERROR:
-.PHONY: help setup quickstart view test aacr-source reviewbench-source prereqs
+.PHONY: help setup quickstart view test aacr-source reviewbench-source validation-bench-source prereqs
 
 HARBOR_COMMIT := 6099b8cf2bfbbb3e7ff1eb2163bfc4524dbd9ba5
 # The other pins live in the code that checks them.
@@ -9,6 +9,7 @@ DAYDREAM_WHEEL := $(shell sed -n 's/.*"wheel_name": "\([^"]*\)".*/\1/p' benchmar
 DAYDREAM_ATIF_WHEEL := $(shell sed -n 's/.*"atif_wheel_name": "\([^"]*\)".*/\1/p' benchmarks/daydream/build.json)
 AACR_COMMIT := $(shell sed -n "s/^AACR_REVISION = '\([0-9a-f]*\)'/\1/p" benchmarks/aacr/convert.py)
 REVIEWBENCH_COMMIT := $(shell sed -n "s/^REVIEWBENCH_REVISION = '\([0-9a-f]*\)'/\1/p" benchmarks/reviewbench/convert.py)
+VALIDATION_BENCH_COMMIT := $(shell sed -n "s/^VALIDATION_BENCH_REVISION = '\([0-9a-f]*\)'/\1/p" benchmarks/validationbench/convert.py)
 
 # The reviewer slot's backend, which decides the reviewer's login or key.
 REVIEWER_BACKEND := $(shell sed -n '/^\[slots\.reviewer\.config\]/,/^\[/s/^backend = "\(.*\)"/\1/p' adapters/review/agent.toml)
@@ -39,6 +40,7 @@ help:
 	@echo 'make setup               Build the pinned Daydream and install the suite into .venv'
 	@echo 'make aacr-source         Fetch the pinned AACR-Bench into $(SRC)/aacr-bench'
 	@echo 'make reviewbench-source  Fetch the pinned ReviewBench into $(SRC)/ReviewBench'
+	@echo 'make validation-bench-source  Fetch the pinned Validation Bench into $(SRC)/validation-bench, and install its judge'
 	@echo 'make test                Lint and run the tests'
 
 quickstart: prereqs $(QUICKSTART)/catalog.json
@@ -52,6 +54,8 @@ setup: $(SETUP)
 aacr-source: $(SRC)/.aacr-bench-$(AACR_COMMIT)
 
 reviewbench-source: $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT)
+
+validation-bench-source: $(SRC)/.validation-bench-$(VALIDATION_BENCH_COMMIT)
 
 test: $(SETUP) $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT)
 	uvx ruff@0.14.0 check
@@ -93,4 +97,11 @@ $(SRC)/.aacr-bench-$(AACR_COMMIT):
 $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT):
 	$(call fetch,https://github.com/review-bench/ReviewBench,$(REVIEWBENCH_COMMIT),ReviewBench)
 	npm ci --prefix $(SRC)/ReviewBench
+	touch $@
+
+# Its judge pins a later Harbor than this suite, so it gets its own environment.
+$(SRC)/.validation-bench-$(VALIDATION_BENCH_COMMIT):
+	$(call fetch,https://github.com/greptileai/validation-bench,$(VALIDATION_BENCH_COMMIT),validation-bench)
+	uv venv --clear --quiet --python 3.14 .cache/validation-bench-judge
+	uv pip install --python .cache/validation-bench-judge/bin/python $(SRC)/validation-bench/harness $(SRC)/validation-bench/judge
 	touch $@

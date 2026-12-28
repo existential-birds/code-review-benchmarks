@@ -32,4 +32,4 @@ testpaths = ["tests"]
 pythonpath = ["."]
 
 [tool.ruff]
-extend-exclude = ["benchmarks/aacr/upstream", "benchmarks/reviewbench/upstream"]
+extend-exclude = ["benchmarks/aacr/upstream", "benchmarks/reviewbench/upstream", "benchmarks/validationbench/upstream"]

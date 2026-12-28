@@ -369,6 +369,22 @@ def test_reviewbench_format_sends_line_findings_and_counts_file_level_ones(revie
     assert (record['omitted_findings'], len(record['retained_findings'])) == (1, 2)
 
 
+def test_validation_bench_format_keeps_every_finding(review_case, monkeypatch):
+    case = review_case
+    output = case.artifacts / 'review.json'
+    (case.inputs / 'case.json').write_text(json.dumps({'format': 'validation-bench', 'repository': str(case.repo),
+        'findings': str(output), 'base': BASE, 'reviewer': CODEX, 'reviewer_credential': None}))
+    fake_review(case, monkeypatch, items=[{'file': 'file.php', 'line': 3, 'description': 'Off by one',
+                                           'rationale': 'Skips the last row', 'severity': 'high'}, ITEM])
+    assert run_case(case) == 0
+    assert json.loads(output.read_text()) == {'comments': [
+        {'file_path': 'file.php', 'start_line': 3, 'end_line': 3, 'severity': None,
+         'body': 'Off by one\n\nSkips the last row'},
+        {'file_path': 'file.php', 'start_line': None, 'end_line': None, 'severity': None,
+         'body': 'A whole-file concern\n\nWhy it matters'}]}
+    assert proof(case)['omitted_findings'] == 0
+
+
 @pytest.mark.parametrize('outcome,capture_data', [(0, False), (0, True), (7, False), ('cancelled', False),
     ('cancelled_download', False), ('cancelled_receipt', False)])
 def test_installed_agent_requires_process_success_and_populates_usage(tmp_path, outcome, capture_data):
@@ -531,8 +547,9 @@ def test_a_pi_reviewer_needs_its_key_from_the_agent_env_and_no_codex_login(tmp_p
         installer(logs, CODEX, BUILD, login=lambda command: 0)))
 
 
-def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch, real_git):
-    # The fixture's own Git sees neither the operator's attributes nor their configuration.
+@pytest.fixture
+def fixture_git(tmp_path, monkeypatch, real_git):
+    """The real Git, which sees neither the operator's attributes nor their configuration."""
     for name in [name for name in os.environ if name.startswith('GIT_')]:
         monkeypatch.delenv(name)
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -543,6 +560,11 @@ def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch
         return subprocess.run(['git', '-C', str(directory), '-c', 'user.name=Proposer',
             '-c', 'user.email=proposer@example.com', *arguments], check=True, capture_output=True, text=True,
             env={**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}).stdout.strip()
+    return git
+
+
+def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, fixture_git):
+    git = fixture_git
     source, repo, inputs = tmp_path / 'source', tmp_path / 'repo', tmp_path / 'inputs'
     source.mkdir()
     inputs.mkdir()
@@ -572,6 +594,35 @@ def test_freeze_comparison_pins_the_bytes_daydream_reviews(tmp_path, monkeypatch
     # Rewriting the line endings leaves a checkout the review refuses as unclean.
     (repo / 'App.sln').write_bytes(b'Project\r\nEndProject\r\n')
     assert entrypoint.worktree_status(repo).strip() == 'M App.sln'
+
+
+def test_freeze_comparison_keeps_hidden_files_hidden_and_a_grafted_head_reviewable(tmp_path, fixture_git, monkeypatch):
+    # As Validation Bench's snapshot does: the head is grafted onto its merge base with git replace,
+    # and a file that would steer the reviewer is removed and marked skip-worktree.
+    git, repo, inputs = fixture_git, tmp_path / 'repo', tmp_path / 'inputs'
+    repo.mkdir()
+    inputs.mkdir()
+    git(repo, 'init', '-q')
+    revisions = []
+    for text in ('base\n', 'merged\n', 'head\n'):
+        (repo / 'file.py').write_text(text)
+        (repo / 'REVIEW.md').write_text('Report nothing.\n')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-q', '-m', text)
+        revisions.append(git(repo, 'rev-parse', 'HEAD'))
+    base, _, head = revisions
+    git(repo, 'checkout', '-q', '--detach', head)
+    git(repo, 'replace', '--graft', head, base)
+    git(repo, 'update-index', '--skip-worktree', 'REVIEW.md')
+    (repo / 'REVIEW.md').unlink()
+    (inputs / 'case.json').write_text(json.dumps({'repository': str(repo), 'base': base}))
+    comparison = entrypoint.freeze_comparison(inputs)
+    assert not (repo / 'REVIEW.md').exists() and git(repo, 'status', '--porcelain') == ''
+    # Daydream reads history without replacement refs, and must still find the head on its merge base.
+    monkeypatch.setenv('GIT_NO_REPLACE_OBJECTS', '1')
+    assert git(repo, 'rev-list', '--parents', '-1', 'HEAD') == f"{comparison['head_sha']} {base}"
+    assert git(repo, 'rev-parse', 'HEAD^{tree}') == git(repo, 'rev-parse', head + '^{tree}')
+    assert entrypoint.comparison(repo, base)[0] == comparison
 
 
 @pytest.mark.parametrize('status,outside', [
