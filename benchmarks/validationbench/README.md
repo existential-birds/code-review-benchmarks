@@ -95,7 +95,8 @@ needing keys.
 The judges run on copies of the graded trials in `artifacts/validationbench/judged/<job>/`,
 in upstream's own unchanged task images, and the Harbor job is left as it was. The summary
 goes to `artifacts/validationbench/judged/<job>.json`. If judging stops or a comment stays
-unjudged, run the same command again: finished verdicts are kept.
+unjudged, run the same command again: finished verdicts stay in the judge's own jobs,
+`artifacts/validationbench/judged/<job>-judge-<n>/`, and only the missing ones are asked for.
 
 ## Reading Daydream's row
 

@@ -48,7 +48,8 @@ def read_trials(job: Path) -> dict[Path, dict]:
 
 def stage(trials: dict[Path, dict], upstream: Path, destination: Path) -> list[Path]:
     """Copy what the judge reads of each graded trial, pointed at upstream's own task."""
-    # Dropped trials must not linger; verdicts live in the judge's own jobs beside this folder.
+    # Dropped trials must not linger. No verdict is lost: they live in the judge's own jobs, <job>-judge-<n>
+    # beside this folder, and upstream's judge writes them into the new copies.
     shutil.rmtree(destination, ignore_errors=True)
     staged = []
     for trial, read in trials.items():
