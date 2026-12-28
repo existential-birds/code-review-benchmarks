@@ -435,6 +435,12 @@ def is_excluded_rel_path(rel_posix: str) -> bool:
     return False
 
 
+def _is_held_out(data: object) -> bool:
+    """Whether a trial, a summary or a summary's catalog says it comes from held-out cases."""
+    return isinstance(data, Mapping) and (
+        data.get('stage') == 'holdout' or data.get('split') in ('holdout', 'test'))
+
+
 def _validate_record_file_content(rel_posix: str, path: Path) -> None:
     """Refuse excluded or held-out content even if placed under an allowed path."""
     if path.is_symlink() or not path.is_file():
@@ -442,16 +448,16 @@ def _validate_record_file_content(rel_posix: str, path: Path) -> None:
     parts = PurePosixPath(rel_posix).parts
     if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':
         data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or data.get('split') == 'holdout':
+        if not isinstance(data, Mapping) or _is_held_out(data) or _is_held_out(data.get('catalog_identity')):
             raise RecordsError(f'Refusing holdout summary in run records: {rel_posix}')
     elif len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'trials.jsonl':
         for line in path.read_text(encoding='utf-8').splitlines():
             data = json.loads(line) if line.strip() else {}
-            if not isinstance(data, Mapping) or data.get('stage') == 'holdout':
+            if not isinstance(data, Mapping) or _is_held_out(data):
                 raise RecordsError(f'Refusing holdout trial record in run records: {rel_posix}')
     elif len(parts) == 5 and parts[0] == 'artifacts' and parts[2] == 'trials' and parts[4].endswith('.json'):
         data = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(data, Mapping) or data.get('stage') == 'holdout':
+        if not isinstance(data, Mapping) or _is_held_out(data):
             raise RecordsError(f'Refusing holdout trial record in run records: {rel_posix}')
     elif len(parts) == 3 and parts[0] == 'confirmations' and parts[2] == 'verdict.json':
         data = json.loads(path.read_text(encoding='utf-8'))

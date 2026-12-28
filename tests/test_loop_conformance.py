@@ -136,7 +136,7 @@ def _rewrites_the_ledger(fixtures: Fixtures) -> Fixtures:
     ('confirmation', 'Network sockets are blocked', _broken(ToyAdapter, _confirms_online)),
     ('judge_strength', 'constant_verdicts is true', _broken(ReviewAdapter, _judge_always_agrees)),
     ('record_cleanliness', 'transcripts', _broken(ToyAdapter, _keeps('transcripts/case.json', '{}'))),
-    ('record_cleanliness', 'Holdout trial found in artifacts/extra/trials.jsonl line 1', _broken(
+    ('record_cleanliness', 'holdout trial record in run records: artifacts/extra/trials.jsonl', _broken(
         ToyAdapter, _keeps('artifacts/extra/trials.jsonl', '{"stage": "holdout"}\n'))),
     ('replay', 'sha256', _broken(ToyAdapter, _rewrites_the_ledger)),
 ], ids=['scorer-order', 'pack-check-case', 'accepts-malformed', 'refuses-without-reason', 'edits-anything',
@@ -158,7 +158,7 @@ def test_a_record_folder_with_a_held_out_summary_is_refused(git: Any) -> None:
         return fixtures
 
     failed = _failed(conformance.run_conformance(AGENTS['toy'], adapter=_broken(ToyAdapter, keep)))
-    assert failed['record_cleanliness'] == 'Holdout summary split found in artifacts/baseline/summary.json'
+    assert 'holdout summary in run records: artifacts/baseline/summary.json' in failed['record_cleanliness']
 
 
 def test_a_scorer_that_goes_online_fails_wherever_it_is_used(git: Any) -> None:

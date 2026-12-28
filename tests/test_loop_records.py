@@ -329,6 +329,7 @@ def test_only_allowed_record_files_are_pushed(
     other = '2' * 40
     for rel, content in {
         'artifacts/iter-9-climb/summary.json': {'split': 'holdout'},
+        'artifacts/iter-8-climb/summary.json': {'catalog_identity': {'split': 'test'}},
         'artifacts/iter-9-climb/trials/round-1/case-1.json': {'stage': 'holdout'},
         f'confirmations/{other}/verdict.json': {'verdict': 'confirmed', 'grounded_f1': 0.5},
         f'confirmations/{other}/request.json': {'baseline': 'pinned', 'candidate': other, 'cases': ['case-t']},
