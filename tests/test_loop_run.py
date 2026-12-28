@@ -183,6 +183,18 @@ def test_a_winner_is_landed_when_auto_open_pr_is_on_and_stops_the_run_awaiting_m
     assert loop.landed == [('run-a', 2, False, loop.root)]
 
 
+def test_a_landing_the_land_step_recorded_is_not_recorded_again(loop, monkeypatch):
+    def recorded(run, n, dry_run, root, **_):
+        opened = dict(url='https://github.com/existential-birds/daydream/pull/1', branch='loop/x', commit='1' * 40)
+        ledger.append(root / 'loop-runs' / run, 'landing', dict(iteration=n, **opened))
+        return dict(opened, body='body.md', title='iter 1')
+    monkeypatch.setattr(landing, 'land', recorded)
+    assert loop.run('--run', 'run-a', iterations=['accepted'], confirms=['confirmed']) == 0
+    assert [entry['kind'] for entry in loop.entries()] == ['run-start', 'iteration', 'confirmation', 'landing', 'stop']
+    # The ledger refuses a second landing, which would stop the run as a failure.
+    assert ledger._body(loop.entries()[-1])['reason'] == 'winner-awaiting-merge'
+
+
 def test_with_auto_open_pr_off_a_winner_is_landed_as_a_dry_run(loop):
     assert loop.run('--run', 'run-a', '--set', 'auto_open_pr=false', iterations=['accepted'],
                     confirms=['confirmed']) == 0

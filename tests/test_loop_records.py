@@ -110,7 +110,10 @@ def test_every_ledger_entry_is_pushed_and_a_pull_gives_the_run_back(
             'snapshots/iter-2/manifest.json'}
     assert kept <= set(pulled) and {'noise.json', 'settings.toml'} <= set(pulled)
     assert any(name.startswith('snapshots/iter-2/artifacts/') for name in pulled)
-    assert {name: pulled[name] for name in set(local) & set(pulled)} == {name: local[name] for name in set(local) & set(pulled)}
+    # Everything the run kept, but the pull request's text, which is in the pull request.
+    assert set(local) - set(pulled) == {'land/2.md'}
+    assert {name: pulled[name] for name in set(local) & set(pulled)} == {
+        name: local[name] for name in set(local) & set(pulled)}
 
     # A file that is not the one its manifest lists is refused, and nothing is written.
     pushed_patch = local_records_hub / dataset / 'runs/sync-run-1/patches/1.patch'

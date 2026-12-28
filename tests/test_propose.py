@@ -283,6 +283,7 @@ def test_the_step_clones_fetches_cuts_a_worktree_and_commits_the_proposers_one_c
     # The proposer saw a copy of the baseline's files and the pack, and nothing of its scratch folder is left.
     call = calls[0]
     assert not Path(call['scratch']).exists()
+    assert (Path(result['logs']) / 'attempt-1.prompt.md').read_text(encoding='utf-8') == call['prompt']
     assert call['files'] == sorted(DAYDREAM)
     assert call['pack'] == ['cases', 'index.json', 'labels.jsonl', 'proposals.json'] and call['earlier'] == []
     told, harness = call['prompt'], settings.load().harness
@@ -504,6 +505,9 @@ def test_the_codex_container_gets_only_its_folders_and_login_and_no_privileges(t
     assert not any('secret-' in part for part in command)
     assert values(command, '--cap-drop') == ['ALL'] and values(command, '--security-opt') == ['no-new-privileges']
     assert values(command, '--user') == [f'{os.getuid()}:{os.getgid()}']
+    # Nobody is there to approve an edit, and the copy it works in is no Git repository.
+    assert command[command.index('image-codex') + 1:][:4] == [
+        'codex', 'exec', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check']
     # The slot's model and effort; a default passes none, so the CLI's own apply.
     assert values(command, '-m') == ['gpt-6.2-sol'] and values(command, '-c') == ['model_reasoning_effort=high']
     defaults = propose.container(dict(CODEX, model='default', effort='default'), scratch, 'x')
@@ -528,8 +532,10 @@ def test_agy_gets_its_own_login_folder_and_the_prompt_from_stdin(tmp_path, monke
     agy.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
     agy.chmod(0o755)
     ran = subprocess.run(command[command.index('image-agy') + 1:], input='Do "$this"', text=True, capture_output=True,
-                         check=True, env=dict(os.environ, PATH=f'{agy.parent}{os.pathsep}{os.environ["PATH"]}'))
-    assert ran.stdout.splitlines()[-len(flags) - 1:] == [*flags, '--prompt=Do "$this"']
+                         check=True, cwd=scratch, env=dict(os.environ, PATH=f'{agy.parent}{os.pathsep}{os.environ["PATH"]}'))
+    # Headless, it edits its working folder without asking, for longer than its own five minutes.
+    assert ran.stdout.splitlines() == ['--dangerously-skip-permissions', '--print-timeout', '24h', '--add-dir',
+                                       str(scratch.resolve()), *flags, '--prompt=Do "$this"']
 
 
 def test_claude_gets_its_own_login_folder(tmp_path, monkeypatch, scratch):
@@ -541,6 +547,8 @@ def test_claude_gets_its_own_login_folder(tmp_path, monkeypatch, scratch):
     command = propose.container(claude, scratch, 'x')
     assert values(command, '--volume')[3:] == [f'{tmp_path}:/claude:rw']
     assert 'CLAUDE_CONFIG_DIR=/claude' in values(command, '--env') and values(command, '--model') == ['claude-opus-5-5']
+    # Headless, editing without asking.
+    assert command[command.index('image-claude') + 1:][:3] == ['claude', '-p', '--dangerously-skip-permissions']
 
 
 def test_pi_gets_its_providers_key_by_name_and_never_by_value(monkeypatch, scratch):
@@ -551,8 +559,22 @@ def test_pi_gets_its_providers_key_by_name_and_never_by_value(monkeypatch, scrat
     command = propose.container(pi, scratch, 'x')
     assert 'OPENROUTER_API_KEY' in values(command, '--env') and not any('secret-value' in part for part in command)
     assert values(command, '--volume')[3:] == [f'{scratch}/login/pi:/pi:rw']
+    assert command[command.index('image-pi') + 1:][:2] == ['pi', '-p']
     assert (values(command, '--provider'), values(command, '--model'), values(command, '--thinking')) == (
         ['openrouter'], ['deepseek/deepseek-v4.1-flash-1017'], ['low'])
+
+
+def test_an_agy_download_that_differs_from_its_checksum_is_never_unpacked(tmp_path):
+    install = next(line for line in proposers.ADAPTERS['agy'].dockerfile.splitlines() if 'curl -fsSL' in line)
+    tools = tmp_path / 'bin'
+    tools.mkdir()
+    for name, script in {'dpkg': 'echo arm64', 'curl': f'echo tampered > {tmp_path}/agy.tar.gz',
+                         'tar': f'touch {tmp_path}/unpacked', 'mv': ':'}.items():
+        (tools / name).write_text(f'#!/bin/sh\n{script}\n')
+        (tools / name).chmod(0o755)
+    ran = subprocess.run(['sh', '-c', install.removeprefix('RUN ').replace('/tmp/agy.tar.gz', f'{tmp_path}/agy.tar.gz')],
+                         env=dict(os.environ, PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}'), capture_output=True)
+    assert ran.returncode and (tmp_path / 'agy.tar.gz').exists() and not (tmp_path / 'unpacked').exists()
 
 
 def test_the_proposers_images_use_the_reviewers_node_codex_and_pi():
@@ -560,6 +582,8 @@ def test_the_proposers_images_use_the_reviewers_node_codex_and_pi():
     assert f'FROM {daydream_build.NODE_IMAGE}\n' in codex
     assert f"@openai/codex@{daydream_build.BUILD['codex_cli']}\n" in codex
     assert f"@earendil-works/pi-coding-agent@{daydream_build.BUILD['pi_cli']}\n" in pi
+    # No reviewer pins Claude Code, but its version is still exact.
+    assert re.search(r'@anthropic-ai/claude-code@\d+\.\d+\.\d+\n', proposers.ADAPTERS['claude'].dockerfile)
 
 
 @pytest.mark.parametrize(
