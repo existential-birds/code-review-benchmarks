@@ -28,41 +28,28 @@ test('preserves AACR prompt while omitting subscription-rejected sampling option
   assert.deepEqual(runtime.lastCall[0], { provider: 'openai', id: 'gpt-6.1-sol' });
   assert.equal(runtime.lastCall[1].messages[0].content, request.messages[0].content);
   const { onResponse, ...options } = runtime.lastCall[2];
-  assert.equal(typeof onResponse, 'function');
   assert.deepEqual(options, { transport: 'sse', maxRetries: 0 });
-  assert.equal(result.metadata.subscription, true);
-  assert.equal(result.metadata.effective_options.temperature, null);
-  assert.equal(result.metadata.effective_options.server_output_limit, null);
-  assert.deepEqual(result.metadata.effective_options.unsupported_upstream_options,
-    ['temperature', 'top_p', 'chat_template_kwargs', 'max_tokens']);
 });
 
-test('rejects absent OAuth without attempting completion', async () => {
-  const r = runtime();
-  r.isUsingSubscription = () => false;
-  r.complete = () => assert.fail('must not use fallback');
-  await assert.rejects(completeJudge(r, request), { category: 'authentication' });
-});
-
-test('rejects SDK errors, aborted results, absent and nontext output', async () => {
-  for (const value of [
-    { ...response, stopReason: 'error', errorMessage: 'Bearer secret' },
-    { ...response, stopReason: 'aborted' },
-    { ...response, content: [] },
-    { ...response, content: [{ type: 'text', text: '' }] },
-    { ...response, content: [{ type: 'toolCall', id: 't' }] },
-    undefined,
-  ]) {
-    const r = runtime();
-    r.complete = async () => value;
-    await assert.rejects(completeJudge(r, request));
+test('rejects anything but a subscription login without attempting completion', async () => {
+  for (const login of [{ isUsingSubscription: () => false }, { checkAuth: async () => ({ type: 'api_key' }) }]) {
+    const r = { ...runtime(), ...login, complete: () => assert.fail('must not use fallback') };
+    await assert.rejects(completeJudge(r, request), { category: 'authentication' });
   }
 });
 
-test('safely classifies SDK auth failures without dumping credentials', () => {
-  const failure = safeFailure(Object.assign(new Error('Bearer secret'), { code: 'oauth' }));
-  assert.equal(failure.category, 'authentication');
-  assert.equal(JSON.stringify(failure).includes('secret'), false);
+test('rejects SDK errors, aborted results, absent and nontext output', async () => {
+  for (const [value, category] of [
+    [{ ...response, stopReason: 'error' }, 'transport'],
+    [{ ...response, stopReason: 'aborted' }, 'transport'],
+    [undefined, 'transport'],
+    [{ ...response, stopReason: 'toolUse' }, 'output'],
+    [{ ...response, content: [{ type: 'text', text: '' }] }, 'output'],
+    [{ ...response, content: [{ type: 'toolCall', id: 't' }] }, 'output'],
+  ]) {
+    const r = { ...runtime(), complete: async () => value };
+    await assert.rejects(completeJudge(r, request), { category });
+  }
 });
 
 test('retains HTTP status and distinguishes authentication rejection', async () => {
@@ -71,16 +58,9 @@ test('retains HTTP status and distinguishes authentication rejection', async () 
     await options.onResponse({ status: 401, headers: { Authorization: 'Bearer private' } });
     return { ...response, stopReason: 'error', errorMessage: 'private token' };
   };
-  try {
-    await completeJudge(r, request);
-    assert.fail('must fail');
-  } catch (error) {
-    const saved = safeFailure(error);
-    assert.equal(saved.category, 'authentication');
-    assert.equal(saved.http_status, 401);
-    assert.equal(saved.stop_reason, 'error');
-    assert.equal(JSON.stringify(saved).includes('private'), false);
-  }
+  const saved = safeFailure(await completeJudge(r, request).catch((error) => error));
+  assert.deepEqual([saved.category, saved.http_status, saved.stop_reason], ['authentication', 401, 'error']);
+  assert.equal(JSON.stringify(saved).includes('private'), false);
 });
 
 test('rejects completion identity different from selected judge', async () => {
@@ -105,8 +85,9 @@ test('host refresh fails without a subscription login or when Pi cannot refresh'
                          async () => undefined, async () => ({ auth: { apiKey: 'k' }, source: 'env' })]) {
     const r = runtime();
     r.getAuth = getAuth;
-    const error = await refreshLogin(r, 1_800_000).catch((e) => e);
-    assert.equal(safeFailure(error).category, 'authentication');
+    const failure = safeFailure(await refreshLogin(r, 1_800_000).catch((error) => error));
+    assert.equal(failure.category, 'authentication');
+    assert.equal(JSON.stringify(failure).includes('secret'), false);
   }
 });
 

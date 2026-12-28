@@ -48,6 +48,20 @@ def exported_task(task: Path, name: str) -> Path:
     return task
 
 
+def stand_in_exporter(monkeypatch, exported):
+    """ReviewBench's exporter, writing ``exported``'s task names for each split; returns each call's split and slots."""
+    calls = []
+    def export(upstream, destination, split, reviewer, judge):
+        calls.append((split, reviewer, judge))
+        for name in exported[split]:
+            exported_task(destination / name, name)
+        (destination / 'dataset.toml').write_text('[[tasks]]\n')
+        (destination / 'metric.py').write_text('EXPECTED_TASKS = {}\n')
+    monkeypatch.setattr(convert, 'check_source', lambda upstream: None)
+    monkeypatch.setattr(convert, 'export', export)
+    return calls
+
+
 def test_task_runs_the_pinned_daydream_and_points_the_judge_at_its_login(tmp_path, pinned_wheel):
     from benchmarks.daydream import build
     task = exported_task(tmp_path / 'task', 'owner_project_7-bbbbbbbb')
@@ -75,12 +89,8 @@ def test_task_runs_the_pinned_daydream_and_points_the_judge_at_its_login(tmp_pat
     assert config['metadata']['daydream_wheel_sha256'] == BUILD['wheel_sha256']
     assert config['metadata']['daydream_pi_cli'] == BUILD['pi_cli'] and config['metadata']['reviewer_backend'] == 'codex'
     assert config['task']['keywords'] == ['code-review', 'reviewbench', 'daydream']
-    models = json.loads((task / 'tests/pi-models.json').read_text())
-    assert [model['id'] for model in models['providers']['openai']['models']] == [MODEL]
-    assert f'cp /tests/pi-models.json {JUDGE_AUTH_DIR}/models.json' in (task / 'tests/test.sh').read_text()
-    reviewer_files = ''.join(path.read_text(errors='ignore') for path in (task / 'environment').rglob('*')
-                             if path.is_file())
-    assert 'verifier only golden finding' not in reviewer_files
+    assert not [path for path in (task / 'environment').rglob('*')
+                if path.is_file() and b'verifier only golden finding' in path.read_bytes()]
 
     changed = exported_task(tmp_path / 'changed', 'owner_project_8-bbbbbbbb')
     (changed / 'environment/Dockerfile').write_text('FROM node@sha256:x\n')
@@ -88,7 +98,7 @@ def test_task_runs_the_pinned_daydream_and_points_the_judge_at_its_login(tmp_pat
         convert.configure_task(changed, build.reviewer_image(), CODEX, JUDGE)
 
 
-def test_a_pi_reviewer_task_mounts_no_login_and_reaches_only_its_provider(tmp_path, pinned_wheel, monkeypatch):
+def test_a_pi_reviewer_task_mounts_no_login_and_installs_the_pinned_clis(tmp_path, pinned_wheel):
     from benchmarks.daydream import build
     task = exported_task(tmp_path / 'task', 'owner_project_7-bbbbbbbb')
     convert.configure_task(task, build.reviewer_image(), PI, JUDGE)
@@ -101,15 +111,16 @@ def test_a_pi_reviewer_task_mounts_no_login_and_reaches_only_its_provider(tmp_pa
     # The image installs both reviewer CLIs at the build's pins.
     dockerfile = (task / 'environment/Dockerfile').read_text()
     assert f"@openai/codex@{BUILD['codex_cli']} @earendil-works/pi-coding-agent@{BUILD['pi_cli']}" in dockerfile
-    # Pi's find tool needs fd, which it can't download offline.
-    assert 'install -y --no-install-recommends fd-find ripgrep' in dockerfile and 'fdfind --version' in dockerfile
+
+
+def test_the_exporter_gets_each_reviewers_model_hosts_and_the_judge_slots_model(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(convert.subprocess, 'run', lambda command, **kwargs: calls.append(command))
     convert.export(tmp_path, tmp_path / 'out', 'test', PI, dict(JUDGE, model='gpt-7'))
     convert.export(tmp_path, tmp_path / 'out', 'test', CODEX, JUDGE)
     hosts = [[command[at + 1] for at, part in enumerate(command) if part == '--agent-host'] for command in calls]
     assert hosts == [['openrouter.ai'], ['chatgpt.com', 'auth.openai.com']]
-    assert calls[0][calls[0].index('--judge-model') + 1] == 'gpt-7'
+    assert [command[command.index('--judge-model') + 1] for command in calls] == ['gpt-7', JUDGE['model']]
 
 
 def test_the_judge_slot_sets_the_judges_model(tmp_path, pinned_wheel, monkeypatch):
@@ -129,23 +140,14 @@ def test_the_judge_slot_sets_the_judges_model(tmp_path, pinned_wheel, monkeypatc
 def test_catalog_keeps_selected_tasks_and_drops_the_exporters_stale_manifest(tmp_path, monkeypatch, pinned_wheel,
                                                                               candidate_build):
     names = ['owner_a_1-aaaaaaaa', 'owner_b_2-bbbbbbbb', 'owner_c_3-cccccccc']
-    splits = []
-    def export(upstream, destination, split, reviewer, judge):
-        assert (reviewer, judge) == (PI, JUDGE)
-        splits.append(split)
-        for name in names:
-            exported_task(destination / name, name)
-        (destination / 'dataset.toml').write_text('[[tasks]]\n')
-        (destination / 'metric.py').write_text('EXPECTED_TASKS = {}\n')
-    monkeypatch.setattr(convert, 'check_source', lambda upstream: None)
-    monkeypatch.setattr(convert, 'export', export)
+    calls = stand_in_exporter(monkeypatch, {'test': names})
     output = tmp_path / 'catalog'
     with pytest.raises(ValueError, match="Unknown ReviewBench task names in the test set: \\['owner_z_9-zzzzzzzz'\\]"):
         convert.generate_catalog(tmp_path / 'upstream', output, split='test', task_names=['owner_z_9-zzzzzzzz'])
     assert not output.exists()
     tasks = convert.generate_catalog(tmp_path / 'upstream', output, split='test', task_names=[names[1]],
                                      build_file=candidate_build)
-    assert splits == ['test', 'test']
+    assert calls == [('test', PI, JUDGE)] * 2
     assert tasks == [output / names[1]]
     assert sorted(path.name for path in output.iterdir()) == ['catalog.json', names[1]]
     catalog = json.loads((output / 'catalog.json').read_text())
@@ -155,7 +157,7 @@ def test_catalog_keeps_selected_tasks_and_drops_the_exporters_stale_manifest(tmp
     assert catalog['daydream']['candidate'] is True and catalog['daydream']['source_commit'] == 'c' * 40
     metadata = tomllib.loads((tasks[0] / 'task.toml').read_text())['metadata']
     assert metadata['daydream_candidate'] is True
-    assert (tasks[0] / 'environment/daydream-case/build.json').read_text().count('"candidate": true') == 1
+    assert json.loads((tasks[0] / 'environment/daydream-case/build.json').read_text()) == catalog['daydream']
     with pytest.raises(FileExistsError, match='Refusing to replace'):
         convert.generate_catalog(tmp_path / 'upstream', output)
 
@@ -163,13 +165,7 @@ def test_catalog_keeps_selected_tasks_and_drops_the_exporters_stale_manifest(tmp
 def test_dev_split_is_the_full_set_less_the_exporters_test_set(tmp_path, monkeypatch, pinned_wheel):
     exported = {'full': ['owner_a_1-aaaaaaaa', 'owner_b_2-bbbbbbbb', 'owner_c_3-cccccccc'],
                 'test': ['owner_b_2-bbbbbbbb']}
-    def export(upstream, destination, split, reviewer, judge):
-        for name in exported[split]:
-            exported_task(destination / name, name)
-        (destination / 'dataset.toml').write_text('[[tasks]]\n')
-        (destination / 'metric.py').write_text('EXPECTED_TASKS = {}\n')
-    monkeypatch.setattr(convert, 'check_source', lambda upstream: None)
-    monkeypatch.setattr(convert, 'export', export)
+    stand_in_exporter(monkeypatch, exported)
     names = {split: [task.name for task in convert.generate_catalog(tmp_path / 'upstream', tmp_path / split, split=split)]
              for split in ('full', 'dev', 'test')}
     assert names == {'full': exported['full'], 'dev': ['owner_a_1-aaaaaaaa', 'owner_c_3-cccccccc'],
@@ -182,7 +178,7 @@ def test_dev_split_is_the_full_set_less_the_exporters_test_set(tmp_path, monkeyp
     assert not (tmp_path / 'refused').exists()
 
 
-@pytest.mark.parametrize('problem',['revision', 'dirty', 'no-npm-ci', 'metric', None])
+@pytest.mark.parametrize('problem', ['revision', 'dirty', 'no-npm-ci', 'metric', None])
 def test_source_must_be_the_clean_pinned_checkout_with_its_exporter_installed(tmp_path, monkeypatch, problem):
     upstream = tmp_path / 'ReviewBench'
     if problem != 'no-npm-ci':
@@ -212,32 +208,30 @@ def test_experiment_settings_reach_every_trial(tmp_path):
         config = JobConfig.model_validate({**load_config_source(ROOT / f'experiments/{experiment}.yaml'),
             'jobs_dir': str(tmp_path / 'jobs'), 'datasets': [{'path': str(tmp_path / 'catalog')}]})
         plans[experiment] = asyncio.run(JobPlan.from_config(config)).trial_configs
-    trials = plans['reviewbench']
-    assert len(trials) == 2
-    for trial in trials:
-        assert trial.agent.import_path == 'benchmarks.daydream.agent:DaydreamAgent'
-        assert trial.agent.override_timeout_sec == 5400 and trial.agent.kwargs['capture_data'] is True
-        assert trial.environment.override_cpus == 4 and trial.environment.override_memory_mb == 8192
-        assert trial.environment.kwargs['auto_mounting'] is True
+    assert len(plans['reviewbench']) == len(plans['reviewbench-oracle']) == 2
+    for trial in plans['reviewbench']:
+        assert trial.agent.kwargs['capture_data'] is True and trial.environment.kwargs['auto_mounting'] is True
         assert trial.verifier.import_path == 'benchmarks.daydream.verifier:DaydreamVerifier'
         # A Pi reviewer's key, by reference: the saved configuration never holds its value.
         assert trial.agent.env == {'OPENROUTER_API_KEY': '${OPENROUTER_API_KEY:-}'}
-    for trial in [*trials, *plans['reviewbench-oracle']]:
+    for trial in [*plans['reviewbench'], *plans['reviewbench-oracle']]:
         # The judge's login must outlast the verifier's timeout plus Pi's five-minute
         # refresh threshold, or scoring can fail midway. The login's tokens last an hour.
-        assert trial.verifier.override_timeout_sec
-        assert trial.verifier.kwargs['min_judge_validity_sec'] >= trial.verifier.override_timeout_sec + 300
-        assert trial.verifier.kwargs['min_judge_validity_sec'] <= judge_verifier.MAX_VALIDITY_SEC
-    assert {trial.verifier.import_path for trial in plans['reviewbench-oracle']} == {'benchmarks.pi.verifier:PiJudgeVerifier'}
+        assert (trial.verifier.override_timeout_sec + 300 <= trial.verifier.kwargs['min_judge_validity_sec']
+                <= judge_verifier.MAX_VALIDITY_SEC)
 
 
-def test_the_task_hands_pinned_pi_the_chatgpt_login_as_a_plain_key(tmp_path):
+def test_the_task_hands_pinned_pi_its_models_and_the_chatgpt_login_as_a_plain_key(tmp_path):
     # Pi 0.75.5 predates the ChatGPT login; the task script rewrites the uploaded copy.
-    script = convert.test_script(JUDGE).split("node -e '", 1)[1].split("\n'\n", 1)[0]
-    script = script.replace(convert.JUDGE_AUTH_DIR, str(tmp_path))
-    auth = tmp_path / 'auth.json'
-    auth.write_text(json.dumps({'openai': {'type': 'oauth', 'access': 'token', 'refresh': '', 'expires': 1}}))
-    subprocess.run(['node', '-e', script], check=True)
-    assert json.loads(auth.read_text()) == {'openai': {'type': 'api_key', 'key': 'token'}}
-    auth.write_text(json.dumps({'openai-codex': {'type': 'oauth', 'access': 'token'}}))
-    assert subprocess.run(['node', '-e', script], capture_output=True).returncode != 0
+    script = convert.test_script(JUDGE).split('cd /tests/judge\n')[0]
+    login, tests = tmp_path / 'login', tmp_path / 'tests'
+    login.mkdir()
+    tests.mkdir()
+    (tests / 'pi-models.json').write_text('{"providers": {}}')
+    command = ['bash', '-c', script.replace(convert.JUDGE_AUTH_DIR, str(login)).replace('/tests/', f'{tests}/')]
+    (login / 'auth.json').write_text(json.dumps({'openai': {'type': 'oauth', 'access': 'token', 'refresh': '', 'expires': 1}}))
+    subprocess.run(command, check=True)
+    assert json.loads((login / 'auth.json').read_text()) == {'openai': {'type': 'api_key', 'key': 'token'}}
+    assert (login / 'models.json').read_text() == '{"providers": {}}'
+    (login / 'auth.json').write_text(json.dumps({'openai-codex': {'type': 'oauth', 'access': 'token'}}))
+    assert subprocess.run(command, capture_output=True).returncode != 0

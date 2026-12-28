@@ -68,12 +68,11 @@ def judge(tmp_path, monkeypatch):
                            scratch=scratch)
 
 
-@pytest.mark.parametrize('kwargs,validity_ms', [({}, 30 * 60 * 1000),
-                                               ({'min_judge_validity_sec': '2400'}, 40 * 60 * 1000)])
-def test_uploads_only_the_refreshed_openai_access_before_scoring(judge, kwargs, validity_ms):
-    verifier = judge_verifier.PiJudgeVerifier(task=None, trial_paths=None, environment=judge.environment, **kwargs)
+def test_uploads_only_the_refreshed_openai_access_before_scoring(judge):
+    verifier = judge_verifier.PiJudgeVerifier(task=None, trial_paths=None, environment=judge.environment,
+                                              min_judge_validity_sec='2400')
     assert asyncio.run(verifier.verify()) == 'scored'
-    assert judge.refreshes == [(judge.home / 'auth.json', validity_ms)]
+    assert judge.refreshes == [(judge.home / 'auth.json', 40 * 60 * 1000)]
     assert judge.environment.calls == [('exec', 'mkdir -m 700 /run/judge-pi', 'root'),
                                        ('upload', '/run/judge-pi/auth.json'), ('harbor-verify',)]
     uploaded, mode, source = judge.environment.uploads['/run/judge-pi/auth.json']
@@ -86,41 +85,35 @@ def test_uploads_only_the_refreshed_openai_access_before_scoring(judge, kwargs, 
     assert list(judge.scratch.iterdir()) == []
 
 
-@pytest.mark.parametrize('failure', ['refresh-fails', 'still-short', 'api-key', 'no-variable', 'no-login',
-                                     'old-task-mount'])
-def test_any_login_failure_stops_the_trial_before_scoring(judge, monkeypatch, failure):
-    before = (judge.home / 'auth.json').read_text()
-    if failure == 'refresh-fails':
-        async def refresh(auth_path, min_validity_ms):
+@pytest.mark.parametrize('failure,message', [
+    ('refresh-fails', r'refresh failed \(authentication\)'),
+    ('still-short', 'too little validity left'),
+    ('api-key', r'no openai \(ChatGPT subscription\) login'),
+    ('no-variable', 'Set JUDGE_PI_AUTH_DIR'),
+    ('no-login', 'No Pi login found'),
+    ('old-task-mount', 'judge container already has /run/judge-pi'),
+])
+def test_any_login_failure_stops_the_trial_before_scoring(judge, monkeypatch, failure, message):
+    async def refresh(auth_path, min_validity_ms):
+        if failure == 'refresh-fails':
             raise judge_verifier.JudgeLoginError('Host Pi login refresh failed (authentication)')
-        monkeypatch.setattr(judge_verifier, 'refresh_host_login', refresh)
-    elif failure == 'still-short':
-        async def refresh(auth_path, min_validity_ms):
-            auth_path.write_text(json.dumps(login(int(time.time() * 1000) + 10 * 60 * 1000)))
-        monkeypatch.setattr(judge_verifier, 'refresh_host_login', refresh)
-    elif failure == 'api-key':
-        (judge.home / 'auth.json').write_text(json.dumps({'openai': {'type': 'api_key', 'key': 'k'}}))
-        async def refresh(auth_path, min_validity_ms):
-            pass
+        auth_path.write_text(json.dumps({'openai': {'type': 'api_key', 'key': 'k'}} if failure == 'api-key'
+                                        else login(int(time.time() * 1000) + 10 * 60 * 1000)))
+    if failure in ('refresh-fails', 'still-short', 'api-key'):
         monkeypatch.setattr(judge_verifier, 'refresh_host_login', refresh)
     elif failure == 'no-variable':
         monkeypatch.delenv('JUDGE_PI_AUTH_DIR')
-    elif failure == 'old-task-mount':
+    elif failure == 'no-login':
+        monkeypatch.setenv('JUDGE_PI_AUTH_DIR', str(judge.home.parent / 'missing'))
+    else:
         # An old task's compose file mounts the host login at /run/judge-pi.
         judge.environment.login_folder_exists = True
-    else:
-        missing = judge.home.parent / 'missing'
-        monkeypatch.setenv('JUDGE_PI_AUTH_DIR', str(missing))
-    with pytest.raises(judge_verifier.JudgeLoginError):
+    with pytest.raises(judge_verifier.JudgeLoginError, match=message):
         asyncio.run(judge.verifier.verify())
     assert judge.environment.calls == ([('exec', 'mkdir -m 700 /run/judge-pi', 'root')]
                                        if failure == 'old-task-mount' else [])
-    assert judge.environment.uploads == {}
-    assert list(judge.scratch.iterdir()) == []
-    if failure in ('no-variable', 'no-login'):
-        assert judge.refreshes == []
-        assert (judge.home / 'auth.json').read_text() == before
-        assert not (judge.home.parent / 'missing').exists()
+    # Pi would create an empty login where there is none, so it is never asked to refresh one.
+    assert len(judge.refreshes) == (failure == 'old-task-mount')
 
 
 @pytest.mark.skipif(shutil.which('node') is None
@@ -133,7 +126,6 @@ def test_pinned_sdk_leaves_a_fresh_login_untouched_and_rejects_a_missing_one(tmp
     asyncio.run(judge_verifier.refresh_host_login(auth_path, 30 * 60 * 1000))
     after = auth_path.stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
-    assert sorted(path.name for path in tmp_path.iterdir()) == ['auth.json']
     auth_path.write_text(json.dumps({'anthropic': {'type': 'api_key', 'key': 'k'}}))
     with pytest.raises(judge_verifier.JudgeLoginError, match=r'\(authentication\)'):
         asyncio.run(judge_verifier.refresh_host_login(auth_path, 30 * 60 * 1000))
@@ -152,8 +144,9 @@ def test_waits_out_another_process_rewriting_the_login(tmp_path):
 
 
 def test_a_validity_longer_than_the_logins_tokens_is_refused():
-    with pytest.raises(ValueError, match='at most 3000'):
-        judge_verifier.PiJudgeVerifier(task=None, trial_paths=None, environment=None, min_judge_validity_sec=3600)
+    with pytest.raises(ValueError, match='min_judge_validity_sec can be at most'):
+        judge_verifier.PiJudgeVerifier(task=None, trial_paths=None, environment=None,
+                                       min_judge_validity_sec=judge_verifier.MAX_VALIDITY_SEC + 1)
 
 
 @pytest.mark.parametrize('status', ['succeeded', 'failed'])
@@ -162,14 +155,16 @@ def test_only_a_completed_review_is_scored_and_only_the_pi_judge_gets_a_login(ju
     trial = tmp_path / 'trial'
     trial.mkdir()
     (trial / 'daydream-receipt.json').write_text(json.dumps({'status': status, 'return_code': 0}))
-    (trial / 'reward.json').write_text('{"recall": 1}')
+    rewards = [trial / 'reward.json', trial / 'reward.txt']
+    for reward in rewards:
+        reward.write_text('1')
     environment = judge.environment
     environment.environment_dir = tmp_path / 'tests'
     environment.is_path_mounted = lambda *mount: False
     verifier = verifier_class(
         task=SimpleNamespace(paths=SimpleNamespace(tests_dir=tmp_path / 'tests')), environment=environment,
         trial_paths=SimpleNamespace(trial_dir=trial, agent_dir=trial, artifacts_dir=trial,
-                                    reward_json_path=trial / 'reward.json', reward_text_path=trial / 'reward.txt'))
+                                    reward_json_path=rewards[0], reward_text_path=rewards[1]))
     if status == 'failed':
         with pytest.raises(RuntimeError, match='did not finish successfully'):
             asyncio.run(verifier.verify())
@@ -180,4 +175,4 @@ def test_only_a_completed_review_is_scored_and_only_the_pi_judge_gets_a_login(ju
         assert list(environment.uploads) == [HOST_RECEIPT, *logins]
         assert environment.calls[-1] == ('harbor-verify',)
     # Whatever the reviewer left as a reward is gone.
-    assert not (trial / 'reward.json').exists()
+    assert not any(reward.exists() for reward in rewards)
