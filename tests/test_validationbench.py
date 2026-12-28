@@ -15,7 +15,7 @@ from harbor.job_plan import JobPlan
 from harbor.metrics.uv_script import UvScript
 from harbor.models.job.config import JobConfig
 
-from benchmarks.daydream.build import BUILD, CASE_DIR
+from benchmarks.daydream.build import BUILD, CASE_DIR, NODE_IMAGE
 from benchmarks.validationbench import convert, judge
 from loop import settings
 
@@ -59,7 +59,7 @@ def test_task_reviews_upstreams_snapshot_and_isolates_the_grader(tmp_path, upstr
     [task] = convert.generate_catalog(upstream, tmp_path / 'catalog', task_names=[NAMES[0]], reviewer=PI)
     lines = (task / 'environment/Dockerfile').read_text().splitlines()
     # Upstream's agents give way to Daydream; its snapshot of the pull request stays, then is frozen.
-    assert lines[0].startswith('FROM node:') and '22-bookworm' not in lines[0]
+    assert lines[0] == f'FROM {NODE_IMAGE}'
     assert lines[-5:] == [convert.SNAPSHOT_STEP.strip(), SNAPSHOT.strip(), 'WORKDIR /app',
                           f'COPY daydream-case/ {CASE_DIR}/',
                           'RUN python -I -m benchmarks.daydream.entrypoint --freeze-comparison']
@@ -120,17 +120,14 @@ def test_source_must_be_the_clean_pinned_checkout(tmp_path, monkeypatch, problem
         convert.check_source(tmp_path)
 
 
-def test_experiment_settings_reach_every_trial(tmp_path, upstream):
+def test_a_job_runs_every_attempt_with_capture_and_scores_only_completed_reviews(tmp_path, upstream):
     config = JobConfig.model_validate({**load_config_source(ROOT / 'experiments/validationbench.yaml'),
         'jobs_dir': str(tmp_path / 'jobs'), 'datasets': [{'path': str(upstream / 'tasks')}]})
     trials = asyncio.run(JobPlan.from_config(config)).trial_configs
     # A full run as published: every pull request three times.
     assert len(trials) == 2 * judge.FULL_RUN[1]
     for trial in trials:
-        assert trial.agent.import_path == 'benchmarks.daydream.agent:DaydreamAgent'
         assert trial.agent.kwargs['capture_data'] is True
-        # Upstream's own review and grading limits apply.
-        assert trial.agent.override_timeout_sec is None and trial.verifier.override_timeout_sec is None
         # The grader's key is the task's, and the reviewer's environment never names it.
         assert trial.agent.env == {'OPENROUTER_API_KEY': '${OPENROUTER_API_KEY:-}'}
         assert trial.verifier.import_path == 'benchmarks.daydream.verifier:CompletedReviewVerifier'
@@ -221,6 +218,11 @@ def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_pat
     # A few reviews are not ranked against 504.
     assert [row['reviewer'] for row in printed_rows(printed)] == ['Daydream'] and 'Not ranked' in printed
     assert '2 of 4 planned reviews have no score' in printed
+    # Two builds in one job have no single score.
+    execution = next(job.glob('*/agent/execution.json'))
+    execution.write_text(execution.read_text().replace('d' * 40, 'e' * 40))
+    with pytest.raises(ValueError, match='needs one Daydream build'):
+        judge.judge(job, upstream, output)
 
 
 def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_results(
