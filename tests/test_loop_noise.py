@@ -101,6 +101,9 @@ def test_a_spread_too_wide_for_the_target_says_so():
     derived = review_noise.derive(summary(noisy), oracle, loaded)['derived']
     assert derived['climb_set_size'] is None and derived['rounds'] == 4
     assert derived['smallest_detectable_gain'] == derived['accept_threshold']['4']
+    # Every match is right, so each round's F1 follows from its recall alone.
+    f1 = [2 * recall / (1 + recall) for recall in (0.2, 0.8, 0.3, 0.9, 0.5)]
+    assert derived['sigma'] == pytest.approx(noise.spread(f1)['sd_upper'])
 
 
 def test_a_guard_count_that_held_still_takes_poissons_spread():

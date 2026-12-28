@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from benchmarks.aacr.transport import PI_SDK_PINS, JudgeTransportError, PiJudgeClient
 
@@ -117,6 +117,24 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
         saved = self.saved_call()
         self.assertEqual(saved["failure"]["category"], "subprocess")
         self.assertNotIn("private token", json.dumps(saved))
+
+    async def test_an_answer_slower_than_ten_minutes_is_kept(self):
+        # Only Harbor's verifier timeout, which may be longer, limits a call. The event loop's
+        # clock jumps ahead, so a deadline of the client's own would fire.
+        loop = asyncio.get_running_loop()
+        now, ahead = loop.time, 0
+
+        async def slow(_request):
+            nonlocal ahead
+            ahead = 1800
+            await asyncio.sleep(0.01)
+            return json.dumps(self.success()).encode(), b""
+
+        with self.helper(self.success()), patch.object(loop, "time", lambda: now() + ahead):
+            self.process.communicate = slow
+            self.process.kill, self.process.wait = Mock(), AsyncMock()
+            response = await self.call()
+        self.assertEqual(response.choices[0].message.content, "Full rationale\n[1]")
 
     async def test_a_verifier_timeout_stops_the_helper_and_records_the_failure(self):
         # Harbor cancels the call when the verifier's time runs out.

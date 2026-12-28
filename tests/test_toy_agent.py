@@ -191,6 +191,15 @@ def test_a_run_refuses_a_broken_graph_rejects_a_worse_prompt_and_confirms_a_bett
     for name, record in leaking.items():
         assert not Draft202012Validator(contract.load_schema(name)).is_valid(record), name
 
+    # A proposal names all four parts of its diagnosis, and a trial may be left incomplete.
+    proposal = Draft202012Validator(contract.load_schema('proposal'))
+    diagnosis = better['proposal']['diagnosis']
+    for part in diagnosis:
+        kept = {name: text for name, text in diagnosis.items() if name != part}
+        assert not proposal.is_valid({**better['proposal'], 'diagnosis': kept}), part
+    unfinished = json.loads(json.dumps(asdict(replace(trial, status='incomplete', scored=False))))
+    Draft202012Validator(contract.load_schema('trial_record')).validate(unfinished)
+
 
 def test_the_held_out_cases_are_apart_from_the_dev_cases_and_only_confirmation_reads_them(tmp_path: Path) -> None:
     dev = json.loads((ROOT / 'adapters/toy/cases.json').read_text(encoding='utf-8'))

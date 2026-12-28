@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { completeJudge, safeFailure } from '../benchmarks/pi/pi_judge.mjs';
+import { SDK_VERSION, completeJudge, safeFailure } from '../benchmarks/pi/pi_judge.mjs';
 import { refreshLogin } from '../benchmarks/pi/pi_refresh.mjs';
 
 const request = {
@@ -29,6 +29,17 @@ test('preserves AACR prompt while omitting subscription-rejected sampling option
   assert.equal(runtime.lastCall[1].messages[0].content, request.messages[0].content);
   const { onResponse, ...options } = runtime.lastCall[2];
   assert.deepEqual(options, { transport: 'sse', maxRetries: 0 });
+  // The Python transport refuses an answer without exactly these.
+  const { provider, model, subscription, sdk_version, pi_ai_version, stop_reason } = result.metadata;
+  assert.deepEqual({ provider, model, subscription, sdk_version, pi_ai_version, stop_reason }, {
+    provider: 'openai', model: 'gpt-6.1-sol', subscription: true,
+    sdk_version: SDK_VERSION, pi_ai_version: SDK_VERSION, stop_reason: 'stop',
+  });
+  // The evidence says which of AACR's options the judge never got.
+  const sent = Object.keys({ ...request, ...request.extra_body }).filter(
+    (name) => !['messages', 'extra_body'].includes(name));
+  assert.deepEqual(result.metadata.effective_options.unsupported_upstream_options.toSorted(), sent.toSorted());
+  assert.equal(result.metadata.effective_options.temperature, null);
 });
 
 test('rejects anything but a subscription login without attempting completion', async () => {

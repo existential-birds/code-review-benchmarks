@@ -17,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 import uuid
+import venv
 
 import pytest
 
@@ -648,6 +649,22 @@ def test_verify_build_rejects_invalid_wheel_filenames(tmp_path, bad_name):
     build_path.write_text(json.dumps({'wheel_name': bad_name}))
     with pytest.raises(ValueError, match='Invalid wheel filename'):
         entrypoint.verify_build(build_path, opt=tmp_path)
+
+
+def test_the_agent_reports_a_candidates_version_whatever_its_package_is_called(tmp_path):
+    from benchmarks.daydream.agent import DaydreamAgent
+    # Daydream was packaged as daydream through 0.53.0, and as daydream-review since.
+    environment = venv.EnvBuilder(symlinks=True, with_pip=False)
+    environment.create(tmp_path / 'env')
+    python = tmp_path / 'env/bin/python'
+    site = Path(subprocess.check_output(
+        [python, '-I', '-c', 'import sysconfig; print(sysconfig.get_path("purelib"))'], text=True).strip())
+    (site / 'daydream.py').write_text("__version__ = '0.52.0'\n")
+    (site / 'daydream-0.52.0.dist-info').mkdir()
+    (site / 'daydream-0.52.0.dist-info/METADATA').write_text('Metadata-Version: 2.1\nName: daydream\nVersion: 0.52.0\n')
+    result = subprocess.run(DaydreamAgent(logs_dir=tmp_path).get_version_command(), shell=True, check=True,
+                            capture_output=True, text=True, env={'PATH': str(python.parent)})
+    assert result.stdout.strip() == '0.52.0'
 
 
 def test_the_agent_reports_the_installed_daydreams_version(tmp_path):

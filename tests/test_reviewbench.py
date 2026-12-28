@@ -214,6 +214,11 @@ def test_experiment_settings_reach_every_trial(tmp_path):
         assert trial.verifier.import_path == 'benchmarks.daydream.verifier:DaydreamVerifier'
         # A Pi reviewer's key, by reference: the saved configuration never holds its value.
         assert trial.agent.env == {'OPENROUTER_API_KEY': '${OPENROUTER_API_KEY:-}'}
+        # The tasks' own 15 minutes would cut a review short.
+        assert trial.agent.override_timeout_sec >= 3600
+    # The oracle runs no Daydream, so Daydream's verifier would refuse its trials.
+    assert {trial.verifier.import_path for trial in plans['reviewbench-oracle']} == {
+        'benchmarks.pi.verifier:PiJudgeVerifier'}
     for trial in [*plans['reviewbench'], *plans['reviewbench-oracle']]:
         # The judge's login must outlast the verifier's timeout plus Pi's five-minute
         # refresh threshold, or scoring can fail midway. The login's tokens last an hour.
