@@ -3,12 +3,17 @@
   "$id": "https://existentialbirds.com/schemas/loop.ledger-entry.v2.json",
   "title": "LedgerEntryV2",
   "description": "One append-only hash-chained entry in ledger.jsonl under schema loop.ledger-entry.v2.",
+  "$defs": {
+    "text": { "type": "string", "pattern": "\\S" },
+    "text_or_null": { "type": ["string", "null"], "pattern": "\\S" },
+    "hash_or_null": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" }
+  },
   "type": "object",
   "required": ["schema_version", "agent", "run", "time", "prev_sha256", "kind", "payload"],
   "additionalProperties": false,
   "properties": {
     "schema_version": { "const": "loop.ledger-entry.v2" },
-    "agent": { "type": "string", "minLength": 1 },
+    "agent": { "$ref": "#/$defs/text" },
     "run": { "type": "string", "minLength": 1 },
     "time": { "type": "string", "format": "date-time" },
     "prev_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
@@ -41,12 +46,8 @@
             { "anyOf": [{ "required": ["slots"] }, { "required": ["comparable_slots"] }] },
             {
               "anyOf": [
-                { "required": ["baseline"], "properties": { "baseline": {
-                  "type": ["object", "string"],
-                  "$comment": "An object names the baseline in at least one non-empty field.",
-                  "not": { "type": "object", "additionalProperties": { "not": { "type": "string", "pattern": "\\S" } } }
-                } } },
-                { "required": ["baseline_commit"], "properties": { "baseline_commit": { "type": "string" } } }
+                { "required": ["baseline"], "properties": { "baseline": { "not": { "type": "null" } } } },
+                { "required": ["baseline_commit"], "properties": { "baseline_commit": { "not": { "type": "null" } } } }
               ]
             }
           ],
@@ -54,15 +55,21 @@
             "settings": { "type": "object" },
             "slots": { "type": ["object", "array"] },
             "comparable_slots": { "type": "object" },
-            "baseline": { "type": ["object", "string", "null"], "minLength": 1 },
-            "suite_commit": { "type": "string", "minLength": 1 },
-            "baseline_commit": { "type": ["string", "null"], "minLength": 1 },
-            "baseline_snapshot_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
-            "baseline_summary_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
-            "noise_record_sha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+            "baseline": {
+              "$comment": "An object names the baseline in at least one non-empty field.",
+              "anyOf": [
+                { "$ref": "#/$defs/text_or_null" },
+                { "type": "object", "not": { "additionalProperties": { "not": { "$ref": "#/$defs/text" } } } }
+              ]
+            },
+            "suite_commit": { "$ref": "#/$defs/text" },
+            "baseline_commit": { "$ref": "#/$defs/text_or_null" },
+            "baseline_snapshot_sha256": { "$ref": "#/$defs/hash_or_null" },
+            "baseline_summary_sha256": { "$ref": "#/$defs/hash_or_null" },
+            "noise_record_sha256": { "$ref": "#/$defs/hash_or_null" },
             "strength_report": { "type": ["object", "null"] },
             "forced_weak_judge": { "type": ["boolean", "null"] },
-            "stop_reasons": { "type": ["array", "null"], "items": { "type": "string", "minLength": 1 } },
+            "stop_reasons": { "type": ["array", "null"], "items": { "$ref": "#/$defs/text" } },
             "agent_payload": { "type": ["object", "null"] }
           }
         }
@@ -87,19 +94,53 @@
               }
             },
             "proposer": { "type": ["object", "null"] },
-            "proposal": { "type": ["object", "null"] },
+            "proposal": {
+              "type": ["object", "null"],
+              "required": ["hypothesis", "category", "prediction", "rejection_criterion", "evidence", "files"],
+              "properties": {
+                "hypothesis": { "type": "string" },
+                "category": { "type": "string" },
+                "prediction": { "type": "string" },
+                "rejection_criterion": { "type": "string" },
+                "evidence": { "type": "array", "items": { "type": "string" } },
+                "files": { "type": "array", "items": { "type": "string" } }
+              }
+            },
             "candidate": {
               "type": ["object", "null"],
               "required": ["commit", "patch_id"],
               "properties": {
-                "commit": { "type": "string", "minLength": 1 },
-                "patch_id": { "type": "string", "minLength": 1 },
-                "snapshot_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+                "commit": { "$ref": "#/$defs/text" },
+                "patch_id": { "$ref": "#/$defs/text" },
+                "snapshot_sha256": { "$ref": "#/$defs/hash_or_null" }
               }
             },
-            "validation": { "type": ["object", "null"] },
-            "diagnosis": { "type": ["object", "null"] },
-            "snapshot": { "type": ["object", "null"] },
+            "validation": {
+              "type": ["object", "null"],
+              "properties": {
+                "accepted": { "type": "boolean" },
+                "refusals": { "type": "array" },
+                "stage": { "$ref": "#/$defs/text_or_null" }
+              }
+            },
+            "diagnosis": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "required": ["bottleneck_stage", "intended_behaviour", "observed_signal", "corrective_edit"],
+              "properties": {
+                "bottleneck_stage": { "$ref": "#/$defs/text" },
+                "intended_behaviour": { "$ref": "#/$defs/text" },
+                "observed_signal": { "$ref": "#/$defs/text" },
+                "corrective_edit": { "$ref": "#/$defs/text" }
+              }
+            },
+            "snapshot": {
+              "type": ["object", "null"],
+              "properties": {
+                "manifest_sha256": { "$ref": "#/$defs/hash_or_null" },
+                "artifacts": { "type": "array" }
+              }
+            },
             "change_summary": { "type": ["object", "null"] },
             "scores": {
               "type": ["object", "null"],
@@ -140,7 +181,7 @@
           "additionalProperties": false,
           "required": ["reason"],
           "properties": {
-            "reason": { "type": "string", "minLength": 1 },
+            "reason": { "$ref": "#/$defs/text" },
             "detail": { "type": "string" }
           }
         }
@@ -155,11 +196,11 @@
           "required": ["iteration", "url", "branch", "commit"],
           "properties": {
             "iteration": { "type": "integer", "minimum": 1 },
-            "url": { "type": "string", "minLength": 1 },
-            "branch": { "type": "string", "minLength": 1 },
-            "commit": { "type": "string", "minLength": 1 },
-            "judge_unverified": { "type": "boolean" },
-            "unverified_judge": { "type": "boolean" }
+            "url": { "$ref": "#/$defs/text" },
+            "branch": { "$ref": "#/$defs/text" },
+            "commit": { "$ref": "#/$defs/text" },
+            "judge_unverified": { "type": ["boolean", "null"] },
+            "unverified_judge": { "type": ["boolean", "null"] }
           }
         }
       }
@@ -173,8 +214,8 @@
           "required": ["iteration", "url", "merge_commit"],
           "properties": {
             "iteration": { "type": "integer", "minimum": 1 },
-            "url": { "type": "string", "minLength": 1 },
-            "merge_commit": { "type": "string", "minLength": 1 }
+            "url": { "$ref": "#/$defs/text" },
+            "merge_commit": { "$ref": "#/$defs/text" }
           }
         }
       }
@@ -188,13 +229,13 @@
           "required": ["reason"],
           "anyOf": [{ "required": ["precondition"] }, { "required": ["gate"] }],
           "properties": {
-            "precondition": { "type": "string", "minLength": 1 },
-            "gate": { "type": "string", "minLength": 1 },
-            "reason": { "type": "string", "minLength": 1 },
-            "detail": { "type": "string" },
+            "precondition": { "$ref": "#/$defs/text" },
+            "gate": { "$ref": "#/$defs/text" },
+            "reason": { "$ref": "#/$defs/text" },
+            "detail": { "type": ["string", "null"] },
             "report": { "type": ["object", "null"] },
-            "missing": { "type": ["string", "array"] },
-            "iteration": { "type": "integer", "minimum": 1 }
+            "missing": { "type": ["string", "array", "null"], "items": { "type": "string" } },
+            "iteration": { "type": ["integer", "null"], "minimum": 1 }
           }
         }
       }
@@ -206,14 +247,15 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["override"],
+          "anyOf": [{ "required": ["report"] }, { "required": ["strength_report"] }],
           "properties": {
-            "override": { "const": "force-weak-judge" },
-            "reason": { "type": "string", "minLength": 1 },
+            "override": { "$ref": "#/$defs/text" },
+            "reason": { "type": ["string", "null"] },
             "report": { "type": "object" },
             "strength_report": { "type": "object" },
-            "operator": { "type": "string", "minLength": 1 },
-            "gate": { "type": "string", "minLength": 1 },
-            "detail": { "type": "string" }
+            "operator": { "type": ["string", "null"] },
+            "gate": { "type": ["string", "null"] },
+            "detail": { "type": ["string", "null"] }
           }
         }
       }
@@ -224,14 +266,14 @@
         "payload": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["report"],
+          "anyOf": [{ "required": ["report"] }, { "required": ["strength_report"] }],
           "properties": {
             "report": { "type": "object" },
             "strength_report": { "type": "object" },
-            "trigger": { "type": "string", "minLength": 1 },
-            "iteration": { "type": "integer", "minimum": 0 },
-            "verdict": { "type": "string", "minLength": 1 },
-            "detail": { "type": "string" }
+            "trigger": { "$ref": "#/$defs/text_or_null" },
+            "iteration": { "type": ["integer", "null"], "minimum": 0 },
+            "verdict": { "$ref": "#/$defs/text_or_null" },
+            "detail": { "type": ["string", "null"] }
           }
         }
       }

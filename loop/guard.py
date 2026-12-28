@@ -94,16 +94,16 @@ def git(
     return result.stdout
 
 
-def name_pattern(names: AbstractSet[str], *, dotted: bool = False) -> re.Pattern[str]:
+def name_pattern(names: AbstractSet[str], *, embedded: bool = False) -> re.Pattern[str]:
     """Whole names in any letter case, so a short name never matches inside a longer one.
 
     A full stop or ``.git`` may follow, but not a longer dotted name such as ``next.js``, unless
-    ``dotted``: a file name may put anything before or after a name.
+    ``embedded``, which only keeps a name from matching inside a longer word or number.
     """
     if not names:
         raise ValueError('No names to match; an empty pattern would match every line')
     alternatives = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    before, after = (r'(?<![\w-])', r'(?![\w-])') if dotted else (r'(?<![\w.-])', r'(?![\w-]|\.(?!git\b)\w)')
+    before, after = (r'(?<![^\W_])', r'(?![^\W_])') if embedded else (r'(?<![\w.-])', r'(?![\w-]|\.(?!git\b)\w)')
     return re.compile(rf'{before}(?:{alternatives}){after}', re.IGNORECASE)
 
 
@@ -241,7 +241,7 @@ def check_checkout(checkout: Path, base: str, commit: str, policy: GuardPolicy) 
     if lines > policy.max_diff_lines:
         refuse('shape', f'{lines} lines changed; at most {policy.max_diff_lines} may change')
     pattern = name_pattern(policy.disallowed_names) if policy.disallowed_names else None
-    in_file_name = name_pattern(policy.disallowed_names, dotted=True) if policy.disallowed_names else None
+    in_file_name = name_pattern(policy.disallowed_names, embedded=True) if policy.disallowed_names else None
     # The message becomes a pull request's title, so it follows the rules that hold in every file.
     message = git(checkout, 'log', '-1', '--format=%B', commit)
     for fp in policy.forbidden_patterns:

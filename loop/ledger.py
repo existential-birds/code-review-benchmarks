@@ -233,7 +233,8 @@ def _check_candidate(candidate: object) -> None:
 
 
 def _check_scores(scores: object) -> None:
-    if not isinstance(scores, dict) or 'climb' not in scores or not set(scores) <= {'climb', 'check'}:
+    if (not isinstance(scores, dict) or 'climb' not in scores or not set(scores) <= {'climb', 'check'}
+            or not all(isinstance(score, dict) for score in scores.values())):
         raise ValueError(f'Scores hold the climb set and, when run, the check set only: {scores!r}')
 
 
@@ -450,8 +451,8 @@ def _check_v2(
             raise ValueError(f'An {kind} entry has unknown fields {sorted(unknown)}')
         if not _nonempty_str(payload.get('override')):
             raise ValueError(f'An {kind} entry requires a non-empty override field')
-        report = payload.get('report') if 'report' in payload else payload.get('strength_report')
-        if not isinstance(report, dict):
+        reports = [payload[key] for key in ('report', 'strength_report') if key in payload]
+        if not reports or not all(isinstance(report, dict) for report in reports):
             raise ValueError(f'An {kind} entry requires a failing report (report or strength_report) object')
         for text_key in ('reason', 'operator', 'gate', 'detail'):
             if text_key in payload and payload[text_key] is not None and not isinstance(payload[text_key], str):
@@ -462,8 +463,8 @@ def _check_v2(
         unknown = set(payload) - STRENGTH_ALLOWED
         if unknown:
             raise ValueError(f'A strength entry has unknown fields {sorted(unknown)}')
-        report = payload.get('report') if 'report' in payload else payload.get('strength_report')
-        if not isinstance(report, dict):
+        reports = [payload[key] for key in ('report', 'strength_report') if key in payload]
+        if not reports or not all(isinstance(report, dict) for report in reports):
             raise ValueError('A strength entry requires a report (report or strength_report) object')
         for text_key in ('trigger', 'verdict'):
             if text_key in payload and payload[text_key] is not None and not _nonempty_str(payload[text_key]):
