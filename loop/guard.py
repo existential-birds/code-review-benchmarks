@@ -105,6 +105,15 @@ def name_pattern(names: AbstractSet[str]) -> re.Pattern[str]:
     return re.compile(rf'(?<![\w.-])(?:{alternatives})(?![\w-]|\.(?!git\b)\w)', re.IGNORECASE)
 
 
+def _names_any(pattern: re.Pattern[str], text: str) -> bool:
+    """Whether the text holds a name, on its own or followed by file extensions."""
+    for word in text.split():
+        parts = word.split('.')
+        if any(pattern.search('.'.join(parts[:end])) for end in range(1, len(parts) + 1)):
+            return True
+    return False
+
+
 def added_lines(repository: Path, base: str, commit: str, path: str) -> Iterator[tuple[int, str]]:
     """The new file's line number and text of each line the commit adds to ``path``, binary or not."""
     number: int | None = None
@@ -244,11 +253,9 @@ def check_checkout(checkout: Path, base: str, commit: str, policy: GuardPolicy) 
     for fp in policy.forbidden_patterns:
         if fp.path_predicate is None and (match := fp.pattern.search(message)):
             refuse(fp.check, f'the commit message {fp.detail(match) if callable(fp.detail) else fp.detail}')
-    if pattern is not None and pattern.search(message):
+    if pattern is not None and _names_any(pattern, message):
         refuse('benchmark', f'the commit message {policy.disallowed_name_detail}')
-    if pattern is not None and any(
-        pattern.search(path) or pattern.search(str(PurePosixPath(path).with_suffix(''))) for path in changes
-    ):
+    if pattern is not None and any(_names_any(pattern, path) for path in changes):
         refuse('benchmark', f'a file name {policy.disallowed_name_detail}')
     for path, status in sorted(changes.items()):
         if '-' in counts.get(path, ()):

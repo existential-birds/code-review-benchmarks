@@ -39,7 +39,12 @@
           "required": ["settings", "suite_commit"],
           "allOf": [
             { "anyOf": [{ "required": ["slots"] }, { "required": ["comparable_slots"] }] },
-            { "anyOf": [{ "required": ["baseline"] }, { "required": ["baseline_commit"] }] }
+            {
+              "anyOf": [
+                { "required": ["baseline"], "properties": { "baseline": { "type": ["object", "string"] } } },
+                { "required": ["baseline_commit"], "properties": { "baseline_commit": { "type": "string" } } }
+              ]
+            }
           ],
           "properties": {
             "settings": { "type": "object" },

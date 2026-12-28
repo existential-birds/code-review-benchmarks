@@ -446,7 +446,14 @@ def _validate_record_file_content(rel_posix: str, path: Path) -> None:
     if path.is_symlink() or not path.is_file():
         raise RecordsError(f'Refusing non-regular file or symlink in records: {rel_posix}')
     parts = PurePosixPath(rel_posix).parts
-    if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':
+    if parts[0] == 'snapshots':
+        # A snapshot keeps the agent's own files, so only what says it is held-out is refused.
+        if parts[-1] in ('summary.json', 'trials.jsonl') or parts[-3] == 'trials' and parts[-1].endswith('.json'):
+            text = path.read_text(encoding='utf-8')
+            for data in map(json.loads, filter(str.strip, text.splitlines() if parts[-1].endswith('l') else [text])):
+                if _is_held_out(data) or isinstance(data, Mapping) and _is_held_out(data.get('catalog_identity')):
+                    raise RecordsError(f'Refusing holdout results in run records: {rel_posix}')
+    elif len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':
         data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, Mapping) or _is_held_out(data) or _is_held_out(data.get('catalog_identity')):
             raise RecordsError(f'Refusing holdout summary in run records: {rel_posix}')
@@ -496,6 +503,8 @@ def _classify_allowed_rel_path(rel_posix: str, path: Path | None = None) -> str 
         if parts[2:] == ('meta.json',):
             return 'snapshot_meta'
         if len(parts) >= 4 and parts[2] == 'artifacts':
+            if path is not None:
+                _validate_record_file_content(rel_posix, path)
             return 'snapshot_artifact'
         return None
     if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'summary.json':

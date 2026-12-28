@@ -448,11 +448,17 @@ def test_a_passing_candidate_runs_one_smoke_trial_on_the_first_climb_case_by_def
     assert ran == [('validate', 'case-first'), ('build', fake_repo[2]), ('smoke', ['case-first'], 1)]
 
 
-def test_a_case_name_in_the_commit_message_or_a_file_name_is_refused_without_repeating_it(repo, git, gate):
+@pytest.mark.parametrize('file, mention', [
+    ('acme_widgets_7-0123abcd.py', 'acme/widgets'),
+    ('acme_widgets_7-0123abcd.test.py', 'acme_widgets_7-0123abcd.py'),
+], ids=['alone', 'with-extensions'])
+def test_a_case_name_in_the_commit_message_or_a_file_name_is_refused_without_repeating_it(
+    repo, git, gate, file, mention,
+):
     # The message becomes a pull request, and the refusal goes in the run's pushed ledger.
     path, base = repo
-    commit(git, path, {'daydream/acme_widgets_7-0123abcd.py': 'x = 1\n'})
-    git(path, 'commit', '-q', '--amend', '-m', 'fix: tune reviews\n\nHelps harbor runs of acme/widgets.')
+    commit(git, path, {f'daydream/{file}': 'x = 1\n'})
+    git(path, 'commit', '-q', '--amend', '-m', f'fix: tune reviews\n\nHelps harbor runs of {mention}.')
     head = git(path, 'rev-parse', 'HEAD').strip()
     assert review_guard.check(path, base, head, settings.load(), NAMES)['refusals'] == [
         dict(check='benchmark', detail="the commit message adds 'harbor'"),
