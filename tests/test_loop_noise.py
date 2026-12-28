@@ -126,7 +126,7 @@ def test_an_oracle_from_another_catalog_judge_or_set_of_cases_is_refused():
     def oracle(names):
         return summary({name: [counts(10, 10, 10)] * 5 for name in names}, side=None)
     review_noise.derive(summary(cases), oracle(cases), loaded)
-    for key in ('reviewbench_revision', 'split', 'judge'):
+    for key in review_noise.IDENTITY:
         other = oracle(cases)
         other['catalog_identity'][key] = 'other'
         with pytest.raises(ValueError, match=f'differ in {key}'):

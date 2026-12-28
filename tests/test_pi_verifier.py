@@ -95,6 +95,7 @@ def test_uploads_only_the_refreshed_openai_access_before_scoring(judge):
 ])
 def test_any_login_failure_stops_the_trial_before_scoring(judge, monkeypatch, failure, message):
     async def refresh(auth_path, min_validity_ms):
+        judge.refreshes.append((auth_path, min_validity_ms))
         if failure == 'refresh-fails':
             raise judge_verifier.JudgeLoginError('Host Pi login refresh failed (authentication)')
         auth_path.write_text(json.dumps({'openai': {'type': 'api_key', 'key': 'k'}} if failure == 'api-key'
@@ -113,7 +114,7 @@ def test_any_login_failure_stops_the_trial_before_scoring(judge, monkeypatch, fa
     assert judge.environment.calls == ([('exec', 'mkdir -m 700 /run/judge-pi', 'root')]
                                        if failure == 'old-task-mount' else [])
     # Pi would create an empty login where there is none, so it is never asked to refresh one.
-    assert len(judge.refreshes) == (failure == 'old-task-mount')
+    assert len(judge.refreshes) == (failure not in ('no-variable', 'no-login'))
 
 
 @pytest.mark.skipif(shutil.which('node') is None
