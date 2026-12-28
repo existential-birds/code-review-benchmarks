@@ -1,0 +1,30 @@
+# Shared Validation Bench settings; give the catalog with -p. The defaults are a full run as
+# Validation Bench publishes them: three attempts at every pull request.
+jobs_dir: jobs
+n_attempts: 3
+n_concurrent_trials: 1
+retry:
+  # As upstream runs reviewers: a review that fails is retried, never scored as finding nothing.
+  max_retries: 2
+agents:
+  - import_path: benchmarks.daydream.agent:DaydreamAgent
+    kwargs:
+      capture_data: true
+    # A Pi reviewer's provider key, by reference; see reviewbench.yaml.
+    env:
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+verifier:
+  # Upstream's grader, in its own container. The task hands it ANTHROPIC_API_KEY, read from
+  # where harbor run starts.
+  import_path: benchmarks.daydream.verifier:CompletedReviewVerifier
+environment:
+  type: docker
+  delete: true
+  override_cpus: 4
+  override_memory_mb: 8192
+  kwargs:
+    auto_mounting: true
+metrics:
+  - type: uv-script
+    kwargs:
+      script_path: benchmarks/validationbench/metric.py

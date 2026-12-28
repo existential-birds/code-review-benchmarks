@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from benchmarks.daydream.verifier import HOST_RECEIPT, CompletedReviewVerifier, DaydreamVerifier
 from benchmarks.pi import verifier as judge_verifier
 from harbor.verifier.verifier import Verifier
 
@@ -153,3 +154,30 @@ def test_waits_out_another_process_rewriting_the_login(tmp_path):
 def test_a_validity_longer_than_the_logins_tokens_is_refused():
     with pytest.raises(ValueError, match='at most 3000'):
         judge_verifier.PiJudgeVerifier(task=None, trial_paths=None, environment=None, min_judge_validity_sec=3600)
+
+
+@pytest.mark.parametrize('status', ['succeeded', 'failed'])
+@pytest.mark.parametrize('verifier_class', [CompletedReviewVerifier, DaydreamVerifier])
+def test_only_a_completed_review_is_scored_and_only_the_pi_judge_gets_a_login(judge, tmp_path, status, verifier_class):
+    trial = tmp_path / 'trial'
+    trial.mkdir()
+    (trial / 'daydream-receipt.json').write_text(json.dumps({'status': status, 'return_code': 0}))
+    (trial / 'reward.json').write_text('{"recall": 1}')
+    environment = judge.environment
+    environment.environment_dir = tmp_path / 'tests'
+    environment.is_path_mounted = lambda *mount: False
+    verifier = verifier_class(
+        task=SimpleNamespace(paths=SimpleNamespace(tests_dir=tmp_path / 'tests')), environment=environment,
+        trial_paths=SimpleNamespace(trial_dir=trial, agent_dir=trial, artifacts_dir=trial,
+                                    reward_json_path=trial / 'reward.json', reward_text_path=trial / 'reward.txt'))
+    if status == 'failed':
+        with pytest.raises(RuntimeError, match='did not finish successfully'):
+            asyncio.run(verifier.verify())
+        assert environment.calls == [] and judge.refreshes == []
+    else:
+        assert asyncio.run(verifier.verify()) == 'scored'
+        logins = [f'{judge_verifier.JUDGE_AUTH_DIR}/auth.json'] if verifier_class is DaydreamVerifier else []
+        assert list(environment.uploads) == [HOST_RECEIPT, *logins]
+        assert environment.calls[-1] == ('harbor-verify',)
+    # Whatever the reviewer left as a reward is gone.
+    assert not (trial / 'reward.json').exists()

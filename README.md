@@ -12,15 +12,17 @@ Each pull request in a benchmark becomes a [Harbor](https://github.com/harbor-fr
 task: Daydream's committed review, its only reviewer since 0.35.0, reviews it in a
 sandbox, then a separate judge matches the findings against human-reviewed reference
 findings. The benchmarks are
-[AACR-Bench](benchmarks/aacr/README.md) and [ReviewBench](benchmarks/reviewbench/README.md).
+[AACR-Bench](benchmarks/aacr/README.md), [ReviewBench](benchmarks/reviewbench/README.md)
+and [Validation Bench](benchmarks/validationbench/README.md).
 
-Scores are precision, recall and their F1, pooled across review cases. They aren't
-comparable with either benchmark's published results, because the judge differs;
-see [score equivalence](docs/citing.md#score-equivalence).
+Scores are precision, recall and their F1, pooled across review cases. AACR-Bench and
+ReviewBench scores aren't comparable with those benchmarks' published results, because the
+judge differs. Validation Bench runs its publisher's own judges, to compare Daydream with
+the published reviewers. See [score equivalence](docs/citing.md#score-equivalence).
 
 Every benchmark runs the one Daydream build pinned in
 [`benchmarks/daydream/build.json`](benchmarks/daydream/build.json), currently the
-[Daydream `0.52.0`](https://github.com/existential-birds/daydream/releases/tag/v0.52.0) release at `5298503`. To measure another
+[Daydream `0.64.0`](https://github.com/existential-birds/daydream/releases/tag/v0.64.0) release at `5cfc118`. To measure another
 version, change that file, run `make setup` and regenerate the catalogs; Harbor
 refuses to run a task generated for a different pin. To score an unreleased commit
 without changing the pin, build it with `--candidate <commit>` and pass the
@@ -67,7 +69,9 @@ not copies ([what each container sees](benchmarks/aacr/README.md#logins)). Add
 
 The [AACR guide](benchmarks/aacr/README.md) covers full runs, reruns and reading
 results. The [ReviewBench guide](benchmarks/reviewbench/README.md) runs the same
-reviewer and logins on ReviewBench's pull requests.
+reviewer and logins on ReviewBench's pull requests. The
+[Validation Bench guide](benchmarks/validationbench/README.md) runs it on Validation
+Bench's, and needs Anthropic and OpenAI API keys for the judges.
 
 To tune Daydream or any other adapter with the general loop, which proposes changes,
 scores them on dev cases and confirms kept ones on held-out, see [Run the loop](docs/loop.md).
