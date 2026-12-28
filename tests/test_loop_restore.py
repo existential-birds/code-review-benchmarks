@@ -165,7 +165,7 @@ def test_restoring_a_harness_kept_in_the_repository_reverts_the_landed_merge(
 
     suite_root = repo
     monkeypatch.setattr(looprun, 'ROOT', suite_root)
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'locks/inrepo.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path / 'locks')
 
     # Start a real run with run_max_iterations=0 to store the baseline snapshot cleanly.
     adapter = FakeAgentAdapter()

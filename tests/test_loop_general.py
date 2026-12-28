@@ -566,7 +566,7 @@ def _setup_fake_run_env(
     _install_fake_proposer(monkeypatch, root)
     sleeps: list[float] = []
     monkeypatch.setattr(looprun, 'ROOT', suite_root)
-    monkeypatch.setattr(looprun, 'LOCK', root / 'locks/loop.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', root / 'locks')
     monkeypatch.setattr(looprun, 'sleep', sleeps.append)
     return toml_path, suite_root, sleeps
 
@@ -587,7 +587,7 @@ def test_the_command_line_runs_an_agent_with_the_adapter_it_names(tmp_path: Path
         'import pathlib, runpy, sys\n'
         'import loop.run\n'
         'loop.run.ROOT = pathlib.Path.cwd()\n'
-        'loop.run.LOCK = pathlib.Path.cwd().parent / "cli.lock"\n'
+        'loop.run.LOCKS = pathlib.Path.cwd().parent\n'
         'runpy.run_module("loop", run_name="__main__", alter_sys=True)\n'
     )
     tests = Path(__file__).resolve().parent
@@ -640,7 +640,7 @@ def test_two_agents_run_at_once_and_a_second_run_of_one_is_refused_naming_the_fi
     _make_git_root(suite_root, git)
     agents = {name: _make_agent_workspace(tmp_path, git, name=name, extra_budgets={'run_max_iterations': 0})[0]
               for name in ('alpha', 'beta')}
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'locks/loop.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path / 'locks')
     both_running = threading.Barrier(2, timeout=30)
     codes: dict[str, int] = {}
 

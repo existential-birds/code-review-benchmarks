@@ -1,4 +1,4 @@
-"""loop.run with stand-ins for loop.iterate, loop.confirm, the canary, the checks and the clock.
+"""loop.run with stand-ins for loop.iterate, loop.confirm, the canary round, the checks and the clock.
 
 The stand-in iteration appends the entry loop.iterate would, with the verdict and cost the
 test plans; the stand-in confirmation gives the planned word, and the stand-in for loop.land
@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from adapters.review import ReviewAdapter, rounds as review_rounds
+from adapters.review import ReviewAdapter, rounds as review_rounds, strength as review_strength
 from benchmarks.daydream import build
 from loop import (
     confirm as confirmation, contract, land as landing, ledger, noise, proposers, rounds, run as looprun, settings,
@@ -27,8 +27,10 @@ from test_loop_rounds import argument, counts, write_job
 
 PIN = build.BUILD['source_commit']
 COMMITTED_NOISE = Path(__file__).resolve().parents[1] / 'adapters/review/noise.json'
-STABLE = dict(verdict='stable', job='canary-job', judge='pi/judge', moved=[])
-DRIFTED = dict(verdict='drifted', job='canary-job', judge='pi/judge', moved=['case-a'])
+STABLE = dict(verdict='stable', job='canary-job', judge='pi/judge', tolerance=1, moved=[], unscored=[],
+              cases={'case-a': {'matched': {'observed': 4, 'delta': 0}}})
+DRIFTED = STABLE | dict(verdict='drifted', moved=['case-a'], cases={'case-a': {'matched': {'observed': 1, 'delta': -3}}})
+MOVED = 'canary case case-a moved (matched delta -3, tolerance 1)'
 LIMIT = "Error: You've hit your usage limit. Upgrade to Pro or try again later."
 WORN = (f'reviewbench-test gave 10 verdicts, holdout_max_uses: fresh held-out cases are needed '
         f'({confirmation.FRESH_CASES_ISSUE})')
@@ -49,7 +51,7 @@ def loop(tmp_path, monkeypatch, pinned_wheel):
     """A repository root with the noise record set, and stand-ins that follow plans."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(looprun, 'ROOT', tmp_path)
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'loop.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path)
     write_noise_record(tmp_path / 'noise.json', settings.load().splits.climb_cases)
     derived = tmp_path / 'settings.toml'
     derived.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'noise.json'))
@@ -59,25 +61,27 @@ def loop(tmp_path, monkeypatch, pinned_wheel):
                            real=dict(confirm=looprun.confirm, baseline=looprun.baseline,
                                      repository=looprun.repository))
 
-    def prereqs(loaded=None):
+    def prereqs(loaded, *, adapter):
         done.prereqs += 1
     monkeypatch.setattr(looprun, 'prereqs', prereqs)
     monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
 
-    def canary_round(name, loaded):
+    def canary_round(agent_settings, name, **_):
         # Each canary name is stamped fresh; the tests read it without the stamp.
         done.canary_names.append(re.sub(r'-\d{8}T\d{6}$', '', name))
-        return done.canaries.pop(0) if done.canaries else STABLE
-    monkeypatch.setattr(looprun, 'canary_round', canary_round)
+        return done.canaries.pop(0) if done.canaries else STABLE, ('case-a',)
+    monkeypatch.setattr(review_strength, 'run_canary_round', canary_round)
 
-    def baseline(run, name, loaded):
+    def baseline(run, name, loaded, *, adapter):
         path = tmp_path / 'artifacts/loop' / (name or f'{run}-baseline') / 'summary.json'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(dict(side=PIN)))
         return path
     monkeypatch.setattr(looprun, 'baseline', baseline)
 
-    def iterate(run, loaded):
+    def iterate(run, loaded, *, check_strength, **_):
+        # The run has checked the judge itself.
+        assert check_strength is False
         folder = tmp_path / 'loop-runs' / run
         n = 1 + sum(entry['kind'] == 'iteration' for entry in ledger.read(folder))
         planned = done.iterations.pop(0)
@@ -95,7 +99,7 @@ def loop(tmp_path, monkeypatch, pinned_wheel):
         return ledger.append(folder, 'iteration', fields, patch=patch)
     monkeypatch.setattr(looprun, 'iterate', iterate)
 
-    def confirm(baseline, candidate, loaded):
+    def confirm(baseline, candidate, loaded, *, adapter):
         assert baseline == PIN
         done.confirmed.append(candidate)
         planned = done.confirms.pop(0)
@@ -127,7 +131,7 @@ def kinds(entries):
     for entry in entries:
         body = ledger._body(entry)
         kind = entry['kind']
-        if kind in ('run-start', 'stop'):
+        if kind in ('run-start', 'strength', 'refusal', 'stop'):
             out.append(kind)
         elif kind == 'confirmation':
             out.append(f'{kind} {body["iteration"]} {body["verdict"]}')
@@ -212,7 +216,7 @@ def test_the_first_run_on_a_new_pin_reports_its_gap_from_the_merged_winner(loop,
     asked = []
     gap = dict(pin='n' * 40, baseline_mean=0.5, baseline_rounds=[0.5], run='run-0', iteration=3, merge_commit='m' * 40,
                winner_mean=0.6, winner_rounds=[0.6], gap=-0.1, margin=0.03, beyond_noise=True)
-    monkeypatch.setattr(landing, 'pin_gap', lambda summary, loaded, root: asked.append((summary, root)) or gap)
+    monkeypatch.setattr(landing, 'pin_gap', lambda summary, loaded, root, adapter: asked.append((summary, root)) or gap)
     assert loop.run('--run', 'run-a', '--set', 'run_max_iterations=0') == 0
     assert asked == [(loop.root / 'artifacts/loop/run-a-baseline/summary.json', loop.root)]
     assert 'a gap of -0.1000, larger than the noise margin 0.0300' in capsys.readouterr().err
@@ -233,20 +237,20 @@ def test_the_canary_runs_every_canary_every_iterations_and_its_drift_stops_the_r
     assert loop.run('--run', 'run-a', '--set', 'canary_every=2', '--set', 'plateau_iterations=9',
                     iterations=['rejected'] * 4,
                     canaries=[STABLE, STABLE, DRIFTED]) == 0
-    assert kinds(loop.entries())[-2:] == ['#4 rejected', 'stop']
+    assert kinds(loop.entries()) == ['run-start', '#1 rejected', '#2 rejected', 'strength', '#3 rejected',
+                                     '#4 rejected', 'refusal', 'stop']
     stop = ledger._body(loop.entries()[-1])
-    assert stop == stop | dict(reason='judge-drift', detail='The canary canary-job moved case-a')
+    assert stop['reason'] == 'strength-check-failed' and MOVED in stop['detail']
     # Named by the ledger's length, so each is a fresh round.
-    assert loop.canary_names == ['run-a-canary-0', 'run-a-canary-3', 'run-a-canary-5']
+    assert loop.canary_names == ['run-a-canary-0', 'run-a-canary-3', 'run-a-canary-6']
 
 
 def test_a_drifted_or_unscored_canary_keeps_the_run_from_starting(loop, capsys):
     assert loop.run('--run', 'run-a', canaries=[DRIFTED]) == 1
-    assert json.loads(capsys.readouterr().out)['moved'] == ['case-a']
-    assert not (loop.root / 'loop-runs/run-a/ledger.jsonl').exists()
-    assert loop.run('--run', 'run-a', canaries=[dict(verdict='no-reference', error='No loop/noise.json')]) == 2
-    assert 'The run did not start: The canary run-a-canary-0-' in capsys.readouterr().err
-    assert not (loop.root / 'loop-runs/run-a/ledger.jsonl').exists()
+    assert json.loads(capsys.readouterr().out)['reasons'][-1] == MOVED
+    assert loop.run('--run', 'run-b', canaries=[dict(verdict='no-reference', error='No loop/noise.json')]) == 1
+    assert 'refused run run-b: planted_item_check failed (No loop/noise.json)' in capsys.readouterr().err
+    assert kinds(loop.entries()) == kinds(loop.entries('run-b')) == ['refusal']
 
 
 def test_invalid_iterations_in_a_row_stop_the_run_for_infrastructure(loop):
@@ -308,7 +312,7 @@ def test_resume_after_a_stop_starts_the_streaks_again_and_keeps_the_budgets(loop
     assert loop.run('--run', 'run-a', '--set', 'plateau_iterations=2', iterations=['rejected', 'rejected']) == 0
     # The run-start's settings, with what this resumption sets.
     assert loop.run('--resume', 'run-a', '--set', 'run_max_iterations=3', iterations=['rejected']) == 0
-    assert kinds(loop.entries()) == ['run-start', '#1 rejected', '#2 rejected', 'stop', '#3 rejected', 'stop']
+    assert kinds(loop.entries()) == ['run-start', '#1 rejected', '#2 rejected', 'stop', 'strength', '#3 rejected', 'stop']
     assert [ledger._body(entry)['reason'] for entry in loop.entries() if entry['kind'] == 'stop'] == [
         'plateau', 'budget']
     resumes = [json.loads(line) for line in (loop.root / 'loop-runs/run-a/resumes.jsonl').read_text().splitlines()]
@@ -326,7 +330,7 @@ def test_resume_after_a_crash_confirms_the_accepted_iteration_it_left(loop):
     # The lock went with the process, and the resumed run confirms #1 before anything else.
     assert loop.run('--resume', 'run-a', '--set', 'plateau_iterations=1',
                     iterations=['rejected'], confirms=['not-confirmed']) == 0
-    assert kinds(loop.entries()) == ['run-start', '#1 accepted-on-dev', 'confirmation 1 not-confirmed',
+    assert kinds(loop.entries()) == ['run-start', '#1 accepted-on-dev', 'strength', 'confirmation 1 not-confirmed',
                                      '#2 rejected', 'stop']
     assert loop.confirmed == ['1' * 40, '1' * 40]
 
@@ -335,12 +339,12 @@ def test_a_drifted_canary_at_resumption_is_a_stop(loop):
     with pytest.raises(Killed):
         loop.run('--run', 'run-a', iterations=['rejected', 'kill'])
     assert loop.run('--resume', 'run-a', canaries=[DRIFTED]) == 0
-    assert kinds(loop.entries()) == ['run-start', '#1 rejected', 'stop']
-    assert ledger._body(loop.entries()[-1])['reason'] == 'judge-drift'
+    assert kinds(loop.entries()) == ['run-start', '#1 rejected', 'refusal', 'stop']
+    assert ledger._body(loop.entries()[-1])['reason'] == 'strength-check-failed'
 
 
 def test_an_error_inside_the_loop_is_an_infrastructure_stop(loop, monkeypatch):
-    def broken(run, loaded):
+    def broken(run, loaded, **_):
         raise ValueError('the summary is gone')
     monkeypatch.setattr(looprun, 'iterate', broken)
     assert loop.run('--run', 'run-a') == 0
@@ -349,7 +353,7 @@ def test_an_error_inside_the_loop_is_an_infrastructure_stop(loop, monkeypatch):
 
 
 def test_one_loop_per_machine(loop, capsys):
-    with open(looprun.LOCK, 'w') as held:
+    with open(looprun.lock_path('review'), 'w') as held:
         held.write('run run-x, process 1\n')
         held.flush()
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -383,7 +387,7 @@ def test_resume_refuses_mismatched_reviewer_or_judge_slots_before_canary(loop, c
                          'cli = "agy"\nmodel = "gemini-4-neon-xhigh"\neffort = "xhigh"', 1))
     assert settings.load()['proposer'] != proposer
     assert loop.run('--resume', 'run-a', '--set', 'run_max_iterations=1', iterations=['rejected']) == 0
-    assert kinds(loop.entries()) == ['run-start', '#1 rejected', 'stop']
+    assert kinds(loop.entries()) == ['run-start', 'strength', '#1 rejected', 'stop']
 
 
 def test_what_keeps_a_run_from_starting_or_resuming(loop, capsys):
@@ -465,8 +469,8 @@ def test_the_run_prunes_after_the_limit_check_has_read_the_trial_logs(loop, monk
     # as keep_rejected_jobs = 0 would: the run still sees the limit and waits.
     stand_in, pruned = looprun.iterate, []
 
-    def iterate(run, loaded):
-        entry = stand_in(run, loaded)
+    def iterate(run, loaded, **options):
+        entry = stand_in(run, loaded, **options)
         n = ledger._body(entry)['iteration']
         job = f'{run}-{n}-climb-round-1-attempt-1'
         summary = loop.root / f'artifacts/loop/{run}-{n}-climb/summary.json'
@@ -603,14 +607,14 @@ def test_set_concurrency_and_trial_retries_reach_the_round_runner_and_agent_flag
         tmp_path, monkeypatch, pinned_wheel):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(looprun, 'ROOT', tmp_path)
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'loop.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path)
     custom = tmp_path / 'custom-agent.toml'
     custom.write_text(settings.FILE.read_text().replace('adapters/review/noise.json', 'custom-noise.json'))
     write_noise_record(tmp_path / 'custom-noise.json', ['case-a'])
     seen_commands = []
-    monkeypatch.setattr(looprun, 'prereqs', lambda loaded: None)
+    monkeypatch.setattr(looprun, 'prereqs', lambda loaded, adapter: None)
     monkeypatch.setattr(looprun, 'repository', lambda: 's' * 40)
-    monkeypatch.setattr(looprun, 'canary_round', lambda name, loaded: STABLE)
+    monkeypatch.setattr(review_strength, 'run_canary_round', lambda *_, **__: (STABLE, ('case-a',)))
     monkeypatch.setattr(looprun, 'prune', lambda *args, **kwargs: None)
     monkeypatch.setattr(looprun, 'pin_gap', lambda *args, **kwargs: None)
     monkeypatch.setattr(review_rounds, 'check_logins', lambda *args, **kwargs: None)

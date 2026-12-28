@@ -167,7 +167,7 @@ def judged(tmp_path: Path, git: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
             'guard_margins': {}, 'canary_reference': None}))
         _install_fake_proposer(monkeypatch, tmp_path)
         monkeypatch.setattr(looprun, 'ROOT', root)
-        monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'locks/loop.lock')
+        monkeypatch.setattr(looprun, 'LOCKS', tmp_path / 'locks')
         monkeypatch.setattr(looprun, 'sleep', lambda _: None)
 
         def run(adapter: FakeJudgedAdapter, *arguments: str) -> int:

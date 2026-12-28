@@ -315,7 +315,7 @@ def agent(tmp_path, git, monkeypatch):
         base = commit(git, folder, files)
     toml = tmp_path / 'agent.toml'
     toml.write_text(SETTINGS.replace('LOCATION', str(harness)).replace('BASELINE', base))
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'run.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path)
     adapter = recorded_rounds()
 
     def edit(old, new):

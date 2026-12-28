@@ -121,7 +121,7 @@ def toy_repo(tmp_path: Path, git: Any, real_git: Path, monkeypatch: pytest.Monke
     # The held-out confirmation is its own process, and finds Git on PATH.
     monkeypatch.setenv('PATH', f'{real_git.parent}{os.pathsep}{os.environ["PATH"]}')
     monkeypatch.chdir(repo)
-    monkeypatch.setattr(loop_run, 'LOCK', tmp_path / 'toy-loop.lock')
+    monkeypatch.setattr(loop_run, 'LOCKS', tmp_path)
     _write_responses(tmp_path / 'responses.json')
     monkeypatch.setenv('TOY_BACKEND', 'recorded')
     monkeypatch.setenv('TOY_RECORDED_RESPONSES', str(tmp_path / 'responses.json'))
