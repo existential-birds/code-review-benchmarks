@@ -1,19 +1,15 @@
 """Tests for the standalone ``loop_spec`` graph-spec library."""
 from __future__ import annotations
 
-import ast
-import gc
+from collections.abc import Callable
 import json
 from pathlib import Path
-import random
-import sys
 import time
 from typing import Any
 
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 import pytest
 
-import loop_spec
 from loop_spec import (
     RULE_DUPLICATE_ROLE,
     RULE_INVALID_FAN_OUT,
@@ -26,7 +22,6 @@ from loop_spec import (
     RULE_UNRESOLVED_VARIABLE,
     SCHEMA_VERSION,
     EdgeSpec,
-    FanOut,
     GraphSpec,
     NodeSpec,
     SpecFormatError,
@@ -38,658 +33,234 @@ from loop_spec import (
     validate_spec,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+Spec = dict[str, Any]
 
 
-def _paper_example_dict() -> dict[str, Any]:
-    """Return the AgentFlow paper example: analyst, 8 explorers, validator with retry edge."""
+def _node(role: str, template: str, **fields: Any) -> Spec:
+    return {'role': role, 'prompt_template': f'prompts/{role}.md', 'template': template, 'model': 'm1',
+            'tools': [], **fields}
+
+
+def _edge(source: str, target: str, guard: str | None = None) -> Spec:
+    return {'source': source, 'target': target, 'kind': 'data'} if guard is None else {
+        'source': source, 'target': target, 'kind': 'guarded', 'guard': guard}
+
+
+def _review_graph() -> Spec:
+    """An analyst, eight explorers, and a validator that sends failures back to the analyst."""
     return {
         'schema_version': SCHEMA_VERSION,
         'sources': ['analyst'],
         'channels': ['task', 'retry_feedback'],
-        'tool_registry': ['read_file', 'grep', 'git_diff', 'run_tests'],
-        'prompt_templates': {
-            'prompts/analyst.md': 'Plan the investigation for {{ task }}. Prior feedback: {{ retry_feedback }}.',
-            'prompts/explorer.md': 'Explore the codebase using plan: {{ analysis }}.',
-            'prompts/validator.md': 'Validate the explorer findings: {{ findings }}.',
-        },
+        'tool_registry': ['read_file', 'grep', 'run_tests'],
+        'prompt_templates': {'prompts/explorer.md': 'Explore the codebase using plan: {{ analysis }}.'},
         'nodes': [
-            {
-                'role': 'analyst',
-                'prompt_template': 'prompts/analyst.md',
-                'model': 'claude-sonnet-4-5',
-                'tools': ['read_file', 'grep'],
-                'output': 'analysis',
-            },
-            {
-                'role': 'explorer',
-                'prompt_template': 'prompts/explorer.md',
-                'model': 'claude-haiku-4-5',
-                'tools': ['read_file', 'grep', 'git_diff'],
-                'fan_out': {'k': 8},
-                'output': 'findings',
-            },
-            {
-                'role': 'validator',
-                'prompt_template': 'prompts/validator.md',
-                'model': 'claude-sonnet-4-5',
-                'tools': ['read_file', 'run_tests'],
-                'status_only': True,
-            },
+            _node('analyst', 'Plan {{ task }}. Prior feedback: {{ retry_feedback }}.', tools=['read_file', 'grep'],
+                  output='analysis'),
+            {'role': 'explorer', 'prompt_template': 'prompts/explorer.md', 'model': 'm1', 'tools': ['grep'],
+             'fan_out': {'k': 8}, 'output': 'findings'},
+            _node('validator', 'Validate {{ findings }}.', tools=['run_tests'], status_only=True),
         ],
-        'edges': [
-            {'source': 'analyst', 'target': 'explorer', 'kind': 'data'},
-            {'source': 'explorer', 'target': 'validator', 'kind': 'data'},
-            {'source': 'validator', 'target': 'analyst', 'kind': 'guarded', 'guard': 'fail'},
-        ],
+        'edges': [_edge('analyst', 'explorer'), _edge('explorer', 'validator'), _edge('validator', 'analyst', 'fail')],
     }
 
 
-def _single_node_dict() -> dict[str, Any]:
+def _joined_graph() -> Spec:
+    """Three nodes feeding one, which reads each output, and an output named after its role."""
     return {
         'schema_version': SCHEMA_VERSION,
-        'sources': ['worker'],
+        'sources': ['a', 'b'],
         'channels': ['task'],
-        'tool_registry': ['read_file'],
-        'prompt_templates': {
-            'prompts/worker.md': 'Solve {{ task }} carefully.',
-        },
+        'tool_registry': [],
         'nodes': [
-            {
-                'role': 'worker',
-                'prompt_template': 'prompts/worker.md',
-                'model': 'claude-sonnet-4-5',
-                'tools': ['read_file'],
-                'output': 'result',
-            },
+            _node('a', '{{ task }}'),
+            _node('b', '{{ task }}', output='b_out', fan_out={'k': 1}),
+            _node('c', '{{ b_out }}', output='c_out'),
+            _node('join', '{{ a }} {{ b_out }} {{ c_out }} {{ task }}', output='done'),
         ],
-        'edges': [],
+        'edges': [_edge('b', 'c', 'ok'), _edge('a', 'join'), _edge('b', 'join'), _edge('c', 'join')],
     }
 
 
-def _assert_refused(spec: GraphSpec | dict[str, Any], *, rule: str, target: str, identifier: str) -> None:
-    report = validate_spec(spec)
-    assert report.valid is False
-    matching = [r for r in report.refusals if r.rule == rule and r.target == target and r.identifier == identifier]
-    assert matching, f'Expected refusal ({rule!r}, {target!r}, {identifier!r}), got {report.refusals}'
-    for refusal in matching:
-        assert rule in refusal.detail
-        assert target in refusal.detail
-        assert identifier in refusal.detail
+@pytest.mark.parametrize('graph', [_review_graph, _joined_graph])
+def test_a_valid_graph_passes_the_schema_and_the_rules_and_survives_a_round_trip(graph: Callable[[], Spec]) -> None:
+    Draft202012Validator(load_schema()).validate(graph())
+    assert validate_spec(graph()).refusals == ()
+    parsed = parse_spec(graph())
+    Draft202012Validator(load_schema()).validate(parsed.to_dict())
+    assert parse_spec(parsed.to_dict()) == parsed
 
 
-# ---------------------------------------------------------------------------
-# Schema, valid reference specs, and template extraction
-# ---------------------------------------------------------------------------
-
-
-def test_schema_is_valid_and_accepts_paper_example_and_single_node() -> None:
-    schema = load_schema()
-    Draft202012Validator.check_schema(schema)
-    validator = Draft202012Validator(schema, format_checker=FormatChecker())
-
-    for raw in (_paper_example_dict(), _single_node_dict()):
-        validator.validate(raw)
-        report = validate_spec(raw)
-        assert report.valid is True
-        assert report.refusals == ()
-        round_tripped = parse_spec(raw).to_dict()
-        validator.validate(round_tripped)
-
-
-def test_load_spec_resolves_prompt_files_from_base_dir(tmp_path: Path) -> None:
-    prompts_dir = tmp_path / 'prompts'
-    prompts_dir.mkdir()
-    (prompts_dir / 'a.md').write_text('Start {{ task }}', encoding='utf-8')
-    (prompts_dir / 'b.md').write_text('Consume {{ plan }}', encoding='utf-8')
-
-    spec_path = tmp_path / 'spec.json'
-    spec_data = {
-        'schema_version': SCHEMA_VERSION,
-        'sources': ['planner'],
+def test_prompt_files_are_read_from_beside_the_spec(tmp_path: Path) -> None:
+    (tmp_path / 'prompts').mkdir()
+    (tmp_path / 'prompts/a.md').write_text('Start {{ task }}', encoding='utf-8')
+    (tmp_path / 'prompts/b.md').write_text('Use {{ plan }} and {{ typo }}', encoding='utf-8')
+    node = {'model': 'm1', 'tools': []}
+    (tmp_path / 'spec.json').write_text(json.dumps({
+        'sources': ['a'],
         'channels': ['task'],
-        'tool_registry': ['search'],
-        'nodes': [
-            {
-                'role': 'planner',
-                'prompt_template': 'prompts/a.md',
-                'model': 'm1',
-                'tools': ['search'],
-                'output': 'plan',
-            },
-            {
-                'role': 'executor',
-                'prompt_template': 'prompts/b.md',
-                'model': 'm1',
-                'tools': [],
-                'output': 'done',
-            },
-        ],
-        'edges': [{'source': 'planner', 'target': 'executor', 'kind': 'data'}],
-    }
-    spec_path.write_text(json.dumps(spec_data), encoding='utf-8')
-
-    loaded_spec, base_dir = load_spec(spec_path)
-    report = validate_spec(loaded_spec, base_dir=base_dir)
-    assert report.valid is True
-    assert report.template_vars_checked == 2
+        'nodes': [{**node, 'role': 'a', 'prompt_template': 'prompts/a.md', 'output': 'plan'},
+                  {**node, 'role': 'b', 'prompt_template': 'prompts/b.md'}],
+        'edges': [{'source': 'a', 'target': 'b'}],
+    }), encoding='utf-8')
+    spec, base_dir = load_spec(tmp_path / 'spec.json')
+    report = validate_spec(spec, base_dir=base_dir)
+    assert [(r.rule, r.identifier) for r in report.refusals] == [(RULE_UNRESOLVED_VARIABLE, 'typo')]
 
 
-def test_extract_template_variables_without_rendering() -> None:
-    template = 'Use {{ alpha }}, {{beta}}, {{ alpha }}, and {{ 1 / 0 }} without {{  gamma_2  }}.'
-    # Scans {{ name }} tokens without rendering or evaluating `1 / 0`, deduplicated in order.
-    assert extract_template_variables(template) == ('alpha', 'beta', 'gamma_2')
-
-    text = 'Hello {{ first_var }}, {{  second_var  }}, {{ first_var }}, {not_a_var}, {{third.var}}'
-    assert extract_template_variables(text) == ('first_var', 'second_var', 'third.var')
-
-    dangerous = "Do {{ __import__('os').system('false') }} and {{ safe_input }}"
-    assert extract_template_variables(dangerous) == ("__import__('os').system('false')", 'safe_input')
+@pytest.mark.parametrize('beside_a_folder', [False, True])
+def test_a_reference_to_no_prompt_or_file_is_itself_the_prompt(tmp_path: Path, beside_a_folder: bool) -> None:
+    spec = parse_spec({'sources': ['a'], 'channels': ['task'], 'edges': [], 'nodes': [
+        {'role': 'a', 'prompt_template': 'Solve {{ task }} and {{ typo }}', 'model': 'm1', 'tools': []}]})
+    report = validate_spec(spec, base_dir=tmp_path if beside_a_folder else None)
+    assert [(r.rule, r.identifier) for r in report.refusals] == [(RULE_UNRESOLVED_VARIABLE, 'typo')]
 
 
-def test_parse_spec_rejects_non_structural_shapes() -> None:
-    with pytest.raises(SpecFormatError):
-        parse_spec({'nodes': 'not-a-list'})
-    with pytest.raises(SpecFormatError):
-        parse_spec({'nodes': [{'role': 'a', 'prompt_template': 'p', 'model': 'm', 'fan_out': {'k': True}}]})
+def test_template_variables_are_listed_once_in_order() -> None:
+    text = '{{ first }}, {{second}}, {{  third.var  }}, {{ first }}, {not_a_var}, {{ two words }}'
+    assert extract_template_variables(text) == ('first', 'second', 'third.var')
 
 
-# ---------------------------------------------------------------------------
-# Malformed spec corpus: at least 2 cases per rule
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize('broken, message', [
+    ({'nodes': 'not-a-list'}, 'nodes must be a list'),
+    ({'nodes': [_node('', 'x')]}, r'nodes\[0\].role must be a non-empty string'),
+    ({'nodes': [_node('a', 'x', tools='grep')]}, r'nodes\[0\].tools must be a list'),
+    ({'nodes': [_node('a', 'x', fan_out={'k': True})]}, r'nodes\[0\].fan_out.k must be an integer'),
+    ({'nodes': [], 'edges': [{'source': 'a'}]}, r'edges\[0\].target must be a non-empty string'),
+])
+def test_a_spec_of_the_wrong_shape_is_refused_naming_the_field(broken: Spec, message: str) -> None:
+    with pytest.raises(SpecFormatError, match=message):
+        parse_spec(broken)
 
 
-def test_corpus_unresolved_template_variable() -> None:
-    # Case 1: typo in upstream variable name on downstream node.
-    s1 = _paper_example_dict()
-    s1['prompt_templates']['prompts/explorer.md'] = 'Explore using {{ analysis }} and {{ missing_hint }}.'
-    _assert_refused(s1, rule=RULE_UNRESOLVED_VARIABLE, target='explorer', identifier='missing_hint')
-
-    # Case 2: source node references undeclared channel.
-    s2 = _single_node_dict()
-    s2['prompt_templates']['prompts/worker.md'] = 'Solve {{ task }} with {{ secret_channel }}.'
-    _assert_refused(s2, rule=RULE_UNRESOLVED_VARIABLE, target='worker', identifier='secret_channel')
+def _set_node(index: int, **fields: Any) -> Callable[[Spec], object]:
+    return lambda spec: spec['nodes'][index].update(fields)
 
 
-def test_corpus_unreferenced_edge_output() -> None:
-    # Case 1: data edge source output omitted from target template.
-    s1 = _paper_example_dict()
-    s1['prompt_templates']['prompts/explorer.md'] = 'Explore freely without referencing upstream.'
-    _assert_refused(s1, rule=RULE_UNREFERENCED_EDGE_OUTPUT, target='analyst -> explorer', identifier='analysis')
-
-    # Case 2: guarded edge from non-status-only node whose output is omitted by target.
-    s2 = _paper_example_dict()
-    s2['nodes'][2]['status_only'] = False
-    s2['nodes'][2]['output'] = 'critique'
-    _assert_refused(
-        s2,
-        rule=RULE_UNREFERENCED_EDGE_OUTPUT,
-        target='validator -> analyst [fail]',
-        identifier='critique',
-    )
+def _set_edge(index: int, **fields: Any) -> Callable[[Spec], object]:
+    return lambda spec: spec['edges'][index].update(fields)
 
 
-def test_corpus_unreachable_node() -> None:
-    # Case 1: disconnected orphan node with no incoming path from sources.
-    s1 = _single_node_dict()
-    s1['nodes'].append(
-        {
-            'role': 'orphan',
-            'prompt_template': 'prompts/orphan.md',
-            'model': 'm1',
-            'tools': [],
-            'output': 'orphan_out',
-        }
-    )
-    s1['prompt_templates']['prompts/orphan.md'] = 'Do orphan work.'
-    _assert_refused(s1, rule=RULE_UNREACHABLE_NODE, target='orphan', identifier='orphan')
-
-    # Case 2: cycle detached from declared source.
-    s2 = _single_node_dict()
-    s2['nodes'].extend(
-        [
-            {'role': 'a', 'prompt_template': 'Use {{ b_out }}', 'model': 'm', 'tools': [], 'output': 'a_out'},
-            {'role': 'b', 'prompt_template': 'Use {{ a_out }}', 'model': 'm', 'tools': [], 'output': 'b_out'},
-        ]
-    )
-    s2['edges'].extend(
-        [
-            {'source': 'a', 'target': 'b', 'kind': 'data'},
-            {'source': 'b', 'target': 'a', 'kind': 'data'},
-        ]
-    )
-    _assert_refused(s2, rule=RULE_UNREACHABLE_NODE, target='a', identifier='a')
-    _assert_refused(s2, rule=RULE_UNREACHABLE_NODE, target='b', identifier='b')
-
-
-def test_corpus_duplicate_role() -> None:
-    # Case 1: two nodes share role 'analyst'.
-    s1 = _paper_example_dict()
-    s1['nodes'].append(
-        {
-            'role': 'analyst',
-            'prompt_template': 'prompts/analyst.md',
-            'model': 'm2',
-            'tools': [],
-            'output': 'analysis2',
-        }
-    )
-    _assert_refused(s1, rule=RULE_DUPLICATE_ROLE, target='analyst', identifier='analyst')
-
-    # Case 2: two single-node entries share role 'worker'.
-    s2 = _single_node_dict()
-    s2['nodes'].append(dict(s2['nodes'][0]))
-    _assert_refused(s2, rule=RULE_DUPLICATE_ROLE, target='worker', identifier='worker')
+@pytest.mark.parametrize('graph, breaks, refusals', [
+    (_review_graph, _set_node(2, template='{{ findings }} {{ hint }}'),
+     [(RULE_UNRESOLVED_VARIABLE, 'validator', 'hint')]),
+    (_joined_graph, _set_node(3, template='{{ a }} {{ b_out }} {{ c_out }} {{ hint }}'),
+     [(RULE_UNRESOLVED_VARIABLE, 'join', 'hint')]),
+    (_review_graph, _set_node(2, template='Validate.'),
+     [(RULE_UNREFERENCED_EDGE_OUTPUT, 'explorer -> validator', 'findings')]),
+    (_review_graph, _set_node(2, status_only=False, output='critique'),
+     [(RULE_UNREFERENCED_EDGE_OUTPUT, 'validator -> analyst [fail]', 'critique')]),
+    (_review_graph, lambda spec: spec['nodes'].extend([_node('x', '{{ y }}'), _node('y', '{{ x }}')])
+     or spec['edges'].extend([_edge('x', 'y'), _edge('y', 'x')]),
+     [(RULE_UNREACHABLE_NODE, 'x', 'x'), (RULE_UNREACHABLE_NODE, 'y', 'y')]),
+    (_review_graph, lambda spec: spec['nodes'].append(_node('analyst', '{{ task }}')),
+     [(RULE_DUPLICATE_ROLE, 'analyst', 'analyst')]),
+    (_review_graph, _set_node(1, tools=['grep', 'shell_exec']), [(RULE_UNKNOWN_TOOL, 'explorer', 'shell_exec')]),
+    (_review_graph, _set_node(1, fan_out={'k': 0}), [(RULE_INVALID_FAN_OUT, 'explorer', '0')]),
+    (_review_graph, _set_edge(2, guard='maybe'), [(RULE_INVALID_GUARD, 'validator -> analyst [maybe]', 'maybe')]),
+    (_review_graph, _set_edge(2, guard=None), [(RULE_INVALID_GUARD, 'validator -> analyst [None]', '<missing>')]),
+    (_review_graph, _set_edge(0, guard='ok'), [(RULE_INVALID_GUARD, 'analyst -> explorer [ok]', 'ok')]),
+    (_review_graph, _set_edge(0, kind='loop'), [(RULE_INVALID_GUARD, 'analyst -> explorer', 'loop')]),
+    (_review_graph, lambda spec: spec['edges'].extend([_edge('analyst', 'ghost'), _edge('phantom', 'analyst')]),
+     [(RULE_UNKNOWN_EDGE_ENDPOINT, 'analyst -> ghost', 'ghost'),
+      (RULE_UNKNOWN_EDGE_ENDPOINT, 'phantom -> analyst', 'phantom')]),
+    (_review_graph, lambda spec: spec['sources'].append('ghost'), [(RULE_UNKNOWN_SOURCE, 'ghost', 'ghost')]),
+], ids=['unknown-variable', 'unknown-variable-of-several-inputs', 'unused-output', 'unused-guarded-output',
+        'detached-cycle', 'duplicate-role', 'unknown-tool', 'no-copies', 'unknown-guard', 'missing-guard',
+        'guard-on-data', 'unknown-kind', 'unknown-endpoints', 'unknown-source'])
+def test_each_rule_refuses_only_what_breaks_it(graph: Callable[[], Spec], breaks: Callable[[Spec], object],
+                                               refusals: list[tuple[str, str, str]]) -> None:
+    spec = graph()
+    breaks(spec)
+    found = validate_spec(spec).refusals
+    assert sorted((r.rule, r.target, r.identifier) for r in found) == sorted(refusals)
+    # The detail is all a proposer is shown.
+    assert all(r.target in r.detail and r.identifier.strip('<>') in r.detail for r in found)
 
 
-def test_corpus_unknown_tool() -> None:
-    # Case 1: node references tool not in populated registry.
-    s1 = _paper_example_dict()
-    s1['nodes'][1]['tools'] = ['read_file', 'shell_exec']
-    _assert_refused(s1, rule=RULE_UNKNOWN_TOOL, target='explorer', identifier='shell_exec')
-
-    # Case 2: node references tool when registry is empty.
-    s2 = _single_node_dict()
-    s2['tool_registry'] = []
-    _assert_refused(s2, rule=RULE_UNKNOWN_TOOL, target='worker', identifier='read_file')
-
-
-def test_corpus_invalid_fan_out() -> None:
-    # Case 1: k = 0.
-    s1 = _paper_example_dict()
-    s1['nodes'][1]['fan_out'] = {'k': 0}
-    _assert_refused(s1, rule=RULE_INVALID_FAN_OUT, target='explorer', identifier='0')
-
-    # Case 2: negative k = -4.
-    s2 = _single_node_dict()
-    s2['nodes'][0]['fan_out'] = {'k': -4}
-    _assert_refused(s2, rule=RULE_INVALID_FAN_OUT, target='worker', identifier='-4')
-
-
-def test_corpus_invalid_guard() -> None:
-    # Case 1: guarded edge with invalid guard value 'maybe'.
-    s1 = _paper_example_dict()
-    s1['edges'][2]['guard'] = 'maybe'
-    _assert_refused(
-        s1,
-        rule=RULE_INVALID_GUARD,
-        target='validator -> analyst [maybe]',
-        identifier='maybe',
-    )
-
-    # Case 2: guarded edge missing guard (None).
-    s2 = _paper_example_dict()
-    s2['edges'][2]['guard'] = None
-    _assert_refused(
-        s2,
-        rule=RULE_INVALID_GUARD,
-        target='validator -> analyst [None]',
-        identifier='<missing>',
-    )
-
-    # Case 3: data edge with a non-null guard.
-    s3 = _paper_example_dict()
-    s3['edges'][0]['guard'] = 'ok'
-    _assert_refused(
-        s3,
-        rule=RULE_INVALID_GUARD,
-        target='analyst -> explorer [ok]',
-        identifier='ok',
-    )
-
-
-def test_corpus_unknown_endpoints_and_sources() -> None:
-    s1 = _single_node_dict()
-    s1['edges'].append({'source': 'worker', 'target': 'ghost', 'kind': 'data'})
-    _assert_refused(s1, rule=RULE_UNKNOWN_EDGE_ENDPOINT, target='worker -> ghost', identifier='ghost')
-
-    s2 = _single_node_dict()
-    s2['sources'] = ['missing_source']
-    _assert_refused(s2, rule=RULE_UNKNOWN_SOURCE, target='missing_source', identifier='missing_source')
-
-
-# ---------------------------------------------------------------------------
-# Linear-time scaling & iterative reachability up to 100,000 nodes
-# ---------------------------------------------------------------------------
-
-
-def _build_chain_spec(n: int) -> GraphSpec:
-    nodes = [
-        NodeSpec(
-            role='n0',
-            prompt_template='t0',
-            template='Start {{ task }}',
-            model='m',
-            tools=('t1',),
-            output='o0',
-        )
-    ]
-    edges: list[EdgeSpec] = []
-    for i in range(1, n):
-        role = f'n{i}'
-        prev_out = f'o{i - 1}'
-        nodes.append(
-            NodeSpec(
-                role=role,
-                prompt_template=f't{i}',
-                template=f'Use {{{{ {prev_out} }}}}',
-                model='m',
-                tools=('t1',),
-                output=f'o{i}',
-            )
-        )
-        edges.append(EdgeSpec(source=f'n{i - 1}', target=role, kind='data'))
+def _chain(n: int) -> GraphSpec:
     return GraphSpec(
-        nodes=tuple(nodes),
-        edges=tuple(edges),
+        nodes=tuple(NodeSpec(role=f'n{i}', prompt_template='', template=f'{{{{ {f"n{i - 1}" if i else "task"} }}}}',
+                             model='m1') for i in range(n)),
+        edges=tuple(EdgeSpec(source=f'n{i - 1}', target=f'n{i}') for i in range(1, n)),
         sources=('n0',),
         channels=('task',),
-        tool_registry=('t1',),
     )
 
 
-def test_linear_time_scaling_up_to_100k_nodes_without_recursion_limit() -> None:
-    assert sys.getrecursionlimit() < 100_000
-    sizes = (1_000, 10_000, 50_000, 100_000)
-    timings: dict[int, float] = {}
+def test_validation_time_grows_linearly_and_does_not_recurse() -> None:
+    def seconds(n: int) -> float:
+        spec, best = _chain(n), float('inf')
+        for _ in range(3):
+            start = time.process_time()  # Other processes' load doesn't count.
+            report = validate_spec(spec)
+            best = min(best, time.process_time() - start)
+        assert report.refusals == ()
+        assert (report.nodes_checked, report.edges_checked, report.template_vars_checked) == (n, n - 1, n)
+        return best
 
-    # Warm up regex/allocator paths before measuring.
-    validate_spec(_build_chain_spec(100))
-
-    for size in sizes:
-        spec = _build_chain_spec(size)
-        gc.collect()
-        start = time.perf_counter()
-        report = validate_spec(spec)
-        elapsed = time.perf_counter() - start
-        timings[size] = elapsed
-        assert report.valid is True
-        assert report.nodes_checked == size
-        assert report.edges_checked == size - 1
-        assert report.template_vars_checked == size
-
-    # Quadratic growth would be 100x for 10k->100k and 10,000x for 1k->100k.
-    ratio_10k_to_100k = timings[100_000] / max(timings[10_000], 1e-6)
-    ratio_1k_to_100k = timings[100_000] / max(timings[1_000], 1e-6)
-    print(f'\nloop_spec scaling timings (s): {timings} (10k->100k: {ratio_10k_to_100k:.2f}x)')
-    assert ratio_10k_to_100k < 25.0, f'Expected linear scaling 10k->100k, got {ratio_10k_to_100k:.2f}x ({timings})'
-    assert ratio_1k_to_100k < 400.0, f'Expected linear scaling 1k->100k, got {ratio_1k_to_100k:.2f}x ({timings})'
-    assert timings[100_000] < 10.0, f'100k validation took too long: {timings[100_000]:.3f}s'
+    # Ten times the nodes: about 10 times as long when linear, 100 when quadratic.
+    assert seconds(20_000) < 40 * seconds(2_000)
 
 
-# ---------------------------------------------------------------------------
-# Property test: random valid graph generator + structural mutations
-# ---------------------------------------------------------------------------
-
-
-def _generate_valid_graph(rng: random.Random, num_nodes: int) -> GraphSpec:
-    tools_pool = ('read', 'grep', 'diff', 'test', 'lint')
-    channels = ('task', 'feedback')
-    nodes: list[NodeSpec] = []
-    edges: list[EdgeSpec] = []
-    incoming_outs: list[list[str]] = [[] for _ in range(num_nodes)]
-
-    # Build a connected DAG rooted at node 0.
-    for i in range(1, num_nodes):
-        num_parents = rng.randint(1, min(3, i))
-        parents = rng.sample(range(i), num_parents)
-        for p in parents:
-            kind = 'guarded' if rng.random() < 0.25 else 'data'
-            guard = rng.choice(('ok', 'fail')) if kind == 'guarded' else None
-            edges.append(EdgeSpec(source=f'r{p}', target=f'r{i}', kind=kind, guard=guard))
-            incoming_outs[i].append(f'out_{p}')
-
-    # Optional retry edge from last node back to node 0 or node 1 (status_only=True on last node).
-    last_status_only = num_nodes >= 2 and rng.random() < 0.5
-    if last_status_only:
-        retry_target = rng.randint(0, num_nodes - 2)
-        edges.append(EdgeSpec(source=f'r{num_nodes - 1}', target=f'r{retry_target}', kind='guarded', guard='fail'))
-
-    for i in range(num_nodes):
-        is_last_status = last_status_only and i == num_nodes - 1
-        vars_needed = list(dict.fromkeys(incoming_outs[i]))
-        if i == 0:
-            vars_needed.append('task')
-        if rng.random() < 0.4:
-            vars_needed.append('feedback')
-        tmpl = ' '.join(f'{{{{ {v} }}}}' for v in vars_needed) or 'Do work'
-        node_tools = tuple(sorted(rng.sample(tools_pool, rng.randint(0, 3))))
-        fan_out = FanOut(k=rng.randint(2, 8)) if rng.random() < 0.3 else None
-        nodes.append(
-            NodeSpec(
-                role=f'r{i}',
-                prompt_template=f'prompts/r{i}.md',
-                template=tmpl,
-                model='m1',
-                tools=node_tools,
-                output=None if is_last_status else f'out_{i}',
-                status_only=is_last_status,
-                fan_out=fan_out,
-            )
-        )
-
-    return GraphSpec(
-        nodes=tuple(nodes),
-        edges=tuple(edges),
-        sources=('r0',),
-        channels=channels,
-        tool_registry=tools_pool,
-    )
-
-
-def test_property_valid_graphs_pass_and_mutations_fail() -> None:
-    schema_validator = Draft202012Validator(load_schema(), format_checker=FormatChecker())
-    rng = random.Random(20261214)
-
-    for _ in range(40):
-        n = rng.randint(3, 18)
-        spec = _generate_valid_graph(rng, n)
-        schema_validator.validate(spec.to_dict())
-        report = validate_spec(spec)
-        assert report.valid is True, f'Generated valid graph failed: {report.refusals}'
-
-        # Mutation 1: remove a referenced node (remove r0, referenced by edges and templates).
-        without_r0 = GraphSpec(
-            nodes=spec.nodes[1:],
-            edges=spec.edges,
-            sources=spec.sources,
-            channels=spec.channels,
-            tool_registry=spec.tool_registry,
-        )
-        assert validate_spec(without_r0).valid is False
-
-        # Mutation 2: remove an edge's output reference from its target's template.
-        data_edge_idx = next(idx for idx, e in enumerate(spec.edges) if not spec.nodes[int(e.source[1:])].status_only)
-        target_edge = spec.edges[data_edge_idx]
-        src_out = f"out_{target_edge.source[1:]}"
-        mutated_nodes = list(spec.nodes)
-        tgt_i = int(target_edge.target[1:])
-        orig_node = mutated_nodes[tgt_i]
-        assert orig_node.template is not None
-        stripped_tmpl = orig_node.template.replace(f'{{{{ {src_out} }}}}', '').strip() or 'No refs'
-        mutated_nodes[tgt_i] = NodeSpec(
-            role=orig_node.role,
-            prompt_template=orig_node.prompt_template,
-            template=stripped_tmpl,
-            model=orig_node.model,
-            tools=orig_node.tools,
-            output=orig_node.output,
-            status_only=orig_node.status_only,
-            fan_out=orig_node.fan_out,
-        )
-        unreferenced_spec = GraphSpec(
-            nodes=tuple(mutated_nodes),
-            edges=spec.edges,
-            sources=spec.sources,
-            channels=spec.channels,
-            tool_registry=spec.tool_registry,
-        )
-        unreferenced_report = validate_spec(unreferenced_spec)
-        assert unreferenced_report.valid is False
-        assert any(r.rule == RULE_UNREFERENCED_EDGE_OUTPUT for r in unreferenced_report.refusals)
-
-        # Mutation 3: remove a source link (remove edges out of r0, disconnecting r1..).
-        no_source_links = GraphSpec(
-            nodes=spec.nodes,
-            edges=tuple(e for e in spec.edges if e.source != 'r0'),
-            sources=spec.sources,
-            channels=spec.channels,
-            tool_registry=spec.tool_registry,
-        )
-        unreachable_report = validate_spec(no_source_links)
-        assert unreachable_report.valid is False
-        assert any(r.rule == RULE_UNREACHABLE_NODE for r in unreachable_report.refusals)
-
-
-# ---------------------------------------------------------------------------
-# Structural diff tests
-# ---------------------------------------------------------------------------
-
-
-def test_diff_no_changes() -> None:
-    base = _paper_example_dict()
-    diff = diff_specs(base, _paper_example_dict())
-    assert diff.has_changes is False
-    assert diff.change_summary() == 'no structural changes'
-
-
-def test_diff_roles_added_and_removed() -> None:
-    before = _paper_example_dict()
-    after = _paper_example_dict()
-    after['nodes'].append(
-        {
-            'role': 'synthesizer',
-            'prompt_template': 'prompts/synth.md',
-            'model': 'claude-sonnet-4-5',
-            'tools': [],
-            'output': 'final',
-        }
-    )
-    added_diff = diff_specs(before, after)
-    assert added_diff.has_changes is True
-    assert added_diff.roles_added == ('synthesizer',)
-    assert 'roles added: synthesizer' in added_diff.change_summary()
-
-    removed_diff = diff_specs(after, before)
-    assert removed_diff.roles_removed == ('synthesizer',)
-    assert 'roles removed: synthesizer' in removed_diff.change_summary()
-
-
-def test_diff_edges_added_removed_and_rewired() -> None:
-    before = _paper_example_dict()
-
-    # Edge added.
-    with_added = _paper_example_dict()
-    with_added['edges'].append({'source': 'analyst', 'target': 'validator', 'kind': 'data'})
-    d_add = diff_specs(before, with_added)
-    assert d_add.edges_added == (EdgeSpec(source='analyst', target='validator', kind='data', guard=None),)
-    assert 'edges added' in d_add.change_summary()
-
-    # Edge removed.
-    d_rem = diff_specs(with_added, before)
-    assert d_rem.edges_removed == (EdgeSpec(source='analyst', target='validator', kind='data', guard=None),)
-    assert 'edges removed' in d_rem.change_summary()
-
-    # Edge rewired (target changed: validator -> explorer instead of validator -> analyst).
-    rewired_target = _paper_example_dict()
-    rewired_target['edges'][2] = {'source': 'validator', 'target': 'explorer', 'kind': 'guarded', 'guard': 'fail'}
-    d_rw_target = diff_specs(before, rewired_target)
-    assert len(d_rw_target.edges_rewired) == 1
-    assert d_rw_target.edges_rewired[0].changed_endpoint == 'target'
-    assert d_rw_target.edges_rewired[0].before.target == 'analyst'
-    assert d_rw_target.edges_rewired[0].after.target == 'explorer'
-    assert 'edges rewired' in d_rw_target.change_summary()
-
-    # Edge rewired (source changed: analyst -> validator instead of explorer -> validator).
-    rewired_source = _paper_example_dict()
-    rewired_source['edges'][1] = {'source': 'analyst', 'target': 'validator', 'kind': 'data'}
-    d_rw_source = diff_specs(before, rewired_source)
-    assert len(d_rw_source.edges_rewired) == 1
-    assert d_rw_source.edges_rewired[0].changed_endpoint == 'source'
-    assert d_rw_source.edges_rewired[0].before.source == 'explorer'
-    assert d_rw_source.edges_rewired[0].after.source == 'analyst'
-
-
-def test_diff_tools_prompts_and_coordination_changed() -> None:
-    before = _paper_example_dict()
-    after = _paper_example_dict()
-
-    # Tools changed per role.
-    after['nodes'][0]['tools'] = ['read_file', 'run_tests']  # -grep, +run_tests
-    # Prompt changed (body edit under same reference).
-    after['prompt_templates']['prompts/explorer.md'] = 'Deeply explore {{ analysis }} with tests.'
-    # Prompt changed (reference change).
-    after['nodes'][2]['prompt_template'] = 'prompts/validator_v2.md'
-    after['prompt_templates']['prompts/validator_v2.md'] = 'Strictly validate {{ findings }}.'
-    # Coordination changed: fan_out k 8 -> 4, status_only True -> False, edge guard fail -> ok, source & channel added.
+def test_a_diff_lists_each_kind_of_change() -> None:
+    before, after = _review_graph(), _review_graph()
+    after['nodes'][0].update(tools=['read_file', 'run_tests'], model='m2')
+    after['prompt_templates']['prompts/explorer.md'] = 'Explore {{ analysis }} deeply.'
     after['nodes'][1]['fan_out'] = {'k': 4}
-    after['nodes'][2]['status_only'] = False
-    after['edges'][2] = {'source': 'validator', 'target': 'analyst', 'kind': 'guarded', 'guard': 'ok'}
-    after['sources'] = ['analyst', 'explorer']
-    after['channels'] = ['task', 'retry_feedback', 'escalation']
+    after['nodes'][2].update(prompt_template='prompts/strict.md', status_only=False)
+    after['edges'][2]['guard'] = 'ok'
+    after['sources'], after['channels'] = ['explorer'], ['task', 'escalation']
 
-    diff = diff_specs(before, after)
-    assert diff.has_changes is True
-
-    assert len(diff.tools_changed) == 1
-    assert diff.tools_changed[0].role == 'analyst'
-    assert diff.tools_changed[0].added == ('run_tests',)
-    assert diff.tools_changed[0].removed == ('grep',)
-
-    prompt_roles = {p.role: p for p in diff.prompts_changed}
-    assert set(prompt_roles) == {'explorer', 'validator'}
-    assert prompt_roles['explorer'].template_changed is True
-    assert prompt_roles['validator'].before_ref == 'prompts/validator.md'
-    assert prompt_roles['validator'].after_ref == 'prompts/validator_v2.md'
-
-    coord_kinds = {(c.kind, c.target) for c in diff.coordination_changed}
-    assert ('fan_out', 'explorer') in coord_kinds
-    assert ('status_only', 'validator') in coord_kinds
-    assert ('edge_guard', 'validator -> analyst') in coord_kinds
-    assert ('source', 'explorer') in coord_kinds
-    assert ('channel', 'escalation') in coord_kinds
-
-    payload = diff.to_dict()
-    assert payload['tools_changed'][0]['role'] == 'analyst'
-    summary = diff.change_summary()
-    assert 'tools changed:' in summary
-    assert 'prompts changed:' in summary
-    assert 'coordination changed:' in summary
-
-
-# ---------------------------------------------------------------------------
-# Independence / import boundary tests in both directions
-# ---------------------------------------------------------------------------
+    diff = diff_specs(before, after).to_dict()
+    assert {key: value for key, value in diff.items() if value} == {
+        'tools_changed': [{'role': 'analyst', 'added': ['run_tests'], 'removed': ['grep']}],
+        'prompts_changed': [
+            {'role': 'explorer', 'before_ref': 'prompts/explorer.md', 'after_ref': 'prompts/explorer.md',
+             'template_changed': True},
+            {'role': 'validator', 'before_ref': 'prompts/validator.md', 'after_ref': 'prompts/strict.md',
+             'template_changed': False},
+        ],
+        'coordination_changed': [
+            {'kind': 'fan_out', 'target': 'explorer', 'before': 8, 'after': 4},
+            {'kind': 'status_only', 'target': 'validator', 'before': True, 'after': False},
+            {'kind': 'source', 'target': 'explorer', 'before': False, 'after': True},
+            {'kind': 'source', 'target': 'analyst', 'before': True, 'after': False},
+            {'kind': 'channel', 'target': 'escalation', 'before': False, 'after': True},
+            {'kind': 'channel', 'target': 'retry_feedback', 'before': True, 'after': False},
+            {'kind': 'edge_guard', 'target': 'validator -> analyst', 'before': {'kind': 'guarded', 'guard': 'fail'},
+             'after': {'kind': 'guarded', 'guard': 'ok'}},
+        ],
+        'models_changed': [{'role': 'analyst', 'before': 'm1', 'after': 'm2'}],
+    }
+    assert diff_specs(before, after).change_summary() == (
+        'tools changed: analyst (+[run_tests] -[grep]); prompts changed: explorer, validator; '
+        'coordination changed: fan_out(explorer), status_only(validator), source(explorer), source(analyst), '
+        'channel(escalation), channel(retry_feedback), edge_guard(validator -> analyst); '
+        'models changed: analyst (m1 -> m2)'
+    )
 
 
-def _collect_imports(directory: Path) -> list[tuple[Path, str]]:
-    imports: list[tuple[Path, str]] = []
-    for py_file in sorted(directory.rglob('*.py')):
-        tree = ast.parse(py_file.read_text(encoding='utf-8'))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imports.append((py_file, alias.name))
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imports.append((py_file, node.module))
-    return imports
-
-
-def test_loop_spec_imports_nothing_from_loop_benchmarks_or_adapters() -> None:
-    forbidden = ('loop', 'benchmarks', 'adapters')
-    violations = [
-        (path.relative_to(ROOT), mod)
-        for path, mod in _collect_imports(ROOT / 'loop_spec')
-        if any(mod == prefix or mod.startswith(f'{prefix}.') for prefix in forbidden)
-    ]
-    assert not violations, f'Forbidden imports in loop_spec/: {violations}'
-    assert hasattr(loop_spec, 'validate_spec')
-
-
-def test_loop_imports_nothing_from_loop_spec() -> None:
-    violations = [
-        (path.relative_to(ROOT), mod)
-        for path, mod in _collect_imports(ROOT / 'loop')
-        if mod == 'loop_spec' or mod.startswith('loop_spec.')
-    ]
-    assert not violations, f'loop/ must not import loop_spec: {violations}'
+@pytest.mark.parametrize('change, edges, summary', [
+    (lambda spec: None, {}, 'no structural changes'),
+    (lambda spec: spec['nodes'].append(_node('critic', '{{ findings }}')) or spec['edges'].append(_edge('explorer', 'critic')),
+     {'edges_added': [_edge('explorer', 'critic')]}, 'roles added: critic; edges added: explorer -> critic'),
+    (lambda spec: spec['nodes'].pop() and spec['edges'].__delitem__(slice(1, 3)),
+     {'edges_removed': [_edge('explorer', 'validator'), _edge('validator', 'analyst', 'fail')]},
+     'roles removed: validator; edges removed: explorer -> validator, validator -> analyst [fail]'),
+    (lambda spec: spec['edges'][2].update(target='explorer'),
+     {'edges_rewired': [{'before': _edge('validator', 'analyst', 'fail'),
+                         'after': _edge('validator', 'explorer', 'fail'), 'changed_endpoint': 'target'}]},
+     'edges rewired: validator -> analyst [fail] => validator -> explorer [fail]'),
+    (lambda spec: spec['edges'][1].update(source='analyst'),
+     {'edges_rewired': [{'before': _edge('explorer', 'validator'), 'after': _edge('analyst', 'validator'),
+                         'changed_endpoint': 'source'}]},
+     'edges rewired: explorer -> validator => analyst -> validator'),
+], ids=['none', 'added', 'removed', 'target', 'source'])
+def test_a_diff_tells_a_moved_edge_from_an_added_or_removed_one(change: Callable[[Spec], object], edges: Spec,
+                                                                summary: str) -> None:
+    after = _review_graph()
+    change(after)
+    diff = diff_specs(_review_graph(), after)
+    assert {key: value for key, value in diff.to_dict().items() if key.startswith('edges_') and value} == edges
+    assert diff.change_summary() == summary

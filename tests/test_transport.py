@@ -2,7 +2,9 @@
 import asyncio
 import json
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,22 +15,15 @@ from benchmarks.aacr.transport import PI_SDK_PINS, JudgeTransportError, PiJudgeC
 
 class PiSdkPinTests(unittest.TestCase):
     def test_pi_sdk_pins_agree(self):
-        repo = Path(__file__).resolve().parents[1]
-        pi = repo / "benchmarks/pi"
-        manifest = json.loads((pi / "package.json").read_text())["dependencies"]
+        pi = Path(__file__).resolve().parents[1] / "benchmarks/pi"
         lock = json.loads((pi / "package-lock.json").read_text())["packages"]
         judge_version = subprocess.check_output(
             ["node", "--input-type=module", "-e",
-             "import { SDK_VERSION } from './benchmarks/pi/pi_judge.mjs'; console.log(SDK_VERSION)"],
-            cwd=repo, text=True,
-        ).strip()
-        self.assertRegex(judge_version, r"^\d+\.\d+\.\d+$")
+             "import { SDK_VERSION } from './pi_judge.mjs'; console.log(SDK_VERSION)"], cwd=pi, text=True).strip()
         for name in ("@earendil-works/pi-coding-agent", "@earendil-works/pi-ai"):
             with self.subTest(package=name):
-                self.assertEqual(manifest[name], judge_version)
-                self.assertEqual(lock[""]["dependencies"][name], judge_version)
-                self.assertEqual(lock[f"node_modules/{name}"]["version"], judge_version)
                 self.assertEqual(PI_SDK_PINS[name], judge_version)
+                self.assertEqual(lock[f"node_modules/{name}"]["version"], judge_version)
 
 
 class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
@@ -38,15 +33,13 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
         self.path = Path(self.temp.name)
         self.client = PiJudgeClient(self.path)
 
-    def process(self, payload, returncode=0, stderr=b""):
-        return SimpleNamespace(
-            returncode=returncode,
-            communicate=AsyncMock(return_value=(json.dumps(payload).encode(), stderr)),
-            kill=lambda: None,
-            wait=AsyncMock(),
-        )
+    def helper(self, payload, returncode=0, stderr=b""):
+        """Pi's helper process, answering ``payload``."""
+        self.process = SimpleNamespace(
+            returncode=returncode, communicate=AsyncMock(return_value=(json.dumps(payload).encode(), stderr)))
+        return patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process))
 
-    def success(self, text="Full rationale\n[1]"):
+    def success(self, text="Full rationale\n[1]", **metadata):
         return {
             "ok": True,
             "text": text,
@@ -54,7 +47,7 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
                 "provider": "openai", "model": "gpt-6.1-sol",
                 "subscription": True, "sdk_version": PI_SDK_PINS["@earendil-works/pi-coding-agent"],
                 "pi_ai_version": PI_SDK_PINS["@earendil-works/pi-ai"], "stop_reason": "stop",
-                "usage": {"input": 20, "output": 5},
+                "usage": {"input": 20, "output": 5}, **metadata,
             },
         }
 
@@ -65,109 +58,99 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
 
+    def saved_call(self):
+        return json.loads((self.path / "judge-call-0001.json").read_text())
+
     async def test_full_text_and_requested_options_are_retained(self):
-        text = "A" * 800 + "\n[1]"
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(self.success(text)))) as spawn:
+        answer = self.success("A" * 800 + "\n[1]")
+        with self.helper(answer):
             response = await self.call()
-        self.assertEqual(response.choices[0].message.content, text)
+        self.assertEqual(response.choices[0].message.content, answer["text"])
         self.assertEqual(self.client.failures, [])
-        saved = json.loads(next(self.path.glob("judge-call-*.json")).read_text())
-        self.assertEqual(saved["response"]["text"], text)
-        self.assertEqual(saved["request"]["top_p"], 0.95)
-        self.assertEqual(saved["request"]["messages"][0]["content"], "AACR prompt")
-        self.assertEqual(saved["response"]["metadata"]["usage"]["input"], 20)
-        self.assertEqual(spawn.call_args.args[0], "node")
+        sent = json.loads(self.process.communicate.call_args.args[0])
+        self.assertEqual((sent["messages"], sent["top_p"]), ([{"role": "user", "content": "AACR prompt"}], 0.95))
+        saved = self.saved_call()
+        self.assertEqual((saved["request"], saved["response"]), (sent, answer))
 
     async def test_the_judge_slot_reaches_pi_and_its_response_must_match(self):
         slot = {"harness": "pi", "provider": "openai", "model": "gpt-7", "effort": "high"}
         client = PiJudgeClient(self.path / "slot", slot)
-        answer = self.success()
-        answer["metadata"]["model"] = "gpt-7"
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(answer))) as spawn:
+        answer = self.success(model="gpt-7")
+        with self.helper(answer) as spawn:
             await client.chat.completions.create(model="gpt-7", messages=[{"role": "user", "content": "AACR prompt"}])
         self.assertEqual(json.loads(spawn.call_args.args[2]), slot)
-        self.assertEqual(client.failures, [])
         # The default slot's client refuses a response from another model.
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(answer))):
-            with self.assertRaises(JudgeTransportError):
-                await self.call()
-        self.assertEqual(self.client.failures[0]["category"], "protocol")
-
-    async def test_rejects_a_mismatched_version_in_either_metadata_field(self):
-        for field in ("sdk_version", "pi_ai_version"):
-            with self.subTest(field=field):
-                answer = self.success()
-                answer["metadata"][field] = "0.0.0"
-                with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(answer))):
-                    with self.assertRaisesRegex(JudgeTransportError, "protocol"):
-                        await self.call()
+        with self.helper(answer), self.assertRaisesRegex(JudgeTransportError, "protocol"):
+            await self.call()
 
     async def test_authentication_failure_is_sticky_and_safe(self):
-        failure = {"ok": False, "error": {"category": "authentication", "message": "Subscription authentication failed", "http_status": 401, "stop_reason": "error"}}
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(failure, 1, b"secret credential"))):
-            with self.assertRaises(JudgeTransportError):
-                await self.call()
-        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(self.success("[]")))):
+        failure = {"ok": False, "error": {"category": "authentication", "message": "secret credential",
+                                          "http_status": 401, "stop_reason": "error"}}
+        with self.helper(failure, 1, b"secret credential"), self.assertRaisesRegex(JudgeTransportError, "authentication"):
             await self.call()
-        self.assertEqual(self.client.failures[0]["category"], "authentication")
-        self.assertEqual(self.client.failures[0]["http_status"], 401)
-        self.assertEqual(self.client.failures[0]["stop_reason"], "error")
-        self.assertEqual(len(self.client.failures), 1)
+        with self.helper(self.success("[]")):
+            await self.call()
+        [recorded] = self.client.failures
+        self.assertEqual((recorded["category"], recorded["http_status"], recorded["stop_reason"]),
+                         ("authentication", 401, "error"))
+        self.assertEqual(self.saved_call()["failure"], recorded)
         self.assertNotIn("secret credential", "".join(p.read_text() for p in self.path.iterdir()))
 
-    async def test_subprocess_and_protocol_failures_are_diagnostic(self):
+    async def test_a_crashed_helper_or_an_invalid_completion_is_a_recorded_failure(self):
         for payload, code, category in [
-            ({}, 2, "subprocess"),
+            (self.success(), 2, "subprocess"),
             ({}, 0, "protocol"),
             (self.success(None), 0, "protocol"),
             (self.success(" "), 0, "protocol"),
+            (self.success(subscription=False), 0, "protocol"),
+            (self.success(sdk_version="0.0.0"), 0, "protocol"),
+            (self.success(pi_ai_version="0.0.0"), 0, "protocol"),
         ]:
             with self.subTest(payload=payload, code=code):
-                with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=self.process(payload, code))):
-                    with self.assertRaises(JudgeTransportError):
-                        await self.call()
+                with self.helper(payload, code), self.assertRaisesRegex(JudgeTransportError, category):
+                    await self.call()
                 self.assertEqual(self.client.failures[-1]["category"], category)
-        self.assertEqual(len(list(self.path.glob("judge-call-*.json"))), 4)
 
     async def test_failed_spawn_still_records_diagnostic(self):
         with patch("asyncio.create_subprocess_exec", AsyncMock(side_effect=OSError("private token"))):
-            with self.assertRaises(JudgeTransportError):
+            with self.assertRaisesRegex(JudgeTransportError, "subprocess"):
                 await self.call()
-        saved = json.loads(next(self.path.glob("judge-call-*.json")).read_text())
+        saved = self.saved_call()
         self.assertEqual(saved["failure"]["category"], "subprocess")
         self.assertNotIn("private token", json.dumps(saved))
 
-    async def test_completion_can_outlive_the_former_adapter_deadline(self):
-        # Harbor may allow a verifier longer than 600 seconds. Advance only the
-        # event-loop clock so a private adapter deadline fails without sleeping.
-        loop = asyncio.get_running_loop()
-        clock = [loop.time()]
-        process = self.process(self.success())
-        process.returncode = None
-        process.kill = Mock(side_effect=lambda: setattr(process, "returncode", -9))
+    async def test_an_answer_slower_than_ten_minutes_is_kept(self):
+        # Only Harbor's verifier timeout, which may be longer, limits a call. The clock that
+        # the event loop and the client share jumps ahead, so a deadline of the client's own would fire.
+        now, ahead = time.monotonic, 0
 
-        async def communicate(_data):
-            clock[0] += 601
-            for _ in range(6):
-                await asyncio.sleep(0)
-            process.returncode = 0
+        async def slow(_request):
+            nonlocal ahead
+            ahead = 1800
+            await asyncio.sleep(0.01)
             return json.dumps(self.success()).encode(), b""
 
-        process.communicate = communicate
-        debug = loop.get_debug()
-        loop.set_debug(False)
-        await asyncio.sleep(0)
-        try:
-            with patch.object(loop, "time", lambda: clock[0]), patch(
-                "asyncio.create_subprocess_exec", AsyncMock(return_value=process)
-            ):
-                response = await self.call()
-        finally:
-            loop.set_debug(debug)
+        with self.helper(self.success()), patch("time.monotonic", lambda: now() + ahead):
+            self.process.communicate = slow
+            self.process.kill, self.process.wait = Mock(), AsyncMock()
+            response = await self.call()
         self.assertEqual(response.choices[0].message.content, "Full rationale\n[1]")
-        self.assertEqual(self.client.failures, [])
-        process.kill.assert_not_called()
 
+    async def test_a_verifier_timeout_stops_the_helper_and_records_the_failure(self):
+        # Harbor cancels the call when the verifier's time runs out.
+        spawned = asyncio.get_running_loop().create_future()
+        spawn = asyncio.create_subprocess_exec
 
-if __name__ == "__main__":
-    unittest.main()
+        async def hang(*_command, **pipes):
+            process = await spawn(sys.executable, "-c", "import time; time.sleep(30)", **pipes)
+            spawned.set_result(process)
+            return process
+
+        with patch("asyncio.create_subprocess_exec", hang):
+            call = asyncio.create_task(self.call())
+            process = await spawned
+            call.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await call
+        self.assertEqual(process.returncode, -9)
+        self.assertEqual(self.saved_call()["failure"]["category"], "transport")

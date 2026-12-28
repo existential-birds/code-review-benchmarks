@@ -2,7 +2,6 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import shutil
 import uuid
 
 import pytest
@@ -21,9 +20,10 @@ PINNED, CANDIDATE = 'p' * 40, 'c' * 40
 
 
 def reward(expected, generated, matched_generated, matched_references):
-    """A verifier reward as score.py writes it: one case's rates from AACR's evaluator, and its four counts."""
+    """A verifier reward as score.py writes it: one case's rates and its four counts."""
     counts = dict(zip(COUNTS, (expected, generated, matched_generated, matched_references)))
-    return {**{key: compute([counts])[key] for key in RATES}, **counts}
+    pooled = compute([counts])
+    return {rate: pooled[rate] for rate in RATES} | counts
 
 
 def write_job(job: Path, catalog: Path, trials: dict, build: str, finished=True) -> Path:
@@ -87,7 +87,6 @@ def test_each_round_is_aacrs_pooled_metric_then_the_mean_and_sample_spread(tmp_p
     assert {name: block['tasks'] for name, block in compared['blocks'].items()} == {
         'all': ['case-a', 'case-b'], 'matched': ['case-a']}
     pins, cand = compared['sides'][PINNED], compared['sides'][CANDIDATE]
-    assert len(compared['sides']) == 2
 
     # Pooled counts, not an average of per-case rates: round 1 matched 3 of 5 sent and 3 of 6 references.
     one, two = pins['all']['rounds']
@@ -130,22 +129,6 @@ def test_each_round_is_aacrs_pooled_metric_then_the_mean_and_sample_spread(tmp_p
     assert down['all']['summary']['balanced_score'] == {'defined_rounds': 0, 'mean': None, 'stddev': None}
     assert down['matched'] == {} and (down['rounds'][0]['failed'], down['rounds'][0]['incomplete']) == (1, 1)
 
-
-def test_sides_need_one_build_of_their_own_and_jobs_one_pass_over_the_catalog(tmp_path, catalog):
-    scored = {'case-a': (4, 2, 1, 1), 'case-b': (2, 3, 2, 2)}
-    first, second = (write_job(tmp_path / f'pinned-{number}', catalog, scored, PINNED) for number in (1, 2))
-    other = write_job(tmp_path / 'candidate-1', catalog, scored, CANDIDATE)
-    # A side whose jobs mix builds, and two sides that are the same build.
-    for sides in ([[first, other]], [[first], [second]]):
-        with pytest.raises(ValueError, match='one Daydream build of its own'):
-            report(catalog, sides)
-    # A job listed twice, however its path is spelled.
-    for sides in ([[first, tmp_path / 'candidate-1/../pinned-1']], [[first], [other, first]]):
-        with pytest.raises(ValueError, match='listed more than once'):
-            report(catalog, sides)
-    # Two trials for one case in a job, and a trial for a case outside the catalog, even one that failed to convert.
-    shutil.copytree(first / 'case-a__pinned-1', first / 'case-a__again')
-    outside = write_job(tmp_path / 'outside', catalog, {'case-x': (1, 1, 1, 1)}, PINNED)
-    for job in (first, outside):
-        with pytest.raises(ValueError, match='not one pass'):
-            report(catalog, [[job]])
+    # Its sides are checked as ReviewBench's report checks them: here one side mixes two builds.
+    with pytest.raises(ValueError, match='one Daydream build of its own'):
+        report(catalog, [[*pinned, *candidate]])

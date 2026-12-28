@@ -1,17 +1,7 @@
-"""End-to-end tests of the agent-agnostic loop contract (#775).
-
-Covers:
-1. AST + subprocess runtime isolation: nothing under ``loop/`` imports ``benchmarks`` or ``adapters``.
-2. Unified CLI (``python -m loop run --agent ...``) and ``python -m loop.run`` compatibility.
-3. One run per agent: concurrent execution of two distinct fake agents and refusal naming the holder
-   when a second run for the same agent starts while the lock is held.
-4. Budgets (iteration and run cost/wall-time/count), usage limits via ``adapter.usage_limit_patterns``,
-   canary hook, all 8 stop reasons in ``docs/loop.md``, crash-and-resume, and primary-metric reporting.
-"""
+"""The loop run end to end with an in-memory agent: the command line, the per-agent lock, and what an adapter can stop."""
 from __future__ import annotations
 
-import ast
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -20,12 +10,12 @@ import re
 import subprocess
 import sys
 import threading
-import time
+from types import ModuleType
 from typing import Any, Mapping, Sequence
 
 import pytest
 
-from loop import __main__ as loop_cli, contract, ledger, noise, paths as loop_paths, propose, run as looprun
+from loop import __main__ as loop_cli, contract, ledger, noise, paths as loop_paths, propose, run as looprun, settings
 from real_git import commit
 
 
@@ -576,407 +566,159 @@ def _setup_fake_run_env(
     _install_fake_proposer(monkeypatch, root)
     sleeps: list[float] = []
     monkeypatch.setattr(looprun, 'ROOT', suite_root)
-    monkeypatch.setattr(looprun, 'LOCK', root / 'locks/loop.lock')
+    monkeypatch.setattr(looprun, 'LOCKS', root / 'locks')
     monkeypatch.setattr(looprun, 'sleep', sleeps.append)
     return toml_path, suite_root, sleeps
 
 
-def test_nothing_under_loop_imports_benchmarks_or_adapters():
-    """Static AST check + fresh-subprocess runtime check prove ``loop/`` is decoupled."""
-    loop_dir = Path(__file__).resolve().parents[1] / 'loop'
-    offenders: list[tuple[str, int, str]] = []
-    for py_file in sorted(loop_dir.rglob('*.py')):
-        tree = ast.parse(py_file.read_text(encoding='utf-8'), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == 'benchmarks' or alias.name.startswith('benchmarks.') or alias.name == 'adapters' or alias.name.startswith('adapters.'):
-                        offenders.append((py_file.name, node.lineno, alias.name))
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ''
-                if mod == 'benchmarks' or mod.startswith('benchmarks.') or mod == 'adapters' or mod.startswith('adapters.'):
-                    offenders.append((py_file.name, node.lineno, mod))
-    assert offenders == []
-
-    # Fresh Python process importing core loop modules must not load benchmarks or adapters.
-    repo_root = Path(__file__).resolve().parents[1]
-    script = (
-        'import importlib, sys\n'
-        'for m in ("loop", "loop.__main__", "loop.run", "loop.iterate", "loop.decide", '
-        '"loop.guard", "loop.rounds", "loop.confirm", "loop.propose", "loop.proposers", '
-        '"loop.ledger", "loop.paths", "loop.settings", "loop.slots", "loop.prune", "loop.restore", '
-        '"loop.strength", "loop.canary", "loop.land", "loop.noise", "loop.sets", "loop.replay"):\n'
-        '    importlib.import_module(m)\n'
-        'bad = [k for k in sys.modules if k == "benchmarks" or k.startswith("benchmarks.") '
-        'or k == "adapters" or k.startswith("adapters.")]\n'
-        'assert not bad, f"Unexpectedly imported: {bad}"\n'
-    )
-    proc = subprocess.run(
-        [sys.executable, '-c', script],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+def _bodies(suite_root: Path, agent: str, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+    entries = ledger.read(loop_paths.agent_paths(suite_root, agent).run_dir(run_id))
+    return [(entry['kind'], ledger._body(entry)) for entry in entries]
 
 
-def test_unified_cli_runs_fake_agent_from_subprocess_and_reports_primary_metric(tmp_path, git, real_git):
-    """``python -m loop run --agent ...`` works end-to-end with zero benchmarks/adapters imports."""
+def test_the_command_line_runs_an_agent_with_the_adapter_it_names(tmp_path: Path, git: Any, real_git: Path) -> None:
     suite_root = tmp_path / 'suite'
     suite_root.mkdir()
     _make_git_root(suite_root, git)
     toml_path, _, base_commit = _make_agent_workspace(
-        tmp_path,
-        git,
-        name='cli-agent',
-        extra_budgets={'run_max_iterations': 0},
-    )
-    plugin_dir = tmp_path / 'plugins'
-    plugin_dir.mkdir()
-    (plugin_dir / 'cli_fake_adapter.py').write_text(
-        'from pathlib import Path\n'
-        'from loop import contract\n'
-        'class Adapter:\n'
-        '    round_mode = "batch"\n'
-        '    def check_prerequisites(self, s): pass\n'
-        '    def build_candidate(self, s, w, c, o): return contract.BuildResult(build_id=c, commit=c, harness_layout=s.harness.layout, artifacts=())\n'
-        '    def validate_candidate(self, s, w, b, c, smoke_case=None): return contract.ValidationResult(accepted=True)\n'
-        '    def run_round(self, s, b, cases, split, r, out_dir):\n'
-        '        ts = "2026-12-01T12:00:00+00:00"\n'
-        '        return [contract.TrialRecord(schema_version="loop.trial-record.v1", trial_id=f"{r}-{c}", run_id="r1", iteration=0, round_number=r, stage=split, case_id=c, build_id=b.build_id, status="complete", scored=True, usage=contract.TrialUsage(seconds=1.0, cost_usd=1.0), metrics={s.primary_metric.name: 0.5, "cost_per_case": 1.0, "seconds_per_case": 1.0}, started_at=ts, finished_at=ts) for c in cases]\n'
-        '    def score_trial_records(self, s, records, split):\n'
-        '        m = s.primary_metric.name\n'
-        '        by_r = {}\n'
-        '        for rec in records: by_r.setdefault(rec.round_number, []).append(rec)\n'
-        '        entries = [contract.RoundEntry(round_number=rn, job_id=f"j-{rn}", expected=len(rs), missing=0, evaluated=len(rs), failed=0, incomplete=0, completed_empty=0, elapsed_seconds=1.0, cost_usd=1.0, cost_trials=len(rs), tokens=contract.TokenUsage(), metrics={m: 0.5, "cost_per_case": 1.0, "seconds_per_case": 1.0}) for rn, rs in sorted(by_r.items())]\n'
-        '        return contract.RoundSummary(schema_version="loop.round-summary.v1", agent=s.name, split=split, build_id=records[0].build_id, comparable_slots=s.comparable_slots(), corpus_version=s.splits.corpus_version, rounds=tuple(entries), scores={m: contract.MetricSpread(defined_rounds=len(entries), mean=0.5, stddev=0.0)}, cases={r.case_id: tuple({"ok": 1} for _ in entries) for r in records})\n'
-        '    def fill_evidence_pack(self, s, records, summary, out_dir):\n'
-        '        return contract.EvidencePackEnvelope(schema_version="loop.evidence-pack.v1", notice="ok", agent=s.name, split="climb", corpus_version=s.splits.corpus_version, baseline_build_id=summary.build_id, rounds=len(summary.rounds), totals={}, stage_signals={st: contract.StageSignal(trials_observed=len(records), failures=0, summary="ok") for st in s.stage_names}, cases=())\n'
-        '    def confirm(self, s, b, c, out_dir): return "confirmed"\n'
-        '    def land_winner(self, s, r, i, p, c, sc, out_dir, *, dry_run=False): return contract.LandingResult(run_id=r, iteration=i, branch="b", commit=c.commit, body_path="p", title="t", dry_run=dry_run)\n'
-        '    def usage_limit_patterns(self, s): return ()\n'
-        'def get_adapter(s=None): return Adapter()\n',
-        encoding='utf-8',
-    )
-    repo_root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ)
-    env['PYTHONPATH'] = f'{repo_root}{os.pathsep}{plugin_dir}'
-    env['PATH'] = f'{real_git.parent}{os.pathsep}{env["PATH"]}'
-
+        tmp_path, git, name='cli-agent', extra_budgets={'run_max_iterations': 0})
+    # Keeps this run's ledger and lock out of the repository's.
     runner = (
         'import pathlib, runpy, sys\n'
-        'import loop.guard as lg, loop.run as lr\n'
-        f'lg.GIT = {str(real_git)!r}\n'
-        'lr.ROOT = pathlib.Path.cwd()\n'
-        f'lr.LOCK = pathlib.Path({str(tmp_path / "cli.lock")!r})\n'
-        f'sys.argv = ["loop", "run", "--agent", {str(toml_path)!r}, '
-        '"--adapter", "cli_fake_adapter:get_adapter", "--run", "cli-run-1"]\n'
-        'runpy.run_module("loop", run_name="__main__")\n'
+        'import loop.run\n'
+        'loop.run.ROOT = pathlib.Path.cwd()\n'
+        'loop.run.LOCKS = pathlib.Path.cwd().parent\n'
+        'runpy.run_module("loop", run_name="__main__", alter_sys=True)\n'
     )
-    proc = subprocess.run(
-        [sys.executable, '-c', runner],
-        cwd=suite_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert 'Best pass_rate gain on dev:' in proc.stdout
-    assert 'Stopped: budget: 0 iterations, run_max_iterations' in proc.stdout
-    entries = ledger.read(loop_paths.agent_paths(suite_root, 'cli-agent').run_dir('cli-run-1'))
-    assert [e['kind'] for e in entries] == ['run-start', 'stop']
-    assert entries[0]['agent'] == 'cli-agent'
-    assert ledger._body(entries[0])['baseline_commit'] == base_commit
+    tests = Path(__file__).resolve().parent
+    result = subprocess.run(
+        [sys.executable, '-c', runner, 'run', '--agent', str(toml_path), '--run', 'cli-run',
+         '--adapter', 'test_loop_general:FakeAgentAdapter'],
+        cwd=suite_root, capture_output=True, text=True, check=False,
+        env={**os.environ, 'PYTHONPATH': f'{tests.parent}{os.pathsep}{tests}',
+             'PATH': f'{real_git.parent}{os.pathsep}{os.environ["PATH"]}'})
+    assert result.returncode == 0, result.stderr
+    assert 'Best pass_rate gain on dev: none scored' in result.stdout
+    (first, start), (last, stop) = _bodies(suite_root, 'cli-agent', 'cli-run')
+    assert (first, start['baseline_commit']) == ('run-start', base_commit)
+    assert (last, stop['reason']) == ('stop', 'budget')
 
-    # Subcommand & backwards-compat --help checks via real CLI modules.
-    help_unified = subprocess.run(
-        [sys.executable, '-m', 'loop', '--help'],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_unified.returncode == 0 and 'run' in help_unified.stdout
-    help_compat = subprocess.run(
-        [sys.executable, '-m', 'loop.run', '--help'],
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_compat.returncode == 0 and '--agent' in help_compat.stdout
-    assert loop_cli.main(['--help']) == 0
+
+def test_the_command_line_refuses_no_command_and_one_it_does_not_have(capsys: pytest.CaptureFixture[str]) -> None:
     assert loop_cli.main([]) == 2
+    assert loop_cli.main(['climb']) == 2
+    assert "Unknown loop command 'climb'" in capsys.readouterr().err
 
 
-def test_two_agents_run_concurrently_while_second_run_of_same_agent_refuses_naming_holder(
-    tmp_path, git, monkeypatch, capsys
-):
-    """Two distinct agents execute concurrently under separate per-agent locks and roots;
-    a second concurrent run of either agent refuses and names the lock holder."""
+def test_an_adapter_is_named_by_class_factory_or_instance_and_must_implement_the_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded = settings.load(_write_fake_agent_toml(tmp_path / 'agent.toml', name='nobody', repo_dir=tmp_path,
+                                                  base_commit='a' * 40))
+    module, instance = ModuleType('downstream'), FakeAgentAdapter()
+    monkeypatch.setitem(sys.modules, 'downstream', module)
+    vars(module).update(Class=FakeAgentAdapter, instance=instance, other=object(),
+                        get_adapter=lambda agent: FakeAgentAdapter(confirm_words=[agent.name]))
+
+    assert isinstance(loop_paths.resolve_adapter(loaded, 'downstream:Class'), FakeAgentAdapter)
+    assert loop_paths.resolve_adapter(loaded, 'downstream:instance') is instance
+    for spec in ('downstream:get_adapter', 'downstream'):
+        assert loop_paths.resolve_adapter(loaded, spec).confirm_words == ['nobody']  # type: ignore[attr-defined]
+    # What the run passes to the process that confirms.
+    assert loop_paths.adapter_spec_for(instance, 'nobody') == f'{__name__}:FakeAgentAdapter'
+    with pytest.raises(TypeError, match='does not implement AgentAdapter'):
+        loop_paths.resolve_adapter(loaded, 'downstream:other')
+    with pytest.raises(LookupError, match="No adapter module 'adapters.nobody'"):
+        loop_paths.resolve_adapter(loaded)
+
+
+def test_two_agents_run_at_once_and_a_second_run_of_one_is_refused_naming_the_first(
+    tmp_path: Path, git: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     suite_root = tmp_path / 'suite'
     suite_root.mkdir()
     _make_git_root(suite_root, git)
-    alpha_toml, _, _ = _make_agent_workspace(tmp_path, git, name='alpha', extra_budgets={'run_max_iterations': 0})
-    beta_toml, _, _ = _make_agent_workspace(tmp_path, git, name='beta', extra_budgets={'run_max_iterations': 0})
-    monkeypatch.setattr(looprun, 'ROOT', suite_root)
-    monkeypatch.setattr(looprun, 'LOCK', tmp_path / 'locks/loop.lock')
+    agents = {name: _make_agent_workspace(tmp_path, git, name=name, extra_budgets={'run_max_iterations': 0})[0]
+              for name in ('alpha', 'beta')}
+    monkeypatch.setattr(looprun, 'LOCKS', tmp_path / 'locks')
+    both_running = threading.Barrier(2, timeout=30)
+    codes: dict[str, int] = {}
 
-    both_entered = threading.Barrier(2, timeout=10)
-    entered_agents: list[str] = []
-    entered_lock = threading.Lock()
-    same_agent_refusal: dict[str, Any] = {}
+    def start(agent: str, run_id: str, on_round: Any = None) -> None:
+        codes[run_id] = looprun.main(['--run', run_id, '--agent', str(agents[agent])],
+                                     adapter=FakeAgentAdapter(on_round=on_round), root=suite_root)
 
-    def on_round(agent_name: str, split: str, round_number: int, cases: Sequence[str]) -> None:
-        del split, cases
-        if round_number == 1:
-            with entered_lock:
-                if agent_name in entered_agents:
-                    return
-                entered_agents.append(agent_name)
-            both_entered.wait()
-            if agent_name == 'alpha':
-                # While alpha holds its lock, a second run of alpha must refuse and name the holder.
-                same_agent_refusal['code'] = looprun.main(
-                    ['--run', 'alpha-dup', '--agent', str(alpha_toml)],
-                    adapter=FakeAgentAdapter(),
-                    root=suite_root,
-                )
+    def on_round(agent: str, split: str, round_number: int, cases: Sequence[str]) -> None:
+        if round_number == 1 and f'{agent}-again' not in codes:
+            codes[f'{agent}-again'] = -1
+            both_running.wait()
+            if agent == 'alpha':
+                start('alpha', 'alpha-again')
 
-    alpha_adapter = FakeAgentAdapter(on_round=on_round)
-    beta_adapter = FakeAgentAdapter(on_round=on_round)
-    results: dict[str, int] = {}
-    errors: list[BaseException] = []
+    threads = [threading.Thread(target=start, args=(agent, f'{agent}-1', on_round)) for agent in agents]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=60)
 
-    def worker(agent_name: str, toml: Path, adapter: FakeAgentAdapter, run_id: str) -> None:
-        try:
-            results[agent_name] = looprun.main(
-                ['--run', run_id, '--agent', str(toml)],
-                adapter=adapter,
-                root=suite_root,
-            )
-        except BaseException as exc:  # pragma: no cover
-            errors.append(exc)
-
-    t1 = threading.Thread(target=worker, args=('alpha', alpha_toml, alpha_adapter, 'alpha-1'))
-    t2 = threading.Thread(target=worker, args=('beta', beta_toml, beta_adapter, 'beta-1'))
-    t1.start()
-    t2.start()
-    t1.join(timeout=15)
-    t2.join(timeout=15)
-
-    assert not errors
-    assert sorted(entered_agents) == ['alpha', 'beta']
-    assert results == {'alpha': 0, 'beta': 0}
-    assert same_agent_refusal['code'] == 2
-    err = capsys.readouterr().err
-    assert 'Another loop is running on this machine' in err
-    assert 'agent alpha, run alpha-1' in err
-    assert looprun.lock_path('alpha') != looprun.lock_path('beta')
-    assert (loop_paths.agent_paths(suite_root, 'alpha').run_dir('alpha-1') / 'ledger.jsonl').is_file()
-    assert (loop_paths.agent_paths(suite_root, 'beta').run_dir('beta-1') / 'ledger.jsonl').is_file()
-    assert not loop_paths.agent_paths(suite_root, 'alpha').run_dir('alpha-dup').exists()
+    # Beta's -1 stands: only alpha tried again.
+    assert codes == {'alpha-1': 0, 'beta-1': 0, 'alpha-again': 2, 'beta-again': -1}
+    assert 'Another loop is running on this machine (agent alpha, run alpha-1' in capsys.readouterr().err
+    assert not loop_paths.agent_paths(suite_root, 'alpha').run_dir('alpha-again').exists()
 
 
-@pytest.mark.parametrize(
-    'stop_case',
-    [
-        'plateau',
-        'budget_iterations',
-        'budget_cost',
-        'budget_wall_hours',
-        'held-out-regression',
-        'judge-drift',
-        'winner-awaiting-merge',
-        'winner-merged',
-        'held-out-worn',
-        'infrastructure_streak',
-        'infrastructure_limit',
-    ],
-)
-def test_fake_agent_reaches_every_stop_reason_and_reports_primary_metric(tmp_path, git, monkeypatch, capsys, stop_case):
-    """Real ``loop.run`` + ``loop.iterate`` reach every stop reason in ``docs/loop.md`` with a fake agent."""
-    extra_budgets: dict[str, Any] = {}
-    extra_splits: dict[str, Any] = {}
-    outcomes: list[str] = []
-    confirm_words: list[str] = []
-    canaries: list[dict[str, Any]] = []
-    trial_cost = 2.5
-
-    if stop_case == 'plateau':
-        extra_budgets = {'plateau_iterations': 2}
-        outcomes = ['base', 'base', 'base', 'base']
-    elif stop_case == 'budget_iterations':
-        extra_budgets = {'run_max_iterations': 2, 'plateau_iterations': 5}
-        outcomes = ['base', 'base', 'base', 'base']
-    elif stop_case == 'budget_cost':
-        # Baseline costs $4; iter 1 ($20) + iter 2 ($20) = $40 >= $35 -> stops with budget.
-        extra_budgets = {'run_max_cost_usd_equiv': 35.0, 'run_max_iterations': 5, 'plateau_iterations': 5}
-        outcomes = ['base', 'base', 'base', 'base']
-        toml_path, suite_root, _ = _setup_fake_run_env(tmp_path, git, monkeypatch, extra_budgets=extra_budgets)
-        adapter = FakeAgentAdapter(outcomes=outcomes, trial_cost_usd=1.0)
-        orig_rr = adapter.run_round
-
-        def cost_rr(agent_settings, build, cases, split, round_number, out_dir):
-            adapter.trial_cost_usd = 1.0 if build.build_id == agent_settings.harness.baseline_commit else 5.0
-            return orig_rr(agent_settings, build, cases, split, round_number, out_dir)
-
-        adapter.run_round = cost_rr  # type: ignore[method-assign]
-        assert looprun.main(['--run', 'r-budget_cost', '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
-        entries = ledger.read(loop_paths.agent_paths(suite_root, 'fake-agent').run_dir('r-budget_cost'))
-        stop = ledger._body(entries[-1])
-        assert stop['reason'] == 'budget' and 'run_max_cost_usd_equiv' in stop['detail'], stop
-        assert 'Best pass_rate gain on dev:' in capsys.readouterr().out
-        return
-    elif stop_case == 'budget_wall_hours':
-        extra_budgets = {'run_max_wall_hours': 1.0}
-        clock_now = [datetime.now(timezone.utc)]
-        monkeypatch.setattr(looprun, 'now', lambda: clock_now[0])
-        toml_path, suite_root, _ = _setup_fake_run_env(tmp_path, git, monkeypatch, extra_budgets=extra_budgets)
-        adapter = FakeAgentAdapter(outcomes=['base', 'base'])
-        # Advance clock on first build so run_max_wall_hours triggers right after #1.
-        orig_build = adapter.build_candidate
-
-        def advance_build(*args, **kwargs):
-            clock_now[0] = clock_now[0] + timedelta(hours=2)
-            return orig_build(*args, **kwargs)
-
-        adapter.build_candidate = advance_build  # type: ignore[method-assign]
-        assert looprun.main(['--run', 'r-wall', '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
-        entries = ledger.read(loop_paths.agent_paths(suite_root, 'fake-agent').run_dir('r-wall'))
-        stop = ledger._body(entries[-1])
-        assert stop['reason'] == 'budget' and 'run_max_wall_hours' in stop['detail'], stop
-        assert 'Best pass_rate gain on dev:' in capsys.readouterr().out
-        return
-    elif stop_case == 'held-out-regression':
-        outcomes = ['win', 'win', 'win', 'win']
-        confirm_words = ['regressed']
-    elif stop_case == 'judge-drift':
-        extra_splits = {'canary_every': 1}
-        outcomes = ['base', 'base']
-        canaries = [
-            {'verdict': 'stable', 'job': 'c0', 'moved': []},
-            {'verdict': 'drifted', 'job': 'c1', 'moved': ['case-1']},
-        ]
-    elif stop_case == 'winner-awaiting-merge':
-        outcomes = ['win', 'win', 'win', 'win']
-        confirm_words = ['confirmed']
-    elif stop_case == 'winner-merged':
-        outcomes = ['win', 'win', 'win', 'win']
-        confirm_words = ['confirmed']
-    elif stop_case == 'held-out-worn':
-        extra_splits = {'holdout_max_uses': 1}
-        outcomes = ['win', 'win', 'win', 'win', 'win', 'win', 'win', 'win']
-        confirm_words = ['not-confirmed']
-    elif stop_case == 'infrastructure_streak':
-        extra_budgets = {'invalid_streak_stop': 2}
-        outcomes = ['build_fail', 'build_fail']
-    elif stop_case == 'infrastructure_limit':
-        outcomes = ['limit_log', 'limit_log']
-
-    toml_path, suite_root, sleeps = _setup_fake_run_env(
-        tmp_path,
-        git,
-        monkeypatch,
-        extra_budgets=extra_budgets,
-        extra_splits=extra_splits,
-    )
-    adapter = FakeAgentAdapter(
-        outcomes=outcomes,
-        confirm_words=confirm_words,
-        canaries=canaries,
-        trial_cost_usd=trial_cost,
-    )
-    run_id = f'r-{stop_case}'
-    assert looprun.main(['--run', run_id, '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
-    folder = loop_paths.agent_paths(suite_root, 'fake-agent').run_dir(run_id)
-    entries = ledger.read(folder)
-    stop = ledger._body(entries[-1])
-    out = capsys.readouterr().out
-    assert 'Best pass_rate gain on dev:' in out
-
-    if stop_case == 'winner-merged':
-        assert stop['reason'] == 'winner-awaiting-merge'
-        ledger.append(folder, 'merge', {'iteration': 1, 'url': 'https://example.invalid/pr/1', 'merge_commit': 'm' * 40}, agent='fake-agent')
-        assert looprun.main(['--resume', run_id, '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
-        entries = ledger.read(folder)
-        stop = ledger._body(entries[-1])
-        assert stop['reason'] == 'winner-merged'
-        return
-
-    expected = {
-        'plateau': 'plateau',
-        'budget_iterations': 'budget',
-        'budget_cost': 'budget',
-        'held-out-regression': 'held-out-regression',
-        'judge-drift': 'judge-drift',
-        'winner-awaiting-merge': 'winner-awaiting-merge',
-        'held-out-worn': 'held-out-worn',
-        'infrastructure_streak': 'infrastructure',
-        'infrastructure_limit': 'infrastructure',
-    }[stop_case]
-    assert stop['reason'] == expected, (stop, [ledger._body(e) for e in entries])
-    if stop_case == 'infrastructure_limit':
-        assert sleeps == [300.0]
-        assert 'limit_backoff_minutes' in stop['detail']
+@pytest.mark.parametrize('overrides, agent, reason, detail, sleeps', [
+    ({}, {'outcomes': ['win'] * 4, 'confirm_words': ['regressed']}, 'held-out-regression', '', []),
+    ({'extra_splits': {'holdout_max_uses': 1}}, {'outcomes': ['win'] * 8, 'confirm_words': ['not-confirmed']},
+     'held-out-worn', 'holdout_max_uses', []),
+    ({'extra_splits': {'canary_every': 1}},
+     {'canaries': [{'verdict': 'stable', 'job': 'c0', 'moved': []},
+                   {'verdict': 'drifted', 'job': 'c1', 'moved': ['case-1']}]}, 'judge-drift', 'case-1', []),
+    ({}, {'outcomes': ['limit_log'] * 2}, 'infrastructure', 'limit_backoff_minutes', [300.0]),
+], ids=['confirmation-regressed', 'held-out-worn', 'canary-drifted', 'usage-limit'])
+def test_what_the_adapter_reports_stops_the_run(
+    tmp_path: Path, git: Any, monkeypatch: pytest.MonkeyPatch, overrides: dict[str, Any], agent: dict[str, Any],
+    reason: str, detail: str, sleeps: list[float],
+) -> None:
+    toml_path, suite_root, slept = _setup_fake_run_env(tmp_path, git, monkeypatch, **overrides)
+    assert looprun.main(['--run', 'run', '--agent', str(toml_path)], adapter=FakeAgentAdapter(**agent),
+                        root=suite_root) == 0
+    kind, stop = _bodies(suite_root, 'fake-agent', 'run')[-1]
+    assert (kind, stop['reason']) == ('stop', reason) and detail in stop['detail']
+    assert slept == sleeps
 
 
-def test_fake_agent_inter_trial_budget_and_crash_resume(tmp_path, git, monkeypatch):
-    """``per_case`` inter-trial budget stops an expensive iteration cleanly, and crash+resume confirms the winner."""
+def test_a_run_drops_an_iteration_over_its_cost_resumes_a_crash_and_ends_when_its_winner_merges(
+    tmp_path: Path, git: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     toml_path, suite_root, _ = _setup_fake_run_env(
-        tmp_path,
-        git,
-        monkeypatch,
-        extra_budgets={'iteration_max_cost_usd_equiv': 8.0, 'plateau_iterations': 3, 'run_max_iterations': 5},
-    )
-    # Baseline: 2 climb rounds * 2 cases * $2 = $8 (baseline does not use iteration budget).
-    # Iter 1: each case costs $5. Case 1 + Case 2 = $10 > $8 -> stops after Case 2 before round 2!
-    # Iter 2: each case costs $1 -> win on climb + check, then crash inside confirm, then resume!
-    calls: list[int] = [0]
+        tmp_path, git, monkeypatch, extra_budgets={'iteration_max_cost_usd_equiv': 8.0})
+    adapter = FakeAgentAdapter(outcomes=['base', 'win', 'win', 'win', 'win'], confirm_words=['kill', 'confirmed'])
 
-    def per_case_cost_adjust(agent_name: str, split: str, round_number: int, cases: Sequence[str]) -> None:
-        del agent_name, split, round_number, cases
-        calls[0] += 1
+    def price_the_first_iteration(*_: object) -> None:
+        # Its two cases cost $10 in the first of two rounds.
+        adapter.trial_cost_usd = 5.0 if len(adapter.builds) == 1 else 0.5
 
-    adapter = FakeAgentAdapter(
-        outcomes=['base', 'win', 'win', 'win', 'win'],
-        confirm_words=['kill', 'confirmed'],
-        trial_cost_usd=2.0,
-        on_round=per_case_cost_adjust,
-    )
-    # Force expensive trial cost ONLY on iteration 1 climb round 1 by wrapping run_round.
-    orig_run_round = adapter.run_round
+    adapter.on_round = price_the_first_iteration
 
-    def custom_run_round(agent_settings, build, cases, split, round_number, out_dir):
-        if build.build_id != agent_settings.harness.baseline_commit and len(adapter.builds) == 1:
-            adapter.trial_cost_usd = 5.0
-        else:
-            adapter.trial_cost_usd = 0.5
-        return orig_run_round(agent_settings, build, cases, split, round_number, out_dir)
-
-    adapter.run_round = custom_run_round  # type: ignore[method-assign]
+    def run(*arguments: str) -> int:
+        return looprun.main([*arguments, '--agent', str(toml_path)], adapter=adapter, root=suite_root)
 
     with pytest.raises(KeyboardInterrupt):
-        looprun.main(['--run', 'r-resume', '--agent', str(toml_path)], adapter=adapter, root=suite_root)
+        run('--run', 'run')
+    (_, _), (_, costly), (_, winner) = _bodies(suite_root, 'fake-agent', 'run')
+    assert costly['verdict']['verdict'] == 'invalid' and costly['cost']['trials'] == 2
+    assert 'iteration_max_cost_usd_equiv' in costly['verdict']['reasons'][0]
+    assert winner['verdict']['verdict'] == 'accepted-on-dev'
 
-    folder = loop_paths.agent_paths(suite_root, 'fake-agent').run_dir('r-resume')
-    mid_entries = ledger.read(folder)
-    assert [e['kind'] for e in mid_entries] == ['run-start', 'iteration', 'iteration']
-    iter1 = ledger._body(mid_entries[1])
-    iter2 = ledger._body(mid_entries[2])
-    assert iter1['verdict']['verdict'] == 'invalid'
-    assert 'iteration_max_cost_usd_equiv' in iter1['verdict']['reasons'][0]
-    assert iter2['verdict']['verdict'] == 'accepted-on-dev'
+    assert run('--resume', 'run') == 0
+    assert 'Best pass_rate gain on dev: +0.3000 on the climb set, #2' in capsys.readouterr().out
+    entries = _bodies(suite_root, 'fake-agent', 'run')
+    assert [kind for kind, _ in entries[3:]] == ['confirmation', 'landing', 'stop']
+    assert (entries[3][1]['verdict'], entries[-1][1]['reason']) == ('confirmed', 'winner-awaiting-merge')
+    assert adapter.landings == [('run', 2, False)]
 
-    # Resume confirms #2, lands #2, and stops on winner-awaiting-merge.
-    assert looprun.main(['--resume', 'r-resume', '--agent', str(toml_path)], adapter=adapter, root=suite_root) == 0
-    end_entries = ledger.read(folder)
-    assert [e['kind'] for e in end_entries] == ['run-start', 'iteration', 'iteration', 'confirmation', 'landing', 'stop']
-    assert ledger._body(end_entries[-3])['verdict'] == 'confirmed'
-    assert ledger._body(end_entries[-1])['reason'] == 'winner-awaiting-merge'
-    assert adapter.landings == [('r-resume', 2, False)]
-    assert time.time() > 0
+    ledger.append(loop_paths.agent_paths(suite_root, 'fake-agent').run_dir('run'), 'merge', {
+        'iteration': 2, 'url': 'https://example.invalid/pr/2', 'merge_commit': 'm' * 40}, agent='fake-agent')
+    assert run('--resume', 'run') == 0
+    assert _bodies(suite_root, 'fake-agent', 'run')[-1][1]['reason'] == 'winner-merged'

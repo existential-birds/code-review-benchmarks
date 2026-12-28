@@ -33,7 +33,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import hashlib
-import inspect
 import json
 import math
 from pathlib import Path
@@ -181,33 +180,6 @@ def _is_pr_url(pr: str) -> bool:
 def _repo_from_pr_url(pr: str) -> str | None:
     match = _PR_URL_RE.match(pr.strip())
     return match.group(1) if match else None
-
-
-def _call_open_pr(
-    worktree: Path,
-    branch: str,
-    title: str,
-    body_path: Path,
-    *,
-    repo: str | None,
-    base_branch: str = 'main',
-) -> str:
-    params = inspect.signature(open_pr).parameters
-    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    kwargs: dict[str, Any] = {}
-    if has_varkw or 'repo' in params:
-        kwargs['repo'] = repo
-    if has_varkw or 'base_branch' in params:
-        kwargs['base_branch'] = base_branch
-    return open_pr(worktree, branch, title, body_path, **kwargs)
-
-
-def _call_pr_state(pr: str, *, repo: str | None) -> dict[str, Any]:
-    params = inspect.signature(pr_state).parameters
-    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    if has_varkw or 'repo' in params:
-        return pr_state(pr, repo=repo)
-    return pr_state(pr)
 
 
 def winner(entries: Sequence[Mapping[str, Any]], n: int) -> dict[str, Any]:
@@ -649,7 +621,7 @@ def land(
     push(worktree, branch)
     base_branch = _base_branch(clone)
     repo = _resolve_repo(loaded, clone, adapter=active_adapter)
-    result['url'] = _call_open_pr(worktree, branch, title, body_path, repo=repo, base_branch=base_branch)
+    result['url'] = open_pr(worktree, branch, title, body_path, repo=repo, base_branch=base_branch)
     is_v2 = entries[0].get('schema_version') == ledger.SCHEMA_VERSION
     with records.sync_session(loaded, root=root):
         if is_v2:
@@ -692,7 +664,7 @@ def merged(
             resolved_repo = _repo_from_pr_url(pr)
         base_runs = root / 'loop-runs'
         ledger_files = sorted({*base_runs.glob('*/ledger.jsonl'), *base_runs.glob('*/*/ledger.jsonl')})
-    state = _call_pr_state(pr, repo=resolved_repo)
+    state = pr_state(pr, repo=resolved_repo)
     if state['state'] != 'MERGED' or not state['merge_commit']:
         raise Stop(f'{state["url"]} is {state["state"]}, not merged')
     for ledger_file in ledger_files:

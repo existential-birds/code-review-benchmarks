@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import hashlib
-import inspect
 import json
 import os
 from pathlib import Path
@@ -408,12 +407,7 @@ class ReviewAdapter:
 
     def pin_gap(self, summary_path: Path, settings: contract.AgentSettings, root: Path) -> str | None:
         loaded = _to_settings(settings)
-        params = inspect.signature(land.pin_gap).parameters
-        has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if has_varkw or 'adapter' in params:
-            gap = land.pin_gap(summary_path, loaded, root=root, adapter=self)
-        else:
-            gap = land.pin_gap(summary_path, loaded, root=root)
+        gap = land.pin_gap(summary_path, loaded, root=root, adapter=self)
         return land.gap_text(gap) if gap else None
 
     def conformance_fixtures(

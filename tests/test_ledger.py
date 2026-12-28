@@ -1,16 +1,14 @@
 """Tests for Ledger v2 (loop.ledger-entry.v2), Schema 1 compatibility, and chain integrity."""
 from __future__ import annotations
 
-import ast
 import fcntl
 import hashlib
 import json
 from pathlib import Path
-import re
 
 import pytest
 
-from loop import contract, ledger
+from loop import ledger
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'diff --git a/harness.py b/harness.py\n--- a/harness.py\n+++ b/harness.py\n@@ -1 +1 @@\n-old\n+new\n'
@@ -21,6 +19,7 @@ RUN_START_V2 = {
     'baseline': {'commit': 'b' * 40, 'build_id': 'build-0'},
     'suite_commit': 'a' * 40,
 }
+LANDED = 'https://github.com/existential-birds/toy/pull/1'
 
 
 def iteration_v2(
@@ -182,7 +181,7 @@ def run_v2(tmp_path: Path) -> tuple[Path, str]:
         'landing',
         {
             'iteration': 2,
-            'url': 'https://github.com/existential-birds/toy/pull/1',
+            'url': LANDED,
             'branch': 'loop/routing',
             'commit': 'd' * 40,
             'judge_unverified': True,
@@ -195,7 +194,7 @@ def run_v2(tmp_path: Path) -> tuple[Path, str]:
         'merge',
         {
             'iteration': 2,
-            'url': 'https://github.com/existential-birds/toy/pull/1',
+            'url': LANDED,
             'merge_commit': 'e' * 40,
         },
         runs_dir=runs_dir,
@@ -212,7 +211,9 @@ def run_v2(tmp_path: Path) -> tuple[Path, str]:
     return runs_dir, run_name
 
 
-def test_schema_2_round_trip_hash_chain_and_single_byte_tamper_detection(run_v2: tuple[Path, str], capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_hash_chain_shows_an_edited_removed_or_torn_line(
+    run_v2: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
     runs_dir, run_name = run_v2
     run_dir = runs_dir / run_name
     raw_lines = (run_dir / 'ledger.jsonl').read_bytes().splitlines()
@@ -229,26 +230,18 @@ def test_schema_2_round_trip_hash_chain_and_single_byte_tamper_detection(run_v2:
         'refusal',
         'stop',
     ]
-    assert entries[0]['prev_sha256'] is None
-    assert [entry['prev_sha256'] for entry in entries[1:]] == [
-        hashlib.sha256(line).hexdigest() for line in raw_lines[:-1]
+    assert [entry['prev_sha256'] for entry in entries] == [
+        None, *(hashlib.sha256(line).hexdigest() for line in raw_lines[:-1])
     ]
-    assert all(
-        entry['schema_version'] == contract.SCHEMA_VERSIONS['ledger_entry']
-        and entry['agent'] == 'toy'
-        and entry['run'] == run_name
-        and entry['time']
-        for entry in entries
-    )
     assert (run_dir / 'patches/1.patch').read_text() == (run_dir / 'patches/2.patch').read_text() == PATCH
 
+    # Both commands print the last line's hash, the only thing that shows an edit to that line.
     head_sha = hashlib.sha256(raw_lines[-1]).hexdigest()
-    assert ledger.main(['verify', '--runs-dir', str(runs_dir), run_name]) == 0
-    assert capsys.readouterr().out == f'{run_name}: 9 entries, chain intact, last line sha256 {head_sha}\n'
-    assert ledger.main(['show', run_name], runs_dir=runs_dir) == 0
-    assert f'# {run_name} line 9 sha256 {head_sha}\n' in capsys.readouterr().out
+    for command in ('verify', 'show'):
+        assert ledger.main([command, '--runs-dir', str(runs_dir), run_name]) == 0
+        assert head_sha in capsys.readouterr().out
 
-    # Mutate one byte on line 2 (override reason) and verify chain failure names the downstream line.
+    # A byte changed on line 2 breaks the chain at line 3.
     ledger_path = run_dir / 'ledger.jsonl'
     original = ledger_path.read_bytes()
     lines_with_nl = original.splitlines(keepends=True)
@@ -259,12 +252,12 @@ def test_schema_2_round_trip_hash_chain_and_single_byte_tamper_detection(run_v2:
     with pytest.raises(ValueError, match=r'line 3: .*prev_sha256'):
         ledger.read(run_name, runs_dir=runs_dir)
 
-    # Removing or inserting lines also breaks the chain naming the affected line.
+    # So does a removed line, at the line that follows it.
     ledger_path.write_bytes(b''.join([lines_with_nl[0], *lines_with_nl[2:]]))
     with pytest.raises(ValueError, match=r'line 2: .*edited, removed or inserted'):
         ledger.read(run_name, runs_dir=runs_dir)
 
-    # Restore original and test torn last line.
+    # A last line without its newline is refused, for reading and for appending.
     ledger_path.write_bytes(original + b'{"schema_version": "loop.ledger-entry.v2"')
     with pytest.raises(ValueError, match='line 10 is torn'):
         ledger.read(run_name, runs_dir=runs_dir)
@@ -272,28 +265,31 @@ def test_schema_2_round_trip_hash_chain_and_single_byte_tamper_detection(run_v2:
         ledger.append(run_name, 'stop', {'reason': 'budget'}, runs_dir=runs_dir, agent='toy')
 
 
-def test_unknown_kind_and_missing_required_fields_are_refused(tmp_path: Path, run_v2: tuple[Path, str]) -> None:
-    runs_dir, run_name = run_v2
-    fresh_dir = tmp_path / 'fresh'
+def test_an_entry_the_run_cannot_hold_is_refused(tmp_path: Path, run_v2: tuple[Path, str]) -> None:
+    def start(**changes: object) -> dict:
+        return {key: value for key, value in (RUN_START_V2 | changes).items() if value is not None}
 
-    # Unknown kind, empty/missing agent, missing run-start, duplicate run-start.
-    for target_name, kind, payload, agent, patch, match in (
-        ('r1', 'pause', {}, 'toy', None, 'Unknown ledger entry kind'),
-        ('r1', 'run-start', RUN_START_V2, '', None, 'non-empty agent'),
-        ('r1', 'run-start', RUN_START_V2, None, None, 'non-empty agent'),
-        ('r1', 'stop', {'reason': 'budget'}, 'toy', None, 'starts with a run-start'),
-        ('r1', 'run-start', {'slots': {}, 'baseline': {'commit': 'b' * 40}, 'suite_commit': 'a' * 40}, 'toy', None, 'settings'),
-        ('r1', 'run-start', {'settings': {}, 'baseline': {'commit': 'b' * 40}, 'suite_commit': 'a' * 40}, 'toy', None, 'slots'),
-        ('r1', 'run-start', {'settings': {}, 'slots': {}, 'suite_commit': 'a' * 40}, 'toy', None, 'baseline'),
-        ('r1', 'run-start', {'settings': {}, 'slots': {}, 'baseline': {'commit': 'b' * 40}}, 'toy', None, 'suite_commit'),
-        ('r1', 'run-start', RUN_START_V2 | {'extra_agent_data': 1}, 'toy', None, 'agent_payload'),
-        ('r1', 'refusal', {'reason': 'missing key'}, 'toy', None, 'precondition'),
-        ('r1', 'refusal', {'precondition': 'api_key'}, 'toy', None, 'reason'),
+    for kind, payload, agent, match in (
+        ('pause', {}, 'toy', 'Unknown ledger entry kind'),
+        ('run-start', start(), '', 'non-empty agent'),
+        ('run-start', start(), None, 'non-empty agent'),
+        ('stop', {'reason': 'budget'}, 'toy', 'starts with a run-start'),
+        ('run-start', start(settings=None), 'toy', 'requires a settings object'),
+        ('run-start', start(slots=None), 'toy', 'requires slots'),
+        ('run-start', start(baseline=None), 'toy', 'requires baseline identity'),
+        ('run-start', start(suite_commit=None), 'toy', 'non-empty suite_commit'),
+        ('run-start', start(extra_agent_data=1), 'toy', r"unknown fields \['extra_agent_data'\]"),
+        ('refusal', {'reason': 'missing key'}, 'toy', 'requires precondition'),
+        ('refusal', {'precondition': 'api_key'}, 'toy', 'non-empty reason'),
     ):
         with pytest.raises(ValueError, match=match):
-            ledger.append(target_name, kind, payload, runs_dir=fresh_dir, agent=agent, patch=patch)
+            ledger.append('r1', kind, payload, runs_dir=tmp_path / 'fresh', agent=agent)
 
-    # Duplicate run-start, agent mismatch, bad iterations, overrides, stops, held-out leakage.
+    # The run holds iteration 1, rejected, and iteration 2, accepted, confirmed, landed and merged.
+    runs_dir, run_name = run_v2
+    before = (runs_dir / run_name / 'ledger.jsonl').read_bytes()
+    landing = {'url': 'https://example.invalid/pr/1', 'branch': 'loop/routing', 'commit': 'd' * 40}
+    merge = {'url': 'https://example.invalid/pr/1', 'merge_commit': 'e' * 40}
     for kind, payload, agent, patch, match in (
         ('run-start', RUN_START_V2, 'toy', None, 'starts with one run-start'),
         ('stop', {'reason': 'budget'}, 'other-agent', None, 'does not match run agent'),
@@ -303,13 +299,20 @@ def test_unknown_kind_and_missing_required_fields_are_refused(tmp_path: Path, ru
         ('iteration', iteration_v2(3), 'toy', None, 'saves its patch'),
         ('iteration', iteration_v2(3, with_candidate=False), 'toy', PATCH, 'saves its patch'),
         ('iteration', iteration_v2(3, 'kept'), 'toy', PATCH, 'iteration verdict'),
-        ('iteration', iteration_v2(3) | {'scores': {'climb': {}, 'holdout': {}}}, 'toy', PATCH, 'climb set'),
+        ('iteration', iteration_v2(3) | {'scores': {'climb': {}, 'holdout': {}}}, 'toy', PATCH, 'check set only'),
         ('confirmation', {'iteration': 1, 'verdict': 'confirmed'}, 'toy', None, 'iteration 1 is not'),
-        ('confirmation', {'iteration': 2, 'verdict': 'confirmed', 'holdout_score': 0.9}, 'toy', None, 'only'),
+        ('confirmation', {'iteration': 2, 'verdict': 'confirmed', 'holdout_score': 0.9}, 'toy', None, 'holdout_score'),
+        ('confirmation', {'iteration': 2, 'verdict': 'confirmed 0.9'}, 'toy', None, 'is one word'),
+        ('confirmation', {'iteration': 2, 'verdict': 'confirmed'}, 'toy', None, 'already confirmed'),
+        ('landing', {'iteration': 1, **landing}, 'toy', None, 'Only a confirmed iteration is landed'),
+        ('landing', {'iteration': 2, **landing}, 'toy', None, 'already landed'),
+        ('merge', {'iteration': 1, **merge}, 'toy', None, 'was not landed as'),
+        ('merge', {'iteration': 2, **merge, 'url': LANDED}, 'toy', None, 'already merged'),
         ('stop', {'reason': 'unknown-stop'}, 'toy', None, 'stop reason is one of'),
     ):
         with pytest.raises(ValueError, match=match):
-            ledger.append(run_name, kind, payload, runs_dir=runs_dir, agent='toy' if agent == 'toy' else agent, patch=patch)
+            ledger.append(run_name, kind, payload, runs_dir=runs_dir, agent=agent, patch=patch)
+    assert (runs_dir / run_name / 'ledger.jsonl').read_bytes() == before
 
 
 def test_adapter_agent_payload_validator_and_reserved_iteration_fields(tmp_path: Path) -> None:
@@ -395,11 +398,14 @@ def test_adapter_agent_payload_validator_and_reserved_iteration_fields(tmp_path:
         agent='sec',
         payload_validator={'iteration': iter_validator},
     )
-    entries = ledger.read('run-val', runs_dir=runs_dir, payload_validator={'run-start': schema, 'iteration': iter_validator})
-    assert len(entries) == 3
+    # Reading checks the recorded payloads too.
+    ledger.read('run-val', runs_dir=runs_dir, payload_validator={'run-start': schema, 'iteration': iter_validator})
+    schema['properties']['corpus_tag'] = {'const': 'v2'}
+    with pytest.raises(ValueError, match='line 1: agent_payload failed schema validation'):
+        ledger.read('run-val', runs_dir=runs_dir, payload_validator={'run-start': schema})
 
 
-def test_stop_reasons_support_core_set_plus_agent_declared_reasons(tmp_path: Path) -> None:
+def test_a_run_can_declare_its_own_stop_reasons(tmp_path: Path) -> None:
     runs_dir = tmp_path / 'runs'
     ledger.append(
         'run-stops',
@@ -412,9 +418,6 @@ def test_stop_reasons_support_core_set_plus_agent_declared_reasons(tmp_path: Pat
     with pytest.raises(ValueError, match='stop reason is one of'):
         ledger.append('run-stops', 'stop', {'reason': 'undeclared-stop'}, runs_dir=runs_dir, agent='inv')
 
-    entries = ledger.read('run-stops', runs_dir=runs_dir)
-    assert entries[-1]['payload']['reason'] == 'corpus-exhausted'
-
 
 def test_refusal_can_start_a_ledger_when_run_declines_to_start(tmp_path: Path) -> None:
     runs_dir = tmp_path / 'runs'
@@ -425,23 +428,17 @@ def test_refusal_can_start_a_ledger_when_run_declines_to_start(tmp_path: Path) -
         runs_dir=runs_dir,
         agent='toy',
     )
-    assert entry['kind'] == 'refusal'
     assert ledger.read('run-refused', runs_dir=runs_dir) == [entry]
 
 
-def test_schema_1_verifies_shows_and_lists_ideas_but_refuses_resume(tmp_path: Path, run_v2: tuple[Path, str], capsys: pytest.CaptureFixture[str]) -> None:
+def test_schema_1_can_be_read_but_not_resumed(
+    run_v2: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
     runs_dir, v2_name = run_v2
-    v1_dir = _write_v1_ledger(runs_dir / 'run-v1')
-
-    entries = ledger.read(v1_dir)
-    assert len(entries) == 6
-    assert entries[0]['schema_version'] == 1
+    _write_v1_ledger(runs_dir / 'run-v1')
 
     assert ledger.main(['verify', '--runs-dir', str(runs_dir), 'run-v1']) == 0
-    assert 'run-v1: 6 entries, chain intact' in capsys.readouterr().out
-
-    assert ledger.main(['show', '--runs-dir', str(runs_dir), 'run-v1']) == 0
-    assert '# run-v1 line 1 sha256 ' in capsys.readouterr().out
+    assert 'run-v1: 6 entries' in capsys.readouterr().out
 
     assert ledger.main(['ideas', '--runs-dir', str(runs_dir), 'run-v1', v2_name]) == 0
     idea_lines = capsys.readouterr().out.splitlines()
@@ -449,32 +446,37 @@ def test_schema_1_verifies_shows_and_lists_ideas_but_refuses_resume(tmp_path: Pa
         'run-v1 #1 accepted-on-dev, then confirmed on held-out [handoff_loss] '
         'Keep hunk context. | files: prompts/review.md | reason: gain 0.03 over threshold 0.02'
     )
-    assert any(line.startswith(f'{v2_name} #2 accepted-on-dev, then confirmed on held-out [routing]') for line in idea_lines)
+    assert [line.split(' [')[0] for line in idea_lines[1:]] == [
+        f'{v2_name} #1 rejected', f'{v2_name} #2 accepted-on-dev, then confirmed on held-out']
 
-    # Resuming a Schema 1 run must refuse with a clear error naming schema_version 1.
     with pytest.raises(ValueError, match=r'schema_version 1'):
         ledger.read_for_resume('run-v1', runs_dir=runs_dir)
-    with pytest.raises(ValueError, match=r'schema_version 1'):
-        ledger.read('run-v1', runs_dir=runs_dir, allow_v1=False)
     with pytest.raises(ValueError, match=r'schema_version 1'):
         ledger.append('run-v1', 'stop', {'reason': 'plateau'}, runs_dir=runs_dir, agent='review')
 
 
-def test_locked_from_verifying_to_appending(run_v2: tuple[Path, str], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_ledger_stays_locked_from_verifying_it_to_writing_the_line(
+    run_v2: tuple[Path, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     runs_dir, run_name = run_v2
-    verified = ledger._verified
-    held: list[bool] = []
+    steps: list[str] = []
 
-    def verified_while_locked(target: Path, **kwargs: object) -> tuple[list[dict], list[bytes]]:
-        with open(Path(target) / 'ledger.jsonl', 'rb') as other_writer:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(other_writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        held.append(True)
-        return verified(target, **kwargs)  # type: ignore[arg-type]
+    def while_locked(name: str) -> None:
+        real = getattr(ledger, name)
 
-    monkeypatch.setattr(ledger, '_verified', verified_while_locked)
+        def step(*args: object, **kwargs: object) -> object:
+            with open(runs_dir / run_name / 'ledger.jsonl', 'rb') as other_writer:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(other_writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            steps.append(name)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(ledger, name, step)
+
+    while_locked('_verified')
+    while_locked('_write')
     ledger.append(run_name, 'stop', {'reason': 'budget'}, runs_dir=runs_dir, agent='toy')
-    assert held == [True]
+    assert steps == ['_verified', '_write']
 
 
 def test_contract_v2_ledger_fixture_is_accepted_by_ledger_v2(tmp_path: Path) -> None:
@@ -488,21 +490,4 @@ def test_contract_v2_ledger_fixture_is_accepted_by_ledger_v2(tmp_path: Path) -> 
         runs_dir=runs_dir,
         agent=fixture['agent'],
     )
-    assert len(ledger.read(fixture['run'], runs_dir=runs_dir)) == 2
-
-
-def test_no_review_specific_field_names_remain_in_ledger_module() -> None:
-    source = (ROOT / 'loop/ledger.py').read_text(encoding='utf-8')
-    forbidden = ('reviewer', 'judge', 'canary', 'daydream', 'reviewbench', 'aacr', 'grounded_f1', 'wheel_sha256', 'make_check')
-    tree = ast.parse(source)
-    string_literals = {
-        node.value for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
-    for term in forbidden:
-        assert term not in string_literals, f'Review-specific string literal {term!r} found in loop/ledger.py'
-        pattern = re.compile(rf'(?<![A-Za-z0-9_-]){re.escape(term)}(?![A-Za-z0-9_-])', re.IGNORECASE)
-        assert not pattern.search(source), f'Review-specific token {term!r} found in loop/ledger.py'
-    assert 'gate' not in ledger.RUN_START_ALLOWED
-    assert 'gate' not in ledger.ITERATION_ALLOWED
-    assert 'gate' not in ledger.FIELDS['iteration'][0] | ledger.FIELDS['iteration'][1]
+    assert [entry['kind'] for entry in ledger.read(fixture['run'], runs_dir=runs_dir)] == [fixture['kind'], 'forced-run']

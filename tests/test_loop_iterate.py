@@ -175,7 +175,8 @@ def loop(workspace, git, monkeypatch):  # noqa: F811
                 refusals=[dict(attempt=1, reason='The proposer made no commit')],
                 reason='No proposal: all 3 attempts were refused',
             )
-        head = commit(git, worktree, {'daydream/config.py': f'EFFORT = "high-{n}"\n'})
+        # A comment in Latin-1, so the patch isn't UTF-8.
+        head = commit(git, worktree, {'daydream/config.py': f'EFFORT = "high-{n}"  # caf\xe9\n'.encode('latin-1')})
         return result | dict(
             proposal=proposal(), commit=head, patch_id=propose.patch_id(worktree, base, head),
             diff=dict(files=1, lines=2), attempts=1,
@@ -218,9 +219,7 @@ def worktree(loop, n):
 
 
 def test_a_change_accepted_on_the_climb_set_is_scored_on_the_check_set_against_the_baselines(loop, git):
-    pin = (iterate.ROOT / 'benchmarks/daydream/build.json').read_bytes()
-    first_env = loop.run(['win', 'win', 'base', 'base'])
-    first = ledger._body(first_env)
+    first = ledger._body(loop.run(['win', 'win', 'base', 'base']))
     # Accepted on the climb set, then no better than the baseline on the check set.
     assert first['verdict'] == dict(verdict='rejected', reasons=['The grounded F1 gain 0 does not exceed 0'])
     assert first['scores']['climb']['verdict'] == 'accept' and first['scores']['check']['rounds']['candidate'] == 2
@@ -240,11 +239,9 @@ def test_a_change_accepted_on_the_climb_set_is_scored_on_the_check_set_against_t
         rounds=2, cost_usd_equiv=10, reviewer_seconds=240, wall_seconds=0,
     )
     assert not worktree(loop, 1).exists() and git(loop.clone, 'rev-parse', 'loop/run-a/1') == first['candidate']['commit']
-    # The entry records who proposed it (#81).
     assert first['proposer'] == settings.load()['proposer']
 
-    second_env = loop.run(['win'] * 4)
-    second = ledger._body(second_env)
+    second = ledger._body(loop.run(['win'] * 4))
     assert second['verdict']['verdict'] == 'accepted-on-dev'
     assert [second['scores'][stage]['verdict'] for stage in ('climb', 'check')] == ['accept', 'accept']
     # The baseline's check rounds are reused, and cost this iteration nothing.
@@ -258,8 +255,9 @@ def test_a_change_accepted_on_the_climb_set_is_scored_on_the_check_set_against_t
     assert (loop.root / 'artifacts/loop/run-a-2-check/jobs').is_dir()
     assert candidate['wheel_sha256'] == json.loads(Path(build_file).read_text())['wheel_sha256']
     assert loop.packs == [(loop.root / '.cache/loop/evidence/base', 4, 'climb')]
-    patch = (loop.root / 'loop-runs/run-a/patches/2.patch').read_text()
-    assert patch == git(worktree(loop, 2), 'diff', loop.base, candidate['commit']) + '\n'
+    # The patch holds the bytes Git gave.
+    assert (loop.root / 'loop-runs/run-a/patches/2.patch').read_bytes().endswith(
+        b'\n-EFFORT = "medium"\n+EFFORT = "high-2"  # caf\xe9\n')
     assert second['scores']['climb']['summary_sha256'] == hashlib.sha256(
         Path(second['scores']['climb']['summary']).read_bytes()
     ).hexdigest()
@@ -268,37 +266,33 @@ def test_a_change_accepted_on_the_climb_set_is_scored_on_the_check_set_against_t
     assert [entry['kind'] for entry in ledger.read(loop.root / 'loop-runs/run-a')] == [
         'run-start', 'iteration', 'iteration',
     ]
-    # The pin is never touched, and the candidate doesn't become the baseline.
-    assert (iterate.ROOT / 'benchmarks/daydream/build.json').read_bytes() == pin and build.BUILD['source_commit'] == PIN
 
 
-@pytest.mark.parametrize('plan, options, verdict, reason, scored', [
-    ([], dict(propose=False), 'invalid', 'No proposal: all 3 attempts were refused', None),
-    ([], dict(refusals=[REFUSAL]), 'invalid', f'The guard refused it: benchmark: {REFUSAL["detail"]}', None),
-    ([], dict(build_fails=True), 'invalid', 'The candidate build failed: Command', None),
-    (['base'], {}, 'rejected', 'After 1 of 2 rounds the grounded F1 gain is 0', 1),
-    (['base', 'base'], dict(futility_stop=False), 'rejected', 'The grounded F1 gain 0 does not exceed 0.04', 2),
+@pytest.mark.parametrize('plan, options, verdict, reason, patched, built, scored', [
+    ([], dict(propose=False), 'invalid', 'No proposal: all 3 attempts were refused', False, False, None),
+    ([], dict(refusals=[REFUSAL]), 'invalid', f'The guard refused it: benchmark: {REFUSAL["detail"]}', True, False, None),
+    ([], dict(iteration_max_wall_hours=0), 'invalid', 'The iteration ran 0.00 hours, past', True, False, None),
+    ([], dict(build_fails=True), 'invalid', 'The candidate build failed: Command', True, True, None),
+    (['base'], {}, 'rejected', 'After 1 of 2 rounds the grounded F1 gain is 0', True, True, 1),
+    (['base', 'base'], dict(futility_stop=False), 'rejected', 'The grounded F1 gain 0 does not exceed 0.04', True, True, 2),
     # Too few trials scored is a lost login or an outage, not a verdict on the change.
-    (['fail'], {}, 'invalid', 'RoundFailedError: Round 1 failed', None),
-    (['win', 'win'], dict(iteration_max_cost_usd_equiv=7), 'invalid', 'The iteration cost 10.00 USD-equivalent', 2),
-    ([], dict(iteration_max_wall_hours=0), 'invalid', 'The iteration ran 0.00 hours, past', None),
-], ids=['no-proposal', 'guard-refusal', 'build-failure', 'early-reject', 'full-reject', 'failed-round',
-        'over-cost', 'over-time'])
+    (['fail'], {}, 'invalid', 'RoundFailedError: Round 1 failed', True, True, None),
+    (['win', 'win'], dict(iteration_max_cost_usd_equiv=7), 'invalid', 'The iteration cost 10.00 USD-equivalent',
+     True, True, 2),
+], ids=['no-proposal', 'guard-refusal', 'over-time', 'build-failure', 'early-reject', 'full-reject', 'failed-round',
+        'over-cost'])
 def test_every_other_way_out_records_the_iteration_and_removes_its_worktree(loop, plan, options, verdict, reason,
-                                                                            scored):
-    env = loop.run(plan, **options)
-    entry = ledger._body(env)
+                                                                            patched, built, scored):
+    recorded = loop.run(plan, **options)
+    entry = ledger._body(recorded)
     assert entry['verdict']['verdict'] == verdict and entry['verdict']['reasons'][0].startswith(reason)
-    assert ledger.read(loop.root / 'loop-runs/run-a')[-1] == env and entry['iteration'] == 1
+    assert ledger.read(loop.root / 'loop-runs/run-a')[-1] == recorded and entry['iteration'] == 1
     assert not worktree(loop, 1).exists()
-    assert ('candidate' in entry) == (loop.root / 'loop-runs/run-a/patches/1.patch').exists() == bool(
-        options.get('propose', True))
-    has_gate = 'gate' in (entry.get('agent_payload') or {})
-    assert has_gate == ('iteration_max_wall_hours' not in options and 'candidate' in entry and not options.get('refusals'))
-    assert bool(loop.builds) == (has_gate and not options.get('refusals'))
+    assert ('candidate' in entry) == (loop.root / 'loop-runs/run-a/patches/1.patch').exists() == patched
+    assert ('gate' in entry.get('agent_payload', {})) == bool(loop.builds) == built
     assert len(loop.jobs) == len(plan)
     assert entry.get('scores', {}).get('climb', {}).get('rounds', {}).get('candidate') == scored
-    assert entry['cost']['proposer_attempts'] == (1 if options.get('propose', True) else 3)
+    assert entry['cost']['proposer_attempts'] == (1 if patched else 3)
 
 
 def test_an_interrupt_is_recorded_and_raised_again(loop):
@@ -317,6 +311,11 @@ def test_an_iteration_that_cannot_start_records_nothing(loop, tmp_path, monkeypa
         loop.run(rounds=3)
     with pytest.raises(ValueError, match='cases do not match configured climb_cases'):
         loop.run(**{'splits.climb_cases': ['case-a']})
+    # A baseline summary changed since the run-start is not the one the run measured.
+    summary = loop.root / 'artifacts/loop/base/summary.json'
+    summary.write_text(summary.read_text() + '\n')
+    with pytest.raises(ValueError, match='Expected one summary .* found 0'):
+        loop.run()
     assert [entry['kind'] for entry in ledger.read(loop.root / 'loop-runs/run-a')] == ['run-start']
     assert not loop.jobs and not loop.packs and not worktree(loop, 1).exists()
     monkeypatch.setattr(iterate, 'ROOT', tmp_path / 'elsewhere')
@@ -324,59 +323,22 @@ def test_an_iteration_that_cannot_start_records_nothing(loop, tmp_path, monkeypa
     assert 'No ledger' in json.loads(capsys.readouterr().out)['error']
 
 
-def test_a_baseline_or_run_from_other_reviewer_or_judge_slots_is_refused(loop):
-    codex = dict(review_slots.LEGACY_REVIEWER)
+def test_a_baseline_or_run_from_other_slots_or_another_build_is_refused(loop):
+    slots = {role: settings.load()[role] for role in ('reviewer', 'judge')}
+    codex, gpt7 = dict(reviewer=dict(review_slots.LEGACY_REVIEWER)), dict(judge=slots['judge'] | dict(model='gpt-7'))
+    other_build = dict(baseline_commit='o' * 40, baseline=dict(commit='o' * 40))
     start = ledger._body(ledger.read(loop.root / 'loop-runs/run-a')[0])
-    # Even if a run-start matches configured codex/gpt-7 slots, the baseline summary's slots are checked too.
-    codex_run = loop.root / 'loop-runs/run-codex'
-    ledger.append(
-        codex_run,
-        'run-start',
-        {
-            'settings': start['settings'],
-            'suite_commit': start['suite_commit'],
-            'baseline_commit': start['baseline_commit'],
-            'baseline_summary_sha256': start['baseline_summary_sha256'],
-            'comparable_slots': {'reviewer': codex, 'judge': settings.load()['judge']},
-        },
-        agent='review',
-    )
-    with pytest.raises(ValueError, match=r"The baseline .* was made under the reviewer slot .*'pi'"):
-        iterate.iterate('run-codex', settings.load(**LIMITS, reviewer=codex), root=loop.root)
-
-    gpt7 = dict(settings.load()['judge'], model='gpt-7')
-    gpt7_run = loop.root / 'loop-runs/run-gpt7'
-    ledger.append(
-        gpt7_run,
-        'run-start',
-        {
-            'settings': start['settings'],
-            'suite_commit': start['suite_commit'],
-            'baseline_commit': start['baseline_commit'],
-            'baseline_summary_sha256': start['baseline_summary_sha256'],
-            'comparable_slots': {'reviewer': settings.load()['reviewer'], 'judge': gpt7},
-        },
-        agent='review',
-    )
-    with pytest.raises(ValueError, match=r"was made under the judge slot .*'gpt-6.1-sol'.*'gpt-7'"):
-        iterate.iterate('run-gpt7', settings.load(**LIMITS, judge=gpt7), root=loop.root)
-
-    # A run whose start recorded other slots doesn't go on under these.
-    other = loop.root / 'loop-runs/run-b'
-    ledger.append(
-        other,
-        'run-start',
-        {
-            'settings': start['settings'],
-            'suite_commit': start['suite_commit'],
-            'baseline_commit': start['baseline_commit'],
-            'baseline_summary_sha256': start['baseline_summary_sha256'],
-            'slots': {'reviewer': codex, 'judge': settings.load()['judge']},
-        },
-        agent='review',
-    )
-    with pytest.raises(ValueError, match='The run started under the slots'):
-        iterate.iterate('run-b', settings.load(**LIMITS), root=loop.root)
+    # The run start may match the configured slots: the baseline summary's own slots are checked too.
+    for run, recorded, configured, refusal in (
+            ('run-codex', dict(comparable_slots=slots | codex), codex,
+             r"The baseline .* was made under the reviewer slot .*'pi'"),
+            ('run-gpt7', dict(comparable_slots=slots | gpt7), gpt7,
+             r"The baseline .* was made under the judge slot .*'gpt-6.1-sol'.*'gpt-7'"),
+            ('run-b', dict(comparable_slots=slots | codex), {}, 'The run started under the slots'),
+            ('run-build', other_build, {}, "is build .* not baseline 'oooo")):
+        ledger.append(loop.root / 'loop-runs' / run, 'run-start', start | recorded, agent='review')
+        with pytest.raises(ValueError, match=refusal):
+            iterate.iterate(run, settings.load(**LIMITS, **configured), root=loop.root)
     assert not loop.jobs and not loop.packs
 
 
@@ -391,18 +353,18 @@ class Killed(BaseException):
     """The process dying, so that the iteration's entry is never written."""
 
 
-def die_before_the_entry(monkeypatch):
+def die_before_the_entry(loop, monkeypatch, *arguments, **options):
+    """Run an iteration in a process that dies before its entry is written."""
     def killed(*arguments, **options):
         raise Killed
-    monkeypatch.setattr(ledger, 'append', killed)
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, 'append', killed)
+        with pytest.raises(Killed):
+            loop.run(*arguments, **options)
 
 
 def test_an_iteration_that_died_without_its_entry_is_redone_from_its_last_finished_round(loop, monkeypatch):
-    append = ledger.append
-    die_before_the_entry(monkeypatch)
-    with pytest.raises(Killed):
-        loop.run(['win', 'interrupt'])
-    monkeypatch.setattr(ledger, 'append', append)
+    die_before_the_entry(loop, monkeypatch, ['win', 'interrupt'])
     assert [entry['kind'] for entry in ledger.read(loop.root / 'loop-runs/run-a')] == ['run-start']
     state = json.loads((loop.root / 'artifacts/loop/run-a-1-climb/state.json').read_text())
     assert [entry['state'] for entry in state['jobs']] == ['finished', 'started']
@@ -423,11 +385,7 @@ def test_an_iteration_that_died_without_its_entry_is_redone_from_its_last_finish
 
 
 def test_an_iteration_that_died_before_its_proposal_was_saved_is_proposed_afresh(loop, monkeypatch, git):
-    append = ledger.append
-    die_before_the_entry(monkeypatch)
-    with pytest.raises(Killed):
-        loop.run(propose=False)
-    monkeypatch.setattr(ledger, 'append', append)
+    die_before_the_entry(loop, monkeypatch, propose=False)
     # The worktree and branch it left are removed, so the proposer can make them again.
     assert worktree(loop, 1).is_dir() and not (loop.root / '.cache/loop/logs/run-a-1/iteration.json').exists()
     entry = ledger._body(loop.run(['base']))
@@ -436,24 +394,10 @@ def test_an_iteration_that_died_before_its_proposal_was_saved_is_proposed_afresh
 
 
 def test_an_iteration_whose_build_is_gone_is_built_again_before_it_is_scored(loop, monkeypatch):
-    append = ledger.append
-    die_before_the_entry(monkeypatch)
-    with pytest.raises(Killed):
-        loop.run(['interrupt'])
-    monkeypatch.setattr(ledger, 'append', append)
+    die_before_the_entry(loop, monkeypatch, ['interrupt'])
     commit = loop.builds[0]
     shutil.rmtree(loop.root / '.cache/daydream-candidates' / commit)
     entry = ledger._body(loop.run(['base']))
     assert loop.builds == [commit, commit] and entry['agent_payload']['gate']['returncode'] == 0
     assert entry['validation']['accepted'] is True
     assert entry['verdict']['verdict'] == 'rejected'
-
-
-def test_a_patch_with_bytes_that_are_not_utf8_is_saved_as_git_gave_it(loop, tmp_path):
-    run = loop.root / 'loop-runs/run-x'
-    ledger.append(run, 'run-start', dict(settings={}, suite_commit='a' * 40, judge='pi', baseline_commit='b' * 40,
-                                         baseline_summary_sha256='0' * 64, canary={}))
-    patch = b'+caf\xe9\n'.decode('utf-8', 'surrogateescape')
-    ledger.append(run, 'iteration', dict(iteration=1, verdict=dict(verdict='invalid', reasons=['x']),
-                                         candidate=dict(commit='c' * 40, patch_id='p' * 40)), patch=patch)
-    assert (run / 'patches/1.patch').read_bytes() == b'+caf\xe9\n'

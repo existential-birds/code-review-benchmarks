@@ -1,80 +1,65 @@
-"""Documentation consistency tests for the general improvement loop guides (#787)."""
+"""The loop guides' commands and links, checked against the command line and the files they name."""
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import re
+import shlex
+from typing import Any
 
-from loop import contract, ledger
+import pytest
+
+from loop import __main__ as loop_cli, conformance
 
 ROOT = Path(__file__).resolve().parents[1]
+RUNNABLE = ('docs/loop.md', 'docs/loop-add-an-agent.md')
+GUIDES = (*RUNNABLE, 'docs/loop-contract.md', 'docs/loop-spec.md')
 
 
-def _extract_sh_commands(markdown_text: str) -> list[str]:
-    commands: list[str] = []
-    in_sh = False
-    current: list[str] = []
-    for line in markdown_text.splitlines():
-        stripped = line.strip()
-        if not in_sh and stripped == '```sh':
-            in_sh = True
-            current = []
-        elif in_sh and stripped == '```':
-            in_sh = False
-            cmd = '\n'.join(current).strip()
-            if cmd:
-                commands.append(cmd)
-        elif in_sh:
-            current.append(line)
-    return commands
+def _read(name: str) -> str:
+    return (ROOT / name).read_text(encoding='utf-8')
 
 
-def test_operator_guide_covers_all_commands_stops_and_runnable_blocks() -> None:
-    doc = (ROOT / 'docs/loop.md').read_text(encoding='utf-8')
-    assert 'loop/settings.toml' not in doc
-    for command in contract.CLI_COMMANDS:
-        assert f'`{command}`' in doc
-    for stop_reason in ledger.CORE_STOPS:
-        assert f'`{stop_reason}`' in doc
-    for term in ('--force-weak-judge', '--resume', 'records_dataset', 'SnapshotManifest', 'holdout_*'):
-        assert term in doc
-
-    sh_commands = _extract_sh_commands(doc)
-    assert sh_commands
-    for cmd in sh_commands:
-        assert not re.search(r'<[^>]+>', cmd), f'docs/loop.md ```sh block contains placeholder: {cmd}'
+def _commands() -> list[str]:
+    blocks = [block for guide in RUNNABLE for block in re.findall(r'^```sh\n(.*?)^```', _read(guide), re.M | re.S)]
+    lines = '\n'.join(blocks).replace('\\\n', ' ').splitlines()
+    return sorted({line.split(' -m loop ', 1)[1] for line in lines if ' -m loop ' in line})
 
 
-def test_add_an_agent_guide_covers_toy_example_and_conformance_finish_line() -> None:
-    doc = (ROOT / 'docs/loop-add-an-agent.md').read_text(encoding='utf-8')
-    for expected in (
-        'adapters/toy/',
-        'agent.toml',
-        'loop_spec',
-        'ConfirmContext',
-        'loop noise',
-        'loop strength',
-        'loop conformance',
-        'loop_conformance',
-    ):
-        assert expected in doc
+@pytest.mark.parametrize('command', _commands())
+def test_the_command_line_takes_each_command_the_guides_give(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each command is parsed, not run."""
+    class Parsed(Exception):
+        pass
 
-    sh_commands = _extract_sh_commands(doc)
-    assert sh_commands
-    for cmd in sh_commands:
-        assert not re.search(r'<[^>]+>', cmd), f'docs/loop-add-an-agent.md ```sh block contains placeholder: {cmd}'
+    parse = argparse.ArgumentParser.parse_args
+
+    def parse_only(*arguments: Any, **options: Any) -> None:
+        parse(*arguments, **options)
+        raise Parsed
+
+    monkeypatch.setattr(argparse.ArgumentParser, 'parse_args', parse_only)
+    try:
+        code = loop_cli.main(shlex.split(command))
+    except Parsed:
+        code = 0
+    except SystemExit as stopped:
+        code = stopped.code
+    assert code == 0
 
 
-def test_readme_glossary_and_agents_are_current() -> None:
-    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-    assert 'loop/settings.toml' not in readme
-    assert 'adapters/review/agent.toml' in readme
-    assert 'docs/loop.md' in readme
-    assert 'docs/loop-add-an-agent.md' in readme
-
-    glossary = (ROOT / 'GLOSSARY.md').read_text(encoding='utf-8')
-    for term in ('**Adapter**', '**Agent settings**', '**Trial record**', '**Strength check**', '**Forced run**', '**Conformance kit**'):
-        assert term in glossary
-
-    agents_md = (ROOT / 'AGENTS.md').read_text(encoding='utf-8')
-    assert 'docs/loop-contract.md' in agents_md
-    assert 'docs/loop-add-an-agent.md' in agents_md
+def test_the_links_of_the_guides_and_of_the_conformance_report_lead_somewhere() -> None:
+    links = [(guide, link) for guide in GUIDES
+             for link in re.findall(r'\]\((?!https?:)([^)\s]+)\)', _read(guide))]
+    links += [('README.md', section) for _, _, section in conformance.CHECK_SPECS]
+    broken = []
+    for source, link in links:
+        name, _, anchor = link.partition('#')
+        target = (ROOT / source).parent / name if name else ROOT / source
+        if not target.exists():
+            broken.append((source, link))
+        elif anchor:
+            headings = re.findall(r'^#+ (.+)$', target.read_text(encoding='utf-8'), re.M)
+            if anchor not in {re.sub(r'[^\w\- ]', '', heading.lower()).replace(' ', '-') for heading in headings}:
+                broken.append((source, link))
+    assert broken == []

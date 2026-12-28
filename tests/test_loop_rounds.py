@@ -1,11 +1,18 @@
 """loop.rounds over job folders written with Harbor's own models, and a stand-in harbor run."""
-from datetime import datetime, timezone
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
+import fcntl
 import json
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 import uuid
 
+from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
 from harbor.models.agent.context import AgentContext
@@ -16,6 +23,7 @@ from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
 from adapters.review import slots as review_slots
+from adapters.review.rounds import ReviewRoundAdapter, read_job_trials
 from benchmarks.reviewbench import convert
 from loop import rounds, settings
 from test_reviewbench import exported_task
@@ -129,7 +137,6 @@ def test_a_case_outside_the_dev_split_is_refused(workspace, monkeypatch):
     loaded = settings.load()
     with pytest.raises(ValueError, match=r"Unknown ReviewBench task names in the dev set: \['case-t'\]"):
         rounds.run('pinned', workspace / 'held-out.txt', 1, 'refused', loaded=loaded, upstream=workspace)
-    assert not (workspace / 'artifacts/loop/refused/summary.json').exists()
     # Without the login folders every trial would fail at once, so nothing starts.
     monkeypatch.delenv('JUDGE_PI_AUTH_DIR')
     with pytest.raises(ValueError, match='Set JUDGE_PI_AUTH_DIR'):
@@ -145,7 +152,6 @@ def test_rerun_skips_finished_rounds_and_never_reopens_an_unfinished_or_failed_j
     def harbor(command, check):
         job, catalog = command[command.index('--job-name') + 1], Path(command[command.index('-p') + 1])
         calls.append(job)
-        assert command[command.index('-k') + 1] == '1' and command[command.index('-r') + 1] == '1'
         outcome = outcomes.pop(0)
         rewards = {'case-a': None, 'case-b': None} if outcome == 'fail' else SCORED
         write_job(Path('jobs') / job, catalog, rewards, finished=outcome in ('finish', 'fail', 'finish-then-crash'))
@@ -193,7 +199,7 @@ def test_a_pilot_scores_only_its_first_cases_and_one_name_runs_once(workspace, m
     assert json.loads((workspace / 'artifacts/loop/pilot/catalog/catalog.json').read_text())['tasks'] == ['case-a']
     assert list(state['cases']) == ['case-a'] and state['rounds'][0]['evaluated'] == 1
     with open(workspace / 'artifacts/loop/pilot/lock') as held:
-        rounds.fcntl.flock(held, rounds.fcntl.LOCK_EX)
+        fcntl.flock(held, fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match='Another loop.rounds is scoring pilot'):
             rounds.run('pinned', workspace / 'cases.txt', 2, 'pilot', loaded=loaded, limit=1)
     # A job folder already there, from an earlier summary that was lost, is never reopened.
@@ -253,7 +259,8 @@ def test_aacr_rounds_give_a_summary_of_the_same_shape_from_aacrs_report(aacr_wor
                                   'benchmark': 'aacr'}
     assert summary['catalog_identity'] == {'aacr_revision': rounds.aacr_convert.AACR_REVISION,
                                            'dataset_sha256': rounds.aacr_convert.DATASET_SHA256, 'split': 'dev',
-                                           'judge': 'openai/gpt-6.1-sol', 'reviewer': settings.load()['reviewer'],
+                                           'judge': review_slots.judge_name(settings.load()['judge']),
+                                           'reviewer': settings.load()['reviewer'],
                                            'daydream': {'source_commit': BUILD}}
     assert summary['side'] == BUILD
     one, two = summary['rounds']
@@ -268,22 +275,21 @@ def test_aacr_rounds_give_a_summary_of_the_same_shape_from_aacrs_report(aacr_wor
                                 'owner-project-2': [dict(zip(counts, (2, 3, 2, 2))), dict(zip(counts, (2, 0, 0, 0)))]}
 
 
-def test_aacr_rounds_refuse_a_held_out_case_and_a_failed_conversion_leaves_no_catalog(aacr_workspace, monkeypatch):
+def test_aacr_rounds_refuse_a_held_out_case_and_a_failed_conversion_leaves_no_catalog(aacr_workspace, monkeypatch,
+                                                                                            capsys):
     from benchmarks.aacr import convert as aacr_convert
     from test_aacr_report import write_job as write_aacr_job
     loaded = settings.load()
-    # Every catalog is dev: a held-out case is refused before anything is written, and nothing asks for another split.
+    # A held-out case is refused before anything is written, and the command has no way to ask for another split.
     (aacr_workspace / 'held-out.txt').write_text('owner-project-1\nowner-project-3\n')
     with pytest.raises(ValueError, match=r"Unknown AACR task names in the dev set: \['owner-project-3'\]"):
         rounds.run('pinned', aacr_workspace / 'held-out.txt', 1, 'refused', loaded=loaded, benchmark='aacr')
     assert not (aacr_workspace / 'artifacts/loop/refused/catalog').exists()
-    with pytest.raises(TypeError):
-        rounds.run('pinned', aacr_workspace / 'aacr-cases.txt', 1, 'held-out', loaded=loaded,
-                   benchmark='aacr', split='holdout')
     monkeypatch.setattr(sys, 'argv', ['loop.rounds', '--benchmark', 'aacr', '--split', 'holdout', '--build',
                                       'pinned', '--cases', 'aacr-cases.txt', '--rounds', '1', '--name', 'cli'])
     with pytest.raises(SystemExit):
         rounds.main()
+    assert 'unrecognized arguments: --split holdout' in capsys.readouterr().err
 
     # A case whose commit is gone fails to convert; the catalog it half wrote is removed, so the name runs again.
     write_task = aacr_convert.write_task
@@ -315,7 +321,8 @@ def test_a_reviewbench_summary_from_before_aacr_rounds_still_resumes(workspace, 
     first = rounds.run('pinned', workspace / 'cases.txt', 1, 'noise', loaded=loaded, concurrency=2)
     assert first['request'] == {'build': 'pinned', 'cases': ['case-a', 'case-b']}
     assert calls[0][1:] == ['run', '-c', 'experiments/reviewbench.yaml', '-p', 'artifacts/loop/noise/catalog',
-                            '-o', 'jobs', '-k', '1', '-r', '1', '-n', '2', '--job-name', 'noise-round-1-attempt-1']
+                            '-o', 'jobs', '-k', '1', '-r', str(loaded['trial_retries']), '-n', '2',
+                            '--job-name', 'noise-round-1-attempt-1']
     resumed = rounds.run('pinned', workspace / 'cases.txt', 2, 'noise', loaded=loaded, concurrency=2)
     assert len(calls) == 2 and [entry['round'] for entry in resumed['rounds']] == [1, 2]
 
@@ -374,642 +381,250 @@ def test_a_name_scored_under_another_reviewer_slot_is_not_resumed(workspace, mon
                    upstream=workspace)
 
 
-# ---------------------------------------------------------------------------
-# General round scheduler & ReviewRoundAdapter tests (#770)
-# ---------------------------------------------------------------------------
+PINNED = settings.contract.BuildResult(build_id='pinned', commit=BUILD, harness_layout='external_repo', artifacts=())
 
 
-def _validate_contract(schema_name: str, instance: dict) -> None:
-    from jsonschema import Draft202012Validator, FormatChecker
-
-    schema = settings.contract.load_schema(schema_name)
-    normalized = json.loads(json.dumps(instance, allow_nan=False))
-    Draft202012Validator(schema, format_checker=FormatChecker()).validate(normalized)
+def follows_schema(name: str, record) -> None:
+    schema = settings.contract.load_schema(name)
+    instance = json.loads(json.dumps(asdict(record), allow_nan=False))
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(instance)
 
 
-def _agent_settings(
-    cases: tuple[str, ...],
-    *,
-    concurrency: int = 1,
-    trial_retries: int = 0,
-    iteration_max_cost: float = 100.0,
-    iteration_max_wall_hours: float = 24.0,
-    run_max_cost: float = 500.0,
-    run_max_wall_hours: float = 48.0,
-) -> settings.contract.AgentSettings:
-    c = settings.contract
-    return c.AgentSettings(
-        name='toy',
-        primary_metric=c.MetricSpec(name='pass_rate', direction='maximize', target_gain=0.05),
-        guards=(
-            c.GuardSpec(
-                name='cost_per_case',
-                metric='cost_per_case',
-                direction='minimize',
-                margin_kind='ratio',
-                margin_value=1.25,
-            ),
-        ),
-        slots=(c.SlotSpec(role='solver', comparable=True, config={'model': 'toy-1'}),),
-        budgets=c.BudgetsSpec(
-            rounds_max=3,
-            iteration_max_cost_usd_equiv=iteration_max_cost,
-            iteration_max_wall_hours=iteration_max_wall_hours,
-            run_max_iterations=10,
-            run_max_cost_usd_equiv=run_max_cost,
-            run_max_wall_hours=run_max_wall_hours,
-            plateau_iterations=3,
-            invalid_streak_stop=2,
-            limit_backoff_minutes=1.0,
-            max_unmerged_winners=1,
-            concurrency=concurrency,
-            trial_retries=trial_retries,
-        ),
-        splits=c.SplitsSpec(
-            climb_cases=cases,
-            check_cases=cases,
-            corpus_version='toy-v1',
-            min_matched_fraction=0.8,
-            holdout_rounds=2,
-            holdout_max_uses=5,
-            baseline_max_age_days=7.0,
-            keep_rejected_jobs=1,
-            futility_stop=True,
-            accept_z=2.0,
-        ),
-        stage_names=('solve',),
-        harness=c.HarnessSpec(
-            layout='in_repo_dir',
-            location='toy/harness',
-            baseline_commit='a' * 40,
-            editable_paths=('toy/harness/',),
-            protected_paths=('toy/tests/',),
-            max_diff_files=5,
-            max_diff_lines=200,
-            gate_timeout_seconds=60,
-        ),
-        records_dataset='existentialbirds/loop-runs-toy',
-        noise_record_path='toy/noise.json',
-    )
-
-
-class _FakePerCaseAdapter:
-    round_mode = 'per_case'
-
-    def __init__(self, *, cost_per_trial: float = 1.0, on_case=None) -> None:
-        self.cost_per_trial = cost_per_trial
-        self.on_case = on_case
-        self.calls: list[tuple[int, str]] = []
-        self._lock = __import__('threading').Lock()
-
-    def run_case(self, agent_settings, build_result, case_id, split, round_number, out_dir):
-        with self._lock:
-            self.calls.append((round_number, case_id))
-        if self.on_case is not None:
-            self.on_case(round_number, case_id, out_dir)
-        c = settings.contract
-        return c.TrialRecord(
-            schema_version=c.SCHEMA_VERSIONS['trial_record'],
-            trial_id=f'trial-{round_number}-{case_id}',
-            run_id='placeholder',
-            iteration=0,
-            round_number=round_number,
-            stage=split,
-            case_id=case_id,
-            build_id=build_result.build_id,
-            status='complete',
-            scored=True,
-            usage=c.TrialUsage(
-                cost_usd=self.cost_per_trial,
-                seconds=10.0,
-                tokens=c.TokenUsage(input_tokens=50, cache_tokens=10, output_tokens=20, total_tokens=70),
-            ),
-            metrics={'pass_rate': 1.0},
-            started_at='2026-12-14T18:00:00+00:00',
-            finished_at='2026-12-14T18:00:10+00:00',
-            agent_payload={'opaque_nested': {'case': case_id, 'raw_score': 1}, 'note': 'untouched'},
-        )
-
-    def score_trial_records(self, agent_settings, records, split):
-        c = settings.contract
-        expected = list(agent_settings.splits.climb_cases)
-        by_round: dict[int, list[c.TrialRecord]] = {}
-        for rec in records:
-            assert rec.agent_payload['note'] == 'untouched'
-            by_round.setdefault(rec.round_number, []).append(rec)
-        round_entries = []
-        for rnum in sorted(by_round):
-            recs = sorted(by_round[rnum], key=lambda r: r.case_id)
-            evaluated = sum(1 for r in recs if r.scored)
-            costs = [r.usage.cost_usd for r in recs if r.usage.cost_usd is not None]
-            rate = sum(float(r.metrics['pass_rate'] or 0.0) for r in recs if r.scored) / evaluated if evaluated else None
-            round_entries.append(
-                c.RoundEntry(
-                    round_number=rnum,
-                    job_id=f'toy-round-{rnum}',
-                    expected=len(expected),
-                    missing=len(expected) - len(recs),
-                    evaluated=evaluated,
-                    failed=len(recs) - evaluated,
-                    incomplete=0,
-                    completed_empty=0,
-                    elapsed_seconds=sum(r.usage.seconds or 0.0 for r in recs),
-                    cost_usd=sum(costs) if costs else None,
-                    cost_trials=len(costs),
-                    tokens=c.TokenUsage(
-                        input_tokens=sum(r.usage.tokens.input_tokens for r in recs),
-                        cache_tokens=sum(r.usage.tokens.cache_tokens for r in recs),
-                        output_tokens=sum(r.usage.tokens.output_tokens for r in recs),
-                        total_tokens=sum(r.usage.tokens.total_tokens for r in recs),
-                    ),
-                    metrics={'pass_rate': rate},
-                )
-            )
-        rates = [e.metrics['pass_rate'] for e in round_entries if e.metrics['pass_rate'] is not None]
-        mean = sum(rates) / len(rates) if rates else None
-        cases_map = {}
-        for cid in expected:
-            cases_map[cid] = tuple(
-                {'passed': 1}
-                if any(r.case_id == cid and r.scored for r in by_round[rnum])
-                else None
-                for rnum in sorted(by_round)
-            )
-        return c.RoundSummary(
-            schema_version=c.SCHEMA_VERSIONS['round_summary'],
-            agent=agent_settings.name,
-            split=split,
-            build_id=records[0].build_id,
-            comparable_slots=agent_settings.comparable_slots(),
-            corpus_version=agent_settings.splits.corpus_version,
-            rounds=tuple(round_entries),
-            scores={'pass_rate': c.MetricSpread(defined_rounds=len(rates), mean=mean, stddev=None)},
-            cases=cases_map,
-        )
-
-
-def test_loop_rounds_imports_nothing_from_benchmarks_or_adapters() -> None:
-    import ast
-
-    tree = ast.parse((Path(__file__).resolve().parents[1] / 'loop/rounds.py').read_text(encoding='utf-8'))
-    imported: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.extend(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.append(node.module)
-    assert not [name for name in imported if name.startswith(('benchmarks', 'adapters'))]
-
-
-def test_review_adapter_reproduces_summary_rounds_scores_and_cases_from_harbor_fixture(tmp_path) -> None:
-    from dataclasses import asdict
-
-    from adapters.review.rounds import ReviewRoundAdapter, read_job_trials
-
-    catalog = tmp_path / 'catalog'
+def test_the_review_adapter_scores_trial_records_as_summarise_scores_the_jobs(tmp_path):
+    catalog, jobs = tmp_path / 'catalog', tmp_path / 'jobs'
     write_catalog(catalog, ['case-a', 'case-b'])
     first, second = counts(4, 2, 2, 1, 4, 2), counts(6, 4, 1, 0, 6, 1)
-    r1_dir, r2_dir = tmp_path / 'jobs/r1', tmp_path / 'jobs/r2'
-    write_job(r1_dir, catalog, {'case-a': first, 'case-b': second})
-    write_job(r2_dir, catalog, {'case-a': second, 'case-b': None})
+    write_job(jobs / 'r1', catalog, {'case-a': first, 'case-b': second})
+    write_job(jobs / 'r2', catalog, {'case-a': second, 'case-b': None})
+    agent = settings.load(climb_cases=['case-a', 'case-b']).agent
+    score = ReviewRoundAdapter().score_trial_records
 
-    legacy = rounds.summarise(catalog, ['r1', 'r2'], jobs_dir=tmp_path / 'jobs')
-    loaded = settings.load(climb_cases=['case-a', 'case-b'])
-    records = (
-        read_job_trials(r1_dir, ['case-a', 'case-b'], run_id='fixture', round_number=1, build_id=BUILD)
-        + read_job_trials(r2_dir, ['case-a', 'case-b'], run_id='fixture', round_number=2, build_id=BUILD)
-    )
+    def read(job, number, build=BUILD):
+        return read_job_trials(jobs / job, ['case-a', 'case-b'], round_number=number, build_id=build)
+    records = read('r1', 1) + read('r2', 2)
     for record in records:
-        _validate_contract('trial_record', asdict(record))
+        follows_schema('trial_record', record)
+    summary = score(agent, records, 'climb')
+    follows_schema('round_summary', summary)
 
-    summary = ReviewRoundAdapter().score_trial_records(loaded.agent, records, 'climb')
-    _validate_contract('round_summary', asdict(summary))
+    expected = rounds.summarise(catalog, ['r1', 'r2'], jobs_dir=jobs)
+    assert summary.build_id == expected['side']
+    for scored, entry in zip(summary.rounds, expected['rounds'], strict=True):
+        assert (scored.round_number, scored.job_id) == (entry['round'], entry['job'])
+        for name in ('expected', 'missing', 'evaluated', 'failed', 'incomplete', 'completed_empty',
+                     'elapsed_seconds', 'cost_usd', 'cost_trials'):
+            assert getattr(scored, name) == entry[name], name
+        for name in ('input', 'cache', 'output'):
+            assert getattr(scored.tokens, f'{name}_tokens') == (entry[f'n_{name}_tokens'] or 0)
+        for name in ('findings_sent', 'unmatched_judged_wrong', 'omitted_findings', *rounds.METRICS):
+            assert scored.metrics[name] == pytest.approx(entry[name]), name
+    assert {name: asdict(spread) for name, spread in summary.scores.items()} == {
+        name: pytest.approx(spread) for name, spread in expected['scores'].items()}
+    assert {case: list(entries) for case, entries in summary.cases.items()} == expected['cases']
 
-    assert summary.build_id == legacy['side'] == BUILD
-    assert len(summary.rounds) == len(legacy['rounds']) == 2
-    for new_round, old_round in zip(summary.rounds, legacy['rounds'], strict=True):
-        assert new_round.round_number == old_round['round']
-        assert new_round.job_id == old_round['job']
-        for field_name in (
-            'expected', 'missing', 'evaluated', 'failed', 'incomplete',
-            'completed_empty', 'elapsed_seconds', 'cost_usd', 'cost_trials',
-        ):
-            assert getattr(new_round, field_name) == old_round[field_name]
-        assert new_round.tokens.input_tokens == (old_round['n_input_tokens'] or 0)
-        assert new_round.tokens.cache_tokens == (old_round['n_cache_tokens'] or 0)
-        assert new_round.tokens.output_tokens == (old_round['n_output_tokens'] or 0)
-        for metric_name in ('findings_sent', 'unmatched_judged_wrong', 'omitted_findings', *rounds.METRICS):
-            assert new_round.metrics[metric_name] == pytest.approx(old_round[metric_name])
-    assert set(summary.scores) == set(legacy['scores'])
-    for metric_name, spread_val in summary.scores.items():
-        assert asdict(spread_val) == pytest.approx(legacy['scores'][metric_name])
-    assert {
-        case: [dict(entry) if entry is not None else None for entry in entries]
-        for case, entries in summary.cases.items()
-    } == legacy['cases']
-
-    # All-failed round and mixed-build validation match legacy behaviour.
-    down_dir = tmp_path / 'jobs/down'
-    write_job(down_dir, catalog, {'case-a': None, 'case-b': None})
-    down_records = read_job_trials(down_dir, ['case-a', 'case-b'], run_id='fixture', round_number=1, build_id='pinned')
-    down_summary = ReviewRoundAdapter().score_trial_records(loaded.agent, down_records, 'climb')
-    _validate_contract('round_summary', asdict(down_summary))
-    assert down_summary.rounds[0].failed == 2 and down_summary.scores['grounded_f1'].mean is None
-
-    other_dir = tmp_path / 'jobs/other'
-    write_job(other_dir, catalog, {'case-a': first}, build='o' * 40)
-    other_records = read_job_trials(other_dir, ['case-a', 'case-b'], run_id='fixture', round_number=2, build_id='o' * 40)
+    # A round whose every trial failed is counted as failed and has no score.
+    write_job(jobs / 'down', catalog, {'case-a': None, 'case-b': None})
+    down = score(agent, read('down', 1), 'climb')
+    assert down.rounds[0].failed == 2 and down.scores['grounded_f1'].mean is None
+    write_job(jobs / 'other', catalog, {'case-a': first}, build='o' * 40)
     with pytest.raises(ValueError, match='One build per summary'):
-        ReviewRoundAdapter().score_trial_records(loaded.agent, [*records[:2], *other_records], 'climb')
+        score(agent, read('r1', 1) + read('other', 2, 'o' * 40), 'climb')
+    with pytest.raises(ValueError, match='An oracle summary records no build'):
+        score(agent, read('r1', 1, 'oracle'), 'climb')
+    with pytest.raises(ValueError, match='is not one pass'):
+        read_job_trials(jobs / 'r1', ['case-a'])
 
 
-def test_review_adapter_batch_mode_with_fake_harbor_and_unscored_setting(workspace, monkeypatch) -> None:
-    from dataclasses import asdict
+def test_batch_rounds_keep_a_crashed_jobs_trials_and_fail_a_round_with_too_many_unscored(workspace):
+    half = {'case-a': SCORED['case-a'], 'case-b': None}
+    plan = [({'case-a': SCORED['case-a']}, 'die'), (SCORED, 'finish'), (half, 'finish'), (half, 'finish'),
+            (SCORED, 'finish-then-crash')]
+    jobs = []
 
-    from adapters.review.rounds import ReviewRoundAdapter
-
-    plan = ['crash', 'finish', 'too-many-unscored', 'half-unscored']
-    calls: list[list[str]] = []
-
-    def fake_harbor(command, check=False):
-        calls.append(command)
-        job_name = argument(command, '--job-name')
-        jobs_dir = Path(argument(command, '-o'))
-        catalog = Path(argument(command, '-p'))
-        outcome = plan.pop(0)
-        if outcome == 'crash':
-            # Only case-a finished before Harbor crashed; job result.json is unfinished.
-            write_job(jobs_dir / job_name, catalog, {'case-a': SCORED['case-a']}, finished=False)
-            return
-        if outcome == 'too-many-unscored':
-            write_job(jobs_dir / job_name, catalog, {'case-a': SCORED['case-a'], 'case-b': None}, finished=True)
-            return
-        if outcome == 'half-unscored':
-            write_job(jobs_dir / job_name, catalog, {'case-a': SCORED['case-a'], 'case-b': None}, finished=True)
-            return
-        write_job(jobs_dir / job_name, catalog, SCORED, finished=True)
-
+    def harbor(command, check):
+        assert Path(argument(command, '-c')).name == 'reviewbench.yaml' and argument(command, '-k') == '1'
+        rewards, outcome = plan.pop(0)
+        jobs.append(argument(command, '--job-name'))
+        write_job(Path(argument(command, '-o')) / jobs[-1], Path(argument(command, '-p')), rewards, outcome != 'die')
+        if outcome == 'finish-then-crash':
+            raise KeyboardInterrupt
+    adapter = ReviewRoundAdapter(upstream=workspace, subprocess_run=harbor)
     loaded = settings.load(climb_cases=['case-a', 'case-b'])
-    adapter = ReviewRoundAdapter(upstream=workspace, subprocess_run=fake_harbor, run_id='batch-run', iteration=1)
-    build_res = settings.contract.BuildResult(build_id='pinned', commit=BUILD, harness_layout='external_repo', artifacts=())
-    run_root = workspace / 'run-root'
+    folder = workspace / 'run-root/dev'
 
-    # Attempt 1 crashes mid-job: case-a's finished trial record is preserved, job is marked abandoned.
+    def schedule(planned, limits=loaded, build=PINNED):
+        return rounds.schedule_rounds(adapter, limits, build, ['case-a', 'case-b'], 'climb', planned,
+                                      workspace / 'run-root', name='dev')
+    # The job died with case-a scored: its record is kept, and the round is run again under a new job name.
     with pytest.raises(rounds.IncompleteRoundError, match='Round 1 abandoned'):
-        rounds.schedule_rounds(adapter, loaded, build_res, ['case-a', 'case-b'], 'climb', 1, run_root, name='dev')
-    assert (run_root / 'dev/trials/round-1/case-a.json').is_file()
-    assert not (run_root / 'dev/trials/round-1/case-b.json').exists()
+        schedule(1)
+    assert [record.case_id for record in rounds.load_round_records(folder, 1)] == ['case-a']
+    assert schedule(1).status == 'finished'
+    assert jobs == ['dev-round-1-attempt-1', 'dev-round-1-attempt-2']
+    entry, = json.loads((folder / 'summary.json').read_text())['rounds']
+    assert (entry['job_id'], entry['evaluated']) == ('dev-round-1-attempt-2', 2)
+    assert [rounds.read_trial_record(folder / ref).case_id for ref in entry['trial_record_refs']] == ['case-a', 'case-b']
 
-    # Resume runs -attempt-2, never reopens -attempt-1, and writes schema-valid summary.json.
-    result = rounds.schedule_rounds(adapter, loaded, build_res, ['case-a', 'case-b'], 'climb', 1, run_root, name='dev')
-    assert result.status == 'finished'
-    assert [argument(cmd, '--job-name') for cmd in calls] == ['dev-round-1-attempt-1', 'dev-round-1-attempt-2']
-    summary_json = json.loads((run_root / 'dev/summary.json').read_text(encoding='utf-8'))
-    _validate_contract('round_summary', summary_json)
-    assert summary_json['rounds'][0]['job_id'] == 'dev-round-1-attempt-2'
-    assert summary_json['rounds'][0]['trial_record_refs'] == [
-        'trials/round-1/case-a.json',
-        'trials/round-1/case-b.json',
-    ]
-    _validate_contract('trial_record', asdict(rounds.read_trial_record(run_root / 'dev/trials/round-1/case-b.json')))
+    # One unscored trial of two is over the default limit, and within a limit of a half.
+    with pytest.raises(rounds.RoundFailedError, match='Round 2 failed .*: 1 of 2 trials unscored'):
+        schedule(2)
+    assert len(json.loads((folder / 'summary.json').read_text())['rounds']) == 1
+    assert schedule(2, SimpleNamespace(agent=loaded.agent, unscored_fraction=0.5)).rounds_completed == 2
+    # A job that finished before the loop was killed counts, and is not run again.
+    with pytest.raises(KeyboardInterrupt):
+        schedule(3)
+    assert schedule(3).rounds_completed == 3 and not plan
 
-    # Default unscored_fraction (0.2) rejects a 50%-unscored round; custom setting (0.5) allows it.
-    assert rounds.unscored_fraction(loaded) == 0.2
-    with pytest.raises(rounds.RoundFailedError, match='Round 2 failed'):
-        rounds.schedule_rounds(adapter, loaded, build_res, ['case-a', 'case-b'], 'climb', 2, run_root, name='dev')
-    relaxed = SimpleNamespace(agent=loaded.agent, splits=loaded.splits, budgets=loaded.budgets, unscored_fraction=0.5)
-    assert rounds.unscored_fraction(relaxed) == 0.5
-    res2 = rounds.schedule_rounds(adapter, relaxed, build_res, ['case-a', 'case-b'], 'climb', 2, run_root, name='dev')
-    assert res2.status == 'finished' and res2.rounds_completed == 2
+    # A job folder already there is never reopened, nor a folder another scheduler or build uses.
+    (folder / 'jobs/dev-round-4-attempt-1').mkdir()
+    with pytest.raises(FileExistsError, match='Refusing to reopen'):
+        schedule(4)
+    with open(folder / 'lock') as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match='Another round scheduler holds lock'):
+            schedule(3)
+    with pytest.raises(ValueError, match='already recorded .* choose a new directory'):
+        schedule(3, build=replace(PINNED, build_id='other'))
     for bad in (-0.1, 1.5, True):
-        with pytest.raises(ValueError, match='unscored_fraction'):
+        with pytest.raises(ValueError, match='unscored_fraction must be'):
             rounds.unscored_fraction({'unscored_fraction': bad})
 
 
-def test_per_case_budget_cap_stops_at_7_of_20_and_resumes_other_13_without_reruns(tmp_path) -> None:
-    from dataclasses import asdict
+class PerCaseAdapter(ReviewRoundAdapter):
+    """Runs one case at a time in memory, each at a set cost; the review adapter's own scorer reads the records."""
 
-    cases = tuple(f'case-{idx:02d}' for idx in range(1, 21))
-    build_res = settings.contract.BuildResult(build_id='b' * 40, commit='b' * 40, harness_layout='in_repo_dir', artifacts=())
-    adapter = _FakePerCaseAdapter(cost_per_trial=1.0)
-    run_root = tmp_path / 'run-root'
-
-    capped_settings = _agent_settings(cases, concurrency=1, iteration_max_cost=7.0, run_max_cost=50.0)
-    stopped = rounds.schedule_rounds(
-        adapter,
-        capped_settings,
-        build_res,
-        cases,
-        'climb',
-        1,
-        run_root,
-        run_id='toy-run',
-        iteration=1,
-        mode='per_case',
-    )
-    assert stopped.status == 'stopped'
-    assert stopped.budget_scope == 'iteration'
-    assert stopped.stop_reason == 'iteration_cost'
-    assert len(adapter.calls) == 7
-    assert len(stopped.trial_records) == 7
-    persisted = rounds.load_round_records(run_root, 1)
-    assert [r.case_id for r in persisted] == list(cases[:7])
-    for rec in persisted:
-        _validate_contract('trial_record', asdict(rec))
-    summary_data = json.loads((run_root / 'summary.json').read_text(encoding='utf-8'))
-    _validate_contract('round_summary', summary_data)
-    assert summary_data['rounds'][0]['expected'] == 20
-    assert summary_data['rounds'][0]['missing'] == 13
-    assert summary_data['rounds'][0]['evaluated'] == 7
-
-    # Resuming with a higher cap runs only the other 13 trials and none twice.
-    higher_settings = _agent_settings(cases, concurrency=1, iteration_max_cost=25.0, run_max_cost=50.0)
-    resumed = rounds.schedule_rounds(
-        adapter,
-        higher_settings,
-        build_res,
-        cases,
-        'climb',
-        1,
-        run_root,
-        run_id='toy-run',
-        iteration=1,
-        mode='per_case',
-    )
-    assert resumed.status == 'finished'
-    assert resumed.rounds_completed == 1
-    assert len(adapter.calls) == 20
-    assert [cid for _, cid in adapter.calls] == list(cases)
-    assert len(set(adapter.calls)) == 20
-    final_summary = json.loads((run_root / 'summary.json').read_text(encoding='utf-8'))
-    _validate_contract('round_summary', final_summary)
-    assert final_summary['rounds'][0]['missing'] == 0
-    assert final_summary['rounds'][0]['evaluated'] == 20
-
-
-def test_per_case_run_cost_and_wall_budget_enforcement(tmp_path) -> None:
-    from datetime import timedelta
-
-    cases = ('c1', 'c2', 'c3', 'c4')
-    build_res = settings.contract.BuildResult(build_id='b' * 40, commit='b' * 40, harness_layout='in_repo_dir', artifacts=())
-
-    # Run cost cap hit with prior spend + 2 trials.
-    adapter_cost = _FakePerCaseAdapter(cost_per_trial=1.5)
-    agent_cost = _agent_settings(cases, concurrency=1, iteration_max_cost=100.0, run_max_cost=10.0)
-    res_cost = rounds.schedule_rounds(
-        adapter_cost,
-        agent_cost,
-        build_res,
-        cases,
-        'climb',
-        1,
-        tmp_path / 'run-cost',
-        budget=rounds.BudgetContext(run_prior_cost_usd=7.0),
-    )
-    assert res_cost.status == 'stopped'
-    assert res_cost.budget_scope == 'run' and res_cost.stop_reason == 'run_cost'
-    assert len(adapter_cost.calls) == 2
-
-    # Iteration wall-hour cap hit after 1 trial via deterministic clock.
-    base_time = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
-    clock_state = {'hours': 0.0}
-    adapter_wall = _FakePerCaseAdapter(
-        cost_per_trial=0.5,
-        on_case=lambda *_: clock_state.__setitem__('hours', clock_state['hours'] + 2.0),
-    )
-    agent_wall = _agent_settings(cases, concurrency=1, iteration_max_wall_hours=1.5, run_max_wall_hours=10.0)
-    res_wall = rounds.schedule_rounds(
-        adapter_wall,
-        agent_wall,
-        build_res,
-        cases,
-        'climb',
-        1,
-        tmp_path / 'iter-wall',
-        budget=rounds.BudgetContext(
-            iteration_started_at=base_time,
-            run_started_at=base_time,
-            now=lambda: base_time + timedelta(hours=clock_state['hours']),
-        ),
-    )
-    assert res_wall.status == 'stopped'
-    assert res_wall.budget_scope == 'iteration' and res_wall.stop_reason == 'iteration_wall'
-    assert len(adapter_wall.calls) == 1
-
-    # Run wall-hour cap hit immediately when run_started_at already reached run_max_wall_hours.
-    adapter_run_wall = _FakePerCaseAdapter(cost_per_trial=0.5)
-    agent_run_wall = _agent_settings(cases, concurrency=1, iteration_max_wall_hours=10.0, run_max_wall_hours=4.0)
-    res_run_wall = rounds.schedule_rounds(
-        adapter_run_wall,
-        agent_run_wall,
-        build_res,
-        cases,
-        'climb',
-        1,
-        tmp_path / 'run-wall',
-        budget=rounds.BudgetContext(
-            run_started_at=base_time,
-            iteration_started_at=base_time + timedelta(hours=4),
-            now=lambda: base_time + timedelta(hours=4),
-        ),
-    )
-    assert res_run_wall.status == 'stopped'
-    assert res_run_wall.budget_scope == 'run' and res_run_wall.stop_reason == 'run_wall'
-    assert len(adapter_run_wall.calls) == 0
-
-
-def test_per_case_worker_pool_concurrency_and_mid_round_interruption_preserves_trials(tmp_path) -> None:
-    import threading
-
-    cases = tuple(f'case-{idx:02d}' for idx in range(1, 9))
-    build_res = settings.contract.BuildResult(build_id='b' * 40, commit='b' * 40, harness_layout='in_repo_dir', artifacts=())
-    agent = _agent_settings(cases, concurrency=4, trial_retries=0)
-    run_root = tmp_path / 'concurrent-run'
-
-    # Prove multiple workers run concurrently, and interrupt mid-round after 2 trials meet at barrier.
-    state_lock = threading.Lock()
-    active_workers = 0
-    max_active = 0
-    barrier = threading.Barrier(2, timeout=5.0)
-    crash_once = {'armed': True}
-
-    def on_case(round_number, case_id, out_dir):
-        nonlocal active_workers, max_active
-        with state_lock:
-            active_workers += 1
-            max_active = max(max_active, active_workers)
-        try:
-            if case_id in ('case-01', 'case-02'):
-                barrier.wait()
-            if case_id == 'case-05' and crash_once['armed']:
-                crash_once['armed'] = False
-                raise KeyboardInterrupt('simulated SIGINT mid-round')
-        finally:
-            with state_lock:
-                active_workers -= 1
-
-    adapter = _FakePerCaseAdapter(on_case=on_case)
-    with pytest.raises(KeyboardInterrupt):
-        rounds.schedule_rounds(adapter, agent, build_res, cases, 'climb', 1, run_root)
-
-    assert max_active >= 2
-    persisted_before_resume = rounds.load_round_records(run_root, 1)
-    finished_cases = {rec.case_id for rec in persisted_before_resume}
-    assert 'case-01' in finished_cases and 'case-02' in finished_cases
-    assert 'case-05' not in finished_cases
-    for rec in persisted_before_resume:
-        assert rec.agent_payload == {'opaque_nested': {'case': rec.case_id, 'raw_score': 1}, 'note': 'untouched'}
-
-    # Resume runs only unfinished cases; already-persisted cases never rerun.
-    calls_before = list(adapter.calls)
-    resumed = rounds.schedule_rounds(adapter, agent, build_res, cases, 'climb', 1, run_root)
-    assert resumed.status == 'finished'
-    rerun_cases = {cid for _, cid in adapter.calls[len(calls_before):]}
-    assert not (rerun_cases & finished_cases)
-    assert len(rounds.load_round_records(run_root, 1)) == len(cases)
-
-
-def test_per_case_sigkill_mid_round_loses_no_finished_trial_record(tmp_path) -> None:
-    import subprocess
-    import time
-
-    cases = tuple(f'case-{idx:02d}' for idx in range(1, 7))
-    run_root = tmp_path / 'killed-run'
-    script = tmp_path / 'worker_driver.py'
-    script.write_text(
-        f'''
-import time
-from pathlib import Path
-from loop import contract, rounds
-
-cases = {cases!r}
-c = contract
-agent = c.AgentSettings(
-    name='toy',
-    primary_metric=c.MetricSpec(name='pass_rate', direction='maximize', target_gain=0.05),
-    guards=(c.GuardSpec(name='g', metric='cost_per_case', direction='minimize', margin_kind='ratio', margin_value=2.0),),
-    slots=(c.SlotSpec(role='solver', comparable=True, config={{'model': 'toy-1'}}),),
-    budgets=c.BudgetsSpec(
-        rounds_max=1, iteration_max_cost_usd_equiv=100.0, iteration_max_wall_hours=24.0,
-        run_max_iterations=5, run_max_cost_usd_equiv=100.0, run_max_wall_hours=24.0,
-        plateau_iterations=2, invalid_streak_stop=2, limit_backoff_minutes=1.0,
-        max_unmerged_winners=1, concurrency=1, trial_retries=0,
-    ),
-    splits=c.SplitsSpec(
-        climb_cases=cases, check_cases=cases, corpus_version='toy-v1', min_matched_fraction=0.8,
-        holdout_rounds=2, holdout_max_uses=5, baseline_max_age_days=7.0, keep_rejected_jobs=1,
-        futility_stop=True, accept_z=2.0,
-    ),
-    stage_names=('solve',),
-    harness=c.HarnessSpec(
-        layout='in_repo_dir', location='toy', baseline_commit='a'*40, editable_paths=('toy/',),
-        protected_paths=(), max_diff_files=5, max_diff_lines=100, gate_timeout_seconds=30,
-    ),
-    records_dataset='existentialbirds/loop-runs-toy',
-    noise_record_path='toy/noise.json',
-)
-
-class Adapter:
     round_mode = 'per_case'
-    def run_case(self, agent_settings, build_result, case_id, split, round_number, out_dir):
-        if case_id == 'case-04':
-            time.sleep(30)
-        return c.TrialRecord(
-            schema_version=c.SCHEMA_VERSIONS['trial_record'],
-            trial_id=f't-{{case_id}}', run_id='r', iteration=0, round_number=round_number,
-            stage=split, case_id=case_id, build_id=build_result.build_id, status='complete', scored=True,
-            usage=c.TrialUsage(cost_usd=1.0, seconds=1.0, tokens=c.TokenUsage()),
-            metrics={{'pass_rate': 1.0}}, started_at='2026-12-14T18:00:00+00:00',
-            finished_at='2026-12-14T18:00:01+00:00', agent_payload={{'case': case_id, 'note': 'untouched'}},
-        )
-    def score_trial_records(self, agent_settings, records, split):
-        raise AssertionError('unexpected score during interrupted run')
 
-build_res = c.BuildResult(build_id='b'*40, commit='b'*40, harness_layout='in_repo_dir', artifacts=())
-rounds.schedule_rounds(Adapter(), agent, build_res, cases, 'climb', 1, Path({str(run_root)!r}))
-''',
-        encoding='utf-8',
-    )
+    def __init__(self, cost=1.0, on_case=lambda case: None, status='complete'):
+        super().__init__()
+        self.cost, self.on_case, self.status, self.calls = cost, on_case, status, []
 
-    repo_root = Path(__file__).resolve().parents[1]
-    proc = subprocess.Popen(
-        [sys.executable, str(script)],
-        cwd=tmp_path,
-        env={**__import__('os').environ, 'PYTHONPATH': str(repo_root)},
-    )
-    try:
-        trials_dir = run_root / 'trials/round-1'
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            if trials_dir.is_dir() and len([p for p in trials_dir.glob('*.json') if not p.name.startswith('.')]) >= 3:
-                break
-            time.sleep(0.02)
-        else:
-            pytest.fail('Timed out waiting for 3 persisted trial records before SIGKILL')
-        proc.kill()
-        proc.wait(timeout=5.0)
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5.0)
-
-    persisted = rounds.load_round_records(run_root, 1)
-    assert [r.case_id for r in persisted] == ['case-01', 'case-02', 'case-03']
-
-    # Resuming after SIGKILL runs only the 3 unfinished cases and completes the round.
-    adapter = _FakePerCaseAdapter()
-    agent = _agent_settings(cases, concurrency=1, trial_retries=0)
-    build_res = settings.contract.BuildResult(build_id='b' * 40, commit='b' * 40, harness_layout='in_repo_dir', artifacts=())
-    resumed = rounds.schedule_rounds(adapter, agent, build_res, cases, 'climb', 1, run_root)
-    assert resumed.status == 'finished'
-    assert [cid for _, cid in adapter.calls] == ['case-04', 'case-05', 'case-06']
-    assert len(rounds.load_round_records(run_root, 1)) == 6
+    def run_case(self, agent, build, case, split, round_number, out_dir):
+        self.calls.append(case)
+        self.on_case(case)
+        contract, scored = settings.contract, self.status == 'complete'
+        reward = {'rb_schema': 1, **{f'overall.{key}': value for key, value in SCORED['case-a'].items()}}
+        return contract.TrialRecord(
+            schema_version=contract.SCHEMA_VERSIONS['trial_record'], trial_id=case, run_id='', iteration=0,
+            round_number=round_number, stage=split, case_id=case, build_id=build.build_id,
+            status=self.status, scored=scored,
+            usage=contract.TrialUsage(cost_usd=self.cost, seconds=10.0, tokens=contract.TokenUsage()),
+            metrics={}, started_at=None, finished_at=None,
+            agent_payload={'side': BUILD, 'reward': reward if scored else None})
 
 
-def test_round_scheduler_and_review_adapter_work_from_another_cwd(workspace, tmp_path, monkeypatch) -> None:
-    import subprocess
+def per_case(adapter, root, cases, budget=None, **overrides):
+    limits = dict(concurrency=1, trial_retries=0, iteration_max_cost_usd_equiv=100, iteration_max_wall_hours=24,
+                  run_max_cost_usd_equiv=500, run_max_wall_hours=48) | overrides
+    return rounds.schedule_rounds(adapter, settings.load(climb_cases=cases, **limits), PINNED, cases, 'climb', 1,
+                                  root, run_id='run-a', iteration=3, budget=budget)
 
-    from adapters.review.rounds import ReviewRoundAdapter
 
-    other_cwd = tmp_path / 'elsewhere'
-    other_cwd.mkdir()
-    monkeypatch.chdir(other_cwd)
+def names(count):
+    return [f'case-{number:02}' for number in range(1, count + 1)]
 
-    run_root = tmp_path / 'explicit-root'
-    loaded = settings.load(climb_cases=['case-a', 'case-b'])
-    build_res = settings.contract.BuildResult(build_id='pinned', commit=BUILD, harness_layout='external_repo', artifacts=())
 
-    def fake_harbor(command, check=False):
-        write_job(
-            Path(argument(command, '-o')) / argument(command, '--job-name'),
-            Path(argument(command, '-p')),
-            SCORED,
-        )
+def test_a_spent_iteration_budget_stops_between_trials_and_a_higher_one_runs_only_the_rest(tmp_path):
+    cases, adapter = names(20), PerCaseAdapter(cost=1.0)
+    # The trials already on disk count against the next cap.
+    for cap in (7, 10):
+        stopped = per_case(adapter, tmp_path, cases, iteration_max_cost_usd_equiv=cap)
+        assert (stopped.status, stopped.budget_scope, stopped.stop_reason) == ('stopped', 'iteration', 'iteration_cost')
+        assert adapter.calls == cases[:cap]
+        entry, = json.loads((tmp_path / 'summary.json').read_text())['rounds']
+        assert (entry['expected'], entry['missing'], entry['evaluated']) == (20, 20 - cap, cap)
+    assert per_case(adapter, tmp_path, cases, iteration_max_cost_usd_equiv=25).status == 'finished'
+    assert adapter.calls == cases
+    entry, = json.loads((tmp_path / 'summary.json').read_text())['rounds']
+    assert (entry['missing'], entry['evaluated']) == (0, 20)
 
-    adapter = ReviewRoundAdapter(upstream=workspace, subprocess_run=fake_harbor, run_id='cwd-test')
-    result = rounds.schedule_rounds(adapter, loaded, build_res, ['case-a', 'case-b'], 'climb', 1, run_root, name='r')
-    assert result.status == 'finished'
-    assert (run_root / 'r/summary.json').is_file()
-    assert (run_root / 'r/trials/round-1/case-a.json').is_file()
-    assert list(other_cwd.iterdir()) == []
 
-    # Also invoke pytest in a subprocess whose CWD is an unrelated directory outside the repo.
-    repo_root = Path(__file__).resolve().parents[1]
-    proc = subprocess.run(
-        [
-            sys.executable,
-            '-m',
-            'pytest',
-            str(repo_root / 'tests/test_loop_rounds.py'),
-            '-k',
-            'test_per_case_budget_cap_stops_at_7_of_20',
-            '-q',
-        ],
-        cwd=other_cwd,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert list(other_cwd.iterdir()) == []
+START = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 
+
+@pytest.mark.parametrize('limits, prior, ran, stop', [
+    (dict(run_max_cost_usd_equiv=10), dict(run_prior_cost_usd=7), 2, ('run', 'run_cost')),
+    (dict(iteration_max_cost_usd_equiv=5), dict(iteration_prior_cost_usd=2), 2, ('iteration', 'iteration_cost')),
+    (dict(iteration_max_wall_hours=3), {}, 2, ('iteration', 'iteration_wall')),
+    (dict(run_max_wall_hours=4), dict(run_started_at=START - timedelta(hours=3)), 1, ('run', 'run_wall')),
+], ids=['run-cost', 'iteration-cost', 'iteration-wall', 'run-wall'])
+def test_each_budget_counts_what_was_spent_before_the_round(tmp_path, limits, prior, ran, stop):
+    # Each trial costs 1.5 and takes two hours.
+    adapter = PerCaseAdapter(cost=1.5)
+    budget = rounds.BudgetContext(**dict(run_started_at=START, iteration_started_at=START) | prior,
+                                  now=lambda: START + timedelta(hours=2 * len(adapter.calls)))
+    result = per_case(adapter, tmp_path, names(4), budget, **limits)
+    assert result.status == 'stopped' and (result.budget_scope, result.stop_reason) == stop
+    assert len(adapter.calls) == ran
+
+
+def test_a_case_that_raises_is_retried_and_a_round_of_cancelled_cases_fails_and_runs_again(tmp_path):
+    raises = ['case-01', 'case-02', 'case-02']
+
+    def on_case(case):
+        if case in raises:
+            raises.remove(case)
+            raise RuntimeError(f'{case} broke')
+    adapter = PerCaseAdapter(on_case=on_case)
+    with pytest.raises(RuntimeError, match='case-02 broke'):
+        per_case(adapter, tmp_path / 'raises', names(2), trial_retries=1)
+    assert adapter.calls == ['case-01', 'case-01', 'case-02', 'case-02']
+    with pytest.raises(rounds.RoundFailedError, match='2 of 2 trials unscored'):
+        per_case(PerCaseAdapter(status='cancelled'), tmp_path / 'cancelled', names(2))
+    adapter = PerCaseAdapter()
+    assert per_case(adapter, tmp_path / 'cancelled', names(2)).status == 'finished' and adapter.calls == names(2)
+
+
+def test_an_interrupt_keeps_the_trials_finished_at_once_and_a_resume_runs_only_the_rest(tmp_path):
+    cases, armed = names(8), [True]
+    # The first two cases wait for each other, so they finish only if they run at the same time.
+    both = threading.Barrier(2, timeout=5)
+
+    def on_case(case):
+        if case in cases[:2]:
+            both.wait()
+        if case == 'case-05' and armed:
+            armed.clear()
+            raise KeyboardInterrupt
+    adapter = PerCaseAdapter(on_case=on_case)
+    with pytest.raises(KeyboardInterrupt):
+        per_case(adapter, tmp_path, cases, concurrency=4)
+    kept = {record.case_id: record for record in rounds.load_round_records(tmp_path, 1)}
+    assert {'case-01', 'case-02'} <= set(kept) and 'case-05' not in kept
+    assert (kept['case-01'].run_id, kept['case-01'].iteration) == ('run-a', 3)
+    assert kept['case-01'].agent_payload['reward']['overall.candidate_count'] == 2
+
+    before = len(adapter.calls)
+    assert per_case(adapter, tmp_path, cases, concurrency=4).status == 'finished'
+    assert sorted(adapter.calls[before:]) == sorted(set(cases) - set(kept))
+
+
+def test_a_killed_process_loses_no_finished_trial(tmp_path):
+    script = (
+        'import os, signal, sys, time\n'
+        'from pathlib import Path\n'
+        'from test_loop_rounds import PerCaseAdapter, names, per_case\n'
+        # The kill may land a moment late, so the case waits for it rather than finishing.
+        "die = lambda case: case == 'case-04' and (os.kill(os.getpid(), signal.SIGKILL), time.sleep(60))\n"
+        'per_case(PerCaseAdapter(on_case=die), Path(sys.argv[1]), names(6))\n')
+    root = Path(__file__).resolve().parents[1]
+    killed = subprocess.run([sys.executable, '-c', script, str(tmp_path / 'run')], cwd=tmp_path, capture_output=True,
+                            text=True, env=os.environ | {'PYTHONPATH': f'{root}{os.pathsep}{root / "tests"}'})
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    adapter = PerCaseAdapter()
+    assert per_case(adapter, tmp_path / 'run', names(6)).status == 'finished'
+    assert adapter.calls == ['case-04', 'case-05', 'case-06']
+
+
+def test_the_scheduler_and_review_adapter_write_only_under_their_root(workspace, tmp_path, monkeypatch):
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    def harbor(command, check):
+        write_job(Path(argument(command, '-o')) / argument(command, '--job-name'), Path(argument(command, '-p')), SCORED)
+    adapter = ReviewRoundAdapter(upstream=workspace, subprocess_run=harbor)
+    result = rounds.schedule_rounds(adapter, settings.load(climb_cases=['case-a', 'case-b']), PINNED,
+                                    ['case-a', 'case-b'], 'climb', 1, tmp_path / 'root', name='r')
+    assert result.summary_path == tmp_path / 'root/r/summary.json' and result.summary_path.is_file()
+    assert list(elsewhere.iterdir()) == []

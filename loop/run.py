@@ -18,12 +18,10 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib
-import inspect
 import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 import tomllib
@@ -48,8 +46,7 @@ from loop import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_LOCK = Path('/tmp/code-review-benchmarks-loop.lock')
-LOCK = DEFAULT_LOCK
+LOCKS = Path('/tmp')
 # Fallback quota/limit pattern when no adapter or proposer CLI patterns are available.
 LIMIT = re.compile(
     r'hit your usage limit|requires more credits|openrouter_key_limit|openrouter_credits|'
@@ -78,12 +75,8 @@ def _adapter(loaded: settings.Settings | contract.AgentSettings) -> contract.Age
 
 
 def lock_path(agent_name: str) -> Path:
-    """Return the per-agent lock file path, preserving test monkeypatches to ``LOCK``."""
-    if LOCK != DEFAULT_LOCK:
-        if agent_name == 'review':
-            return LOCK
-        return LOCK.with_name(f'{LOCK.stem}-{agent_name}{LOCK.suffix}')
-    return Path(f'/tmp/code-review-benchmarks-loop-{agent_name}.lock')
+    """The machine-wide lock file of ``agent_name``'s loop."""
+    return LOCKS / f'code-review-benchmarks-loop-{agent_name}.lock'
 
 
 def spend(cost: Mapping[str, Any]) -> float:
@@ -120,16 +113,6 @@ def canary_round(
         return dict(verdict='skipped')
     out_dir = _paths(loaded).artifacts_dir / name
     return dict(hook(loaded.agent, name, out_dir))
-
-
-_UNPATCHED_CANARY_ROUND = canary_round
-
-
-def _uses_strength_gate(loaded: settings.Settings, adapter: contract.AgentAdapter) -> bool:
-    del adapter
-    if canary_round is not _UNPATCHED_CANARY_ROUND:
-        return False
-    return loaded.judge_slot is not None
 
 
 def _strength_gate(
@@ -242,32 +225,6 @@ def confirm(
             return word, ''
     except ValueError as error:
         return None, str(error)
-
-    # Preserve test hooks that monkeypatch looprun.subprocess.
-    if subprocess is not sys.modules['subprocess']:
-        command = [
-            sys.executable,
-            '-m',
-            'loop.confirm',
-            '--baseline',
-            baseline_ref,
-            '--candidate',
-            candidate_ref,
-            '--concurrency',
-            str(loaded['concurrency']),
-        ]
-        if loaded.path != settings.FILE:
-            command += ['--agent', str(loaded.path)]
-        if folder != active_root / confirmation.CONFIRMATIONS:
-            command += ['--root', str(folder)]
-        result = subprocess.run(command, cwd=active_root, capture_output=True, text=True, check=False)
-        if result.returncode:
-            return None, result.stderr.strip() or f'loop.confirm exited {result.returncode}'
-        try:
-            word = confirmation.verdict(candidate_ref, root=folder)
-        except ValueError as error:
-            return None, str(error)
-        return (word, '') if word else (None, 'loop.confirm exited 0 and wrote no verdict')
 
     active = adapter or _ACTIVE_ADAPTER.get()
     spec = loop_paths.adapter_spec_for(active, loaded.name) if active is not None else None
@@ -742,13 +699,6 @@ def _wait(state: dict[str, Any], loaded: settings.Settings, what: str) -> None:
     state['waited'] = True
 
 
-def _call_canary(name: str, loaded: settings.Settings, adapter: contract.AgentAdapter) -> dict[str, Any]:
-    sig = inspect.signature(canary_round)
-    if 'adapter' in sig.parameters:
-        return canary_round(name, loaded, adapter=adapter)
-    return canary_round(name, loaded)
-
-
 def _canary(
     name: str,
     loaded: settings.Settings,
@@ -760,7 +710,7 @@ def _canary(
 ) -> dict[str, Any]:
     """The canary's result, stable, skipped, or drifted, waiting once for a subscription limit."""
     while True:
-        result = _call_canary(name, loaded, adapter)
+        result = canary_round(name, loaded, adapter=adapter)
         if result['verdict'] in ('stable', 'drifted', 'skipped'):
             return result
         if not limited([result.get('error', '')], [name], patterns=patterns, paths=paths):
@@ -769,30 +719,6 @@ def _canary(
                 f'The canary {name} gave no verdict, {result["verdict"]}: {result.get("error")}',
             )
         _wait(state, loaded, f'The canary {name}')
-
-
-def _call_confirm(
-    baseline_ref: str,
-    candidate_ref: str,
-    loaded: settings.Settings,
-    adapter: contract.AgentAdapter,
-) -> tuple[str | None, str]:
-    sig = inspect.signature(confirm)
-    if 'adapter' in sig.parameters:
-        return confirm(baseline_ref, candidate_ref, loaded, adapter=adapter)
-    return confirm(baseline_ref, candidate_ref, loaded)
-
-
-def _call_land(
-    run: str,
-    n: int,
-    loaded: settings.Settings,
-    adapter: contract.AgentAdapter,
-) -> Any:
-    sig = inspect.signature(land)
-    if 'adapter' in sig.parameters:
-        return land(run, n, loaded, adapter=adapter)
-    return land(run, n, loaded)
 
 
 def _confirm(
@@ -816,7 +742,7 @@ def _confirm(
         or loaded.harness.baseline_commit
     )
     while True:
-        word, error = _call_confirm(base_ref, commit, loaded, adapter)
+        word, error = confirm(base_ref, commit, loaded, adapter=adapter)
         if word:
             break
         if confirmation.FRESH_CASES_ISSUE in error or 'held-out-worn' in error or 'held_out_worn' in error:
@@ -830,7 +756,7 @@ def _confirm(
     if word == 'regressed':
         raise Stop('held-out-regression', f'#{n} regressed on held-out')
     if word == 'confirmed':
-        _call_land(folder.name, n, loaded, adapter)
+        land(folder.name, n, loaded, adapter=adapter)
 
 
 def _streak(verdicts: Sequence[str], counted: Any) -> int:
@@ -886,31 +812,6 @@ def due(entries: Sequence[Mapping[str, Any]], loaded: settings.Settings, at: dat
     return None
 
 
-def _call_iterate(
-    run: str,
-    loaded: settings.Settings,
-    adapter: contract.AgentAdapter,
-    *,
-    run_started_at: datetime,
-    run_prior_cost_usd: float,
-    judge_unverified: bool = False,
-    check_strength: bool = True,
-) -> Mapping[str, Any]:
-    sig = inspect.signature(iterate)
-    if 'adapter' in sig.parameters:
-        kwargs: dict[str, Any] = {
-            'adapter': adapter,
-            'run_started_at': run_started_at,
-            'run_prior_cost_usd': run_prior_cost_usd,
-        }
-        if 'judge_unverified' in sig.parameters:
-            kwargs['judge_unverified'] = judge_unverified
-        if 'check_strength' in sig.parameters:
-            kwargs['check_strength'] = check_strength
-        return iterate(run, loaded, **kwargs)
-    return iterate(run, loaded)
-
-
 def drive(
     run: str,
     loaded: settings.Settings,
@@ -925,7 +826,7 @@ def drive(
     paths = _paths(loaded)
     folder = paths.run_dir(run)
     patterns = _limit_patterns(loaded, active)
-    uses_strength = _uses_strength_gate(loaded, active)
+    uses_strength = loaded.judge_slot is not None
     canaried: int | None = None
     judge_unverified = bool(force_weak_judge)
 
@@ -1047,10 +948,10 @@ def drive(
 
         run_started_at = datetime.fromisoformat(start_env['time'])
         prior_cost = sum(spend(item.get('cost', {})) for item in iterations)
-        raw_entry = _call_iterate(
+        raw_entry = iterate(
             run,
             loaded,
-            active,
+            adapter=active,
             run_started_at=run_started_at,
             run_prior_cost_usd=prior_cost,
             judge_unverified=judge_unverified,
@@ -1192,7 +1093,7 @@ def start(
         paths = loop_paths.agent_paths(active_root, loaded.name)
         folder = paths.run_dir(run)
         patterns = _limit_patterns(loaded, active)
-        uses_strength = _uses_strength_gate(loaded, active)
+        uses_strength = loaded.judge_slot is not None
         with lock(run, loaded.name), records.sync_session(loaded, root=active_root):
             if (folder / 'ledger.jsonl').exists() and any(
                 e['kind'] == 'run-start' for e in ledger.read(folder)
@@ -1201,8 +1102,7 @@ def start(
                     f'{run} has a ledger already; continue it with --resume {run}, or choose a new name'
                 )
             noise_path, _ = _verify_noise(loaded, folder=folder, root=active_root)
-            sig_p = inspect.signature(prereqs)
-            prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
+            prereqs(loaded, adapter=active)
             prune(run, loaded, expired=True)
             strength_report_dict: dict[str, Any]
             forced_override_eval: strength.StrengthEvaluation | None = None
@@ -1303,14 +1203,8 @@ def start(
                 )
                 print(f'Refusing to start {run}: {error}', file=sys.stderr)
                 return 2
-            sig_b = inspect.signature(baseline)
-            summary = (
-                baseline(run, baseline_name, loaded, adapter=active)
-                if 'adapter' in sig_b.parameters
-                else baseline(run, baseline_name, loaded)
-            )
-            sig_g = inspect.signature(pin_gap)
-            pin_gap(summary, loaded, adapter=active) if 'adapter' in sig_g.parameters else pin_gap(summary, loaded)
+            summary = baseline(run, baseline_name, loaded, adapter=active)
+            pin_gap(summary, loaded, adapter=active)
             base_commit = base_build.commit or loaded.harness.baseline_commit
             baseline_info: dict[str, Any] = {'commit': base_commit, 'build_id': base_build.build_id}
             if base_meta.get('tree_hash'):
@@ -1376,8 +1270,7 @@ def resume(
         commit = repository()
         with lock(run, loaded.name), records.sync_session(loaded, root=active_root):
             _verify_noise(loaded, folder=folder, root=active_root)
-            sig_p = inspect.signature(prereqs)
-            prereqs(loaded, adapter=active) if 'adapter' in sig_p.parameters else prereqs(loaded)
+            prereqs(loaded, adapter=active)
             if commit != start_body['suite_commit']:
                 print(
                     f'The suite is at {commit}, not the {start_body["suite_commit"]} the run started at',

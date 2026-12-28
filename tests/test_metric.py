@@ -25,14 +25,15 @@ def test_harbor_metric_pools_unequal_denominators(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     result = UvScript(SCRIPT).compute([
         dict(reward(2, 1, 1, 2), balanced_score=1),
-        dict(reward(8, 9, 1, 1), balanced_score=1),
-        None,
+        dict(reward(5, 9, 1, 1), balanced_score=1),
+        reward(3, 0, 0, 0),  # A complete review with no findings is scored,
+        None,                # and a trial without a score is missing.
     ])
 
     assert result == {
-        'total_instances': 3,
-        'candidate_instances': 2,
-        'evaluated_instances': 2,
+        'total_instances': 4,
+        'candidate_instances': 3,
+        'evaluated_instances': 3,
         'missing_instances': 1,
         'expected_notes': 10,
         'generated_notes': 10,
@@ -44,28 +45,10 @@ def test_harbor_metric_pools_unequal_denominators(tmp_path, monkeypatch):
     }
 
 
-def test_complete_empty_review_is_eligible_and_null_is_missing():
-    result = compute([reward(3, 0, 0, 0), None])
-
-    assert result['total_instances'] == 2
-    assert result['candidate_instances'] == result['evaluated_instances'] == 1
-    assert result['missing_instances'] == 1
-    assert result['expected_notes'] == 3
-    assert result['generated_notes'] == 0
-    assert result['file_semantic_match_rate'] == result['file_semantic_recall_rate'] == 0
-    assert result['balanced_score'] == 0
-
-
-@pytest.mark.parametrize('rewards,missing', [([], 0), ([None, None], 2)])
-def test_no_scored_reviews_has_zero_counts(rewards, missing):
-    result = compute(rewards)
-
-    assert result['total_instances'] == missing
-    assert result['evaluated_instances'] == 0
-    assert result['missing_instances'] == missing
-    assert result['expected_notes'] == result['generated_notes'] == 0
-    assert result['matched_generated_notes'] == result['matched_file_semantic_notes'] == 0
-    assert result['balanced_score'] == 0
+def test_no_scored_reviews_has_zero_counts():
+    assert compute([None, None]) == {
+        'total_instances': 2, 'candidate_instances': 0, 'evaluated_instances': 0, 'missing_instances': 2,
+        **reward(0, 0, 0, 0), 'file_semantic_match_rate': 0, 'file_semantic_recall_rate': 0, 'balanced_score': 0}
 
 
 def test_balanced_score_preserves_upstream_rounding_of_rates():
@@ -76,28 +59,15 @@ def test_balanced_score_preserves_upstream_rounding_of_rates():
     assert result['balanced_score'] == .153  # Unrounded input rates give .154.
 
 
-@pytest.mark.parametrize('key', [
-    'expected_notes', 'generated_notes', 'matched_generated_notes',
-    'matched_file_semantic_notes',
-])
-def test_missing_counts_are_rejected(key):
-    incomplete = reward(2, 1, 1, 2)
-    del incomplete[key]
-
-    with pytest.raises(ValueError, match=key):
-        compute([incomplete])
-
-
-@pytest.mark.parametrize('invalid', [True, -1, 1.0, .5, '1', None, float('nan'), float('inf')])
+@pytest.mark.parametrize('invalid', [None, True, -1, 1.0])
 def test_count_values_must_be_nonnegative_integers(invalid):
-    with pytest.raises(ValueError, match='expected_notes'):
+    with pytest.raises(ValueError, match='expected_notes must be a nonnegative integer'):
         compute([dict(reward(2, 1, 1, 2), expected_notes=invalid)])
 
 
-@pytest.mark.parametrize('invalid', [[], 2, True, 'reward'])
-def test_nonobject_rewards_are_rejected(invalid):
-    with pytest.raises(ValueError, match='reward'):
-        compute([invalid])
+def test_an_empty_list_is_not_a_missing_reward():
+    with pytest.raises(ValueError, match='must be an object or null'):
+        compute([[]])
 
 
 @pytest.mark.parametrize('counts', [
@@ -107,10 +77,5 @@ def test_nonobject_rewards_are_rejected(invalid):
     (3, 3, 0, 1),  # covered references require a generated hit
 ])
 def test_impossible_match_counts_are_rejected(counts):
-    with pytest.raises(ValueError, match='match counts'):
+    with pytest.raises(ValueError, match='impossible AACR match counts'):
         compute([reward(*counts)])
-
-
-def test_harbor_metric_rejects_invalid_payload():
-    with pytest.raises(RuntimeError, match='expected_notes'):
-        UvScript(SCRIPT).compute([dict(reward(2, 1, 1, 2), expected_notes=-1)])

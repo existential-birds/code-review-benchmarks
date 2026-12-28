@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mypy --strict loop_spec` in `make test`, and corpus/timing/property/import tests in
   [`tests/test_loop_spec.py`](tests/test_loop_spec.py)
   ([existential-birds/daydream-cloud#778](https://github.com/existential-birds/daydream-cloud/issues/778)).
-- General improvement loop plug-in contract ([`docs/loop-contract.md`](docs/loop-contract.md)), typed `Protocol` interfaces and frozen dataclasses ([`loop/contract.py`](loop/contract.py)), versioned JSON Schemas under [`loop/schemas/`](loop/schemas/), `mypy --strict` checking in `make test` with pinned `mypy` in `pyproject.toml`, schema validation fixtures and tests in [`tests/test_loop_contract.py`](tests/test_loop_contract.py), and general loop terms in [`GLOSSARY.md`](GLOSSARY.md) ([existential-birds/daydream-cloud#767](https://github.com/existential-birds/daydream-cloud/issues/767)).
+- General improvement loop plug-in contract ([`docs/loop-contract.md`](docs/loop-contract.md)), typed `Protocol` interfaces and frozen dataclasses ([`loop/contract.py`](loop/contract.py)), versioned JSON Schemas under [`loop/schemas/`](loop/schemas/), `mypy --strict` checking in `make test` with pinned `mypy` in `pyproject.toml`, schema validation tests, and general loop terms in [`GLOSSARY.md`](GLOSSARY.md) ([existential-birds/daydream-cloud#767](https://github.com/existential-birds/daydream-cloud/issues/767)).
 - `loop.prune --expired`, run by `loop.run` at every start and resume: removes the catalogs,
   Harbor jobs, left-over images and evidence packs of loop rounds older than
   `baseline_max_age_days` that no unfinished run or pending confirmation needs, keeping
@@ -92,6 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A landing's pull request says that `make check` passed when `main` hasn't moved since the baseline.
 - Allow the `fix` Conventional Commit type in [`loop/propose.py`](loop/propose.py) (`MESSAGE`), matching [`loop/schemas/proposal.schema.json`](loop/schemas/proposal.schema.json) ([existential-birds/daydream-cloud#785](https://github.com/existential-birds/daydream-cloud/issues/785)).
 
 - Resolve `refs/remotes/origin/<branch>` before local branch refs in worktree checkouts for `in_repo_dir` harnesses ([`loop/propose.py`](loop/propose.py), [`adapters/toy/adapter.py`](adapters/toy/adapter.py), [`adapters/toy/confirm.py`](adapters/toy/confirm.py)) and bind `noise_record_path` in [`loop/replay.py`](loop/replay.py) to the verified `run_dir/noise.json` when the recorded cache path is absent on a clean checkout ([existential-birds/daydream-cloud#785](https://github.com/existential-birds/daydream-cloud/issues/785)).
