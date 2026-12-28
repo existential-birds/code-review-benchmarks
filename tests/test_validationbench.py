@@ -1,6 +1,7 @@
 """Validation Bench tasks as this suite rewrites them, and the judge step that makes a job comparable
 with the published results, from stand-in upstream tasks, trials and judge."""
 import asyncio
+import csv
 import json
 from pathlib import Path
 import sys
@@ -36,7 +37,7 @@ def upstream(tmp_path, monkeypatch):
                 + convert.SNAPSHOT_STEP + SNAPSHOT + 'WORKDIR /app\n',
             'environment/snapshot.sh': '#!/bin/sh\n',
             'instruction.md': 'Review the pull request.\n',
-            'task.toml': f'schema_version = "1.3"\n\n[task]\nname = "greptile/{name}"\n\n[metadata]\npr = 7\n\n'
+            'task.toml': f'schema_version = "1.3"\n\n[task]\nname = "validation-bench/{name}"\n\n[metadata]\npr = 7\n\n'
                 '[agent]\ntimeout_sec = 6000.0\nnetwork_mode = "allowlist"\n' + convert.AGENT_HOSTS +
                 '\n[verifier]\ntimeout_sec = 900.0\nnetwork_mode = "allowlist"\n' + convert.JUDGE_HOSTS +
                 '\n[verifier.env]\nANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}"\n\n[environment]\ncpus = 2\n',
@@ -157,7 +158,7 @@ def write_job(root: Path, trials: list, planned: int) -> Path:
     for number, (task, scores) in enumerate(trials):
         trial = job / f'{task}__{number}'
         for path, value in {
-            'result.json': dict(task_id={'path': f'artifacts/catalog/{task}'}, task_name=f'greptile/{task}',
+            'result.json': dict(task_id={'path': f'artifacts/catalog/{task}'}, task_name=f'validation-bench/{task}',
                 trial_name=trial.name, finished_at='2026-12-28T00:00:00Z', verifier_environment_mode='separate',
                 exception_info={'exception_type': 'RuntimeError'} if scores is None else None,
                 verifier_result=None if scores is None else {'rewards': scores}),
@@ -200,6 +201,12 @@ def files(folder: Path) -> dict:
     return {path: path.read_bytes() for path in folder.rglob('*') if path.is_file()}
 
 
+def printed_rows(printed: str) -> list[dict]:
+    """The comparison table's rows, by column."""
+    return [dict(zip(judge.COLUMNS, line.strip('| ').split(' | '), strict=True))
+            for line in printed.splitlines()[2:] if line.startswith('| ')]
+
+
 def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_path, upstream, stand_in_judge, capsys):
     job = write_job(tmp_path, [(NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], reward(0, 0, 1, 0)), (NAMES[1], None)], 4)
     before, output = files(job), tmp_path / 'judged'
@@ -212,7 +219,7 @@ def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_pat
     assert summary['source_commit'] == 'd' * 40 and summary['unscored_trials'] == 2
     printed = capsys.readouterr().out
     # A few reviews are not ranked against 504.
-    assert 'Daydream' in printed and 'Greptile' not in printed and 'Not ranked' in printed
+    assert [row['reviewer'] for row in printed_rows(printed)] == ['Daydream'] and 'Not ranked' in printed
     assert '2 of 4 planned reviews have no score' in printed
 
 
@@ -225,18 +232,21 @@ def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_result
                          'uneven': [first, first, first, second]}.items():
         judge.judge(write_job(tmp_path / name, trials, 4), upstream, tmp_path / 'judged')
         printed = capsys.readouterr().out
-        assert 'Greptile' not in printed and ('1 of 4 planned reviews have no score' in printed) == (name != 'uneven')
+        assert len(printed_rows(printed)) == 1 and ('1 of 4 planned reviews have no score' in printed) == (name != 'uneven')
     job = write_job(tmp_path, [first, first, second, second], 4)
     judge.judge(job, upstream, tmp_path / 'judged')
-    printed = capsys.readouterr().out.splitlines()
-    scores = [float(line.split(' | ')[4]) for line in printed[2:]]
-    assert scores == sorted(scores, reverse=True) and 61.54 in scores
-    assert any(line.startswith('| Greptile') for line in printed) and 'Not ranked' not in ''.join(printed)
+    printed = capsys.readouterr().out
+    rows = printed_rows(printed)
+    with judge.PUBLISHED.open(newline='') as handle:
+        assert len(rows) == 1 + len(list(csv.DictReader(handle))) and 'Not ranked' not in printed
+    scores = [float(row['f1']) for row in rows]
+    assert scores == sorted(scores, reverse=True)
+    assert [row['f1'] for row in rows if row['reviewer'] == 'Daydream'] == ['61.54']
     # Judges that failed partway leave comments counted as wrong, so the same reviews lose their rank.
     stand_in_judge()
     assert judge.judge(job, upstream, tmp_path / 'judged') == 3
     printed = capsys.readouterr().out
-    assert 'Greptile' not in printed and 'Not ranked' in printed and '4 comments have no verdict' in printed
+    assert len(printed_rows(printed)) == 1 and 'Not ranked' in printed and '4 comments have no verdict' in printed
 
 
 def test_judge_needs_both_keys_except_to_count(tmp_path, upstream, stand_in_judge, monkeypatch):
