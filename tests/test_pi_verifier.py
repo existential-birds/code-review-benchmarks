@@ -152,10 +152,15 @@ def test_a_validity_longer_than_the_logins_tokens_is_refused():
 
 @pytest.mark.parametrize('status', ['succeeded', 'failed'])
 @pytest.mark.parametrize('verifier_class', [CompletedReviewVerifier, DaydreamVerifier])
-def test_only_a_completed_review_is_scored_and_only_the_pi_judge_gets_a_login(judge, tmp_path, status, verifier_class):
+@pytest.mark.parametrize('regraded', [False, True])
+def test_only_a_completed_review_is_scored_and_only_the_pi_judge_gets_a_login(
+        judge, tmp_path, status, verifier_class, regraded):
     trial = tmp_path / 'trial'
     trial.mkdir()
-    (trial / 'daydream-receipt.json').write_text(json.dumps({'status': status, 'return_code': 0}))
+    reviewed = tmp_path / 'reviewed' if regraded else trial
+    reviewed.mkdir(exist_ok=True)
+    (trial / 'config.json').write_text(json.dumps({'source_trial': {'path': str(reviewed)} if regraded else None}))
+    (reviewed / 'daydream-receipt.json').write_text(json.dumps({'status': status, 'return_code': 0}))
     rewards = [trial / 'reward.json', trial / 'reward.txt']
     for reward in rewards:
         reward.write_text('1')

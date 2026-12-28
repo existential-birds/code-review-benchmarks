@@ -2,12 +2,24 @@
 from __future__ import annotations
 
 import json
+import shutil
+from pathlib import Path
 
 from harbor.verifier.verifier import Verifier
 
 from benchmarks.pi.verifier import PiJudgeVerifier
 
 HOST_RECEIPT = '/tmp/daydream-host-receipt.json'
+
+
+def host_receipt(trial_dir: Path) -> Path:
+    """The trial's receipt, copied from the trial it rescores when Harbor regrades one."""
+    receipt, config = trial_dir / 'daydream-receipt.json', trial_dir / 'config.json'
+    if not receipt.exists() and config.exists():
+        source = (json.loads(config.read_text()).get('source_trial') or {}).get('path')
+        if source:
+            shutil.copyfile(Path(source) / receipt.name, receipt)
+    return receipt
 
 
 class CompletedReviewVerifier(Verifier):
@@ -23,7 +35,7 @@ class CompletedReviewVerifier(Verifier):
                 or self.environment.is_path_mounted('/logs/artifacts',
                     self.trial_paths.artifacts_dir / 'logs/artifacts')):
             raise RuntimeError('Daydream completion requires a separate verifier environment')
-        receipt_path = self.trial_paths.trial_dir / 'daydream-receipt.json'
+        receipt_path = host_receipt(self.trial_paths.trial_dir)
         receipt = json.loads(receipt_path.read_text())
         if (receipt.get('status') != 'succeeded'
                 or type(receipt.get('return_code')) is not int or receipt['return_code'] != 0):

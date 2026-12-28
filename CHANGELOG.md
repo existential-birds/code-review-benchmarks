@@ -97,6 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `loop.records` refuses held-out trials and summaries in every record file it pushes, including `trials.jsonl`, strength reports and a snapshot's artifacts.
 - The judge strength gate refuses a report without the judge's settings or prompt hash.
 - The guard also checks a candidate's commit message and file names for benchmark and review-case names.
+- `harbor job regrade` can score a finished review again; the verifier now finds the host's receipt in the trial it rescores.
 - The smoke test no longer accepts another case's trial in place of the one it asked for.
 - The AACR pilot no longer runs a held-out case.
 - `loop/schemas/ledger_entry.schema.json` accepts exactly the payloads the ledger does; before, it refused some real entries and accepted malformed ones.
