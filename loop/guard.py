@@ -94,15 +94,17 @@ def git(
     return result.stdout
 
 
-def name_pattern(names: AbstractSet[str]) -> re.Pattern[str]:
+def name_pattern(names: AbstractSet[str], *, embedded: bool = False) -> re.Pattern[str]:
     """Whole names in any letter case, so a short name never matches inside a longer one.
 
-    A full stop or ``.git`` may follow, but not a longer dotted name such as ``next.js``.
+    A full stop or ``.git`` may follow, but not a longer dotted name such as ``next.js``, unless
+    ``embedded``, which only keeps a name from matching inside a longer word or number.
     """
     if not names:
         raise ValueError('No names to match; an empty pattern would match every line')
     alternatives = '|'.join(re.escape(name) for name in sorted(names, key=len, reverse=True))
-    return re.compile(rf'(?<![\w.-])(?:{alternatives})(?![\w-]|\.(?!git\b)\w)', re.IGNORECASE)
+    before, after = (r'(?<![^\W_])', r'(?![^\W_])') if embedded else (r'(?<![\w.-])', r'(?![\w-]|\.(?!git\b)\w)')
+    return re.compile(rf'{before}(?:{alternatives}){after}', re.IGNORECASE)
 
 
 def added_lines(repository: Path, base: str, commit: str, path: str) -> Iterator[tuple[int, str]]:
@@ -239,6 +241,16 @@ def check_checkout(checkout: Path, base: str, commit: str, policy: GuardPolicy) 
     if lines > policy.max_diff_lines:
         refuse('shape', f'{lines} lines changed; at most {policy.max_diff_lines} may change')
     pattern = name_pattern(policy.disallowed_names) if policy.disallowed_names else None
+    in_file_name = name_pattern(policy.disallowed_names, embedded=True) if policy.disallowed_names else None
+    # The message becomes a pull request's title, so it follows the rules that hold in every file.
+    message = git(checkout, 'log', '-1', '--format=%B', commit)
+    for fp in policy.forbidden_patterns:
+        if fp.path_predicate is None and (match := fp.pattern.search(message)):
+            refuse(fp.check, f'the commit message {fp.detail(match) if callable(fp.detail) else fp.detail}')
+    if in_file_name is not None and in_file_name.search(message):
+        refuse('benchmark', f'the commit message {policy.disallowed_name_detail}')
+    if in_file_name is not None and any(map(in_file_name.search, changes)):
+        refuse('benchmark', f'a file name {policy.disallowed_name_detail}')
     for path, status in sorted(changes.items()):
         if '-' in counts.get(path, ()):
             refuse('shape', f'{path} is binary')
@@ -619,7 +631,11 @@ def run_pretrial(
             )
 
         elapsed = time.monotonic() - started
-        if not records:
+        matching = [
+            rec for rec in records
+            if (rec.case_id if isinstance(rec, contract.TrialRecord) else rec.get('case_id')) == chosen_smoke
+        ]
+        if not matching:
             smoke_cost = {
                 'case_id': chosen_smoke,
                 'cost_usd': None,
@@ -639,12 +655,7 @@ def run_pretrial(
                 gate=val_details or None,
             )
 
-        matching = [
-            rec for rec in records
-            if (rec.case_id if isinstance(rec, contract.TrialRecord) else rec.get('case_id')) == chosen_smoke
-        ]
-        chosen_record = matching[0] if matching else records[0]
-        scored, status, smoke_cost = _extract_smoke_cost(chosen_record, chosen_smoke, elapsed)
+        scored, status, smoke_cost = _extract_smoke_cost(matching[0], chosen_smoke, elapsed)
 
         wall_limit = agent.budgets.trial_max_wall_seconds
         if wall_limit is not None and elapsed > wall_limit:

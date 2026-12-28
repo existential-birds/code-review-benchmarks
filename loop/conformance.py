@@ -957,20 +957,6 @@ def _check_9_record_cleanliness(
                     kind = records._classify_allowed_rel_path(rel, file_path)
                     if kind is None:
                         return False, f'Disallowed or unrecognized file in record folder: {rel}'
-                    if file_path.name == 'trials.jsonl':
-                        for line_no, raw_line in enumerate(file_path.read_text(encoding='utf-8').splitlines(), 1):
-                            if not raw_line.strip():
-                                continue
-                            trial_obj = json.loads(raw_line)
-                            if isinstance(trial_obj, Mapping) and (
-                                trial_obj.get('stage') == 'holdout' or trial_obj.get('split') == 'holdout'
-                            ):
-                                return False, f'Holdout trial found in {rel} line {line_no}'
-                    elif file_path.name == 'summary.json':
-                        summary_obj = json.loads(file_path.read_text(encoding='utf-8'))
-                        cat_id = summary_obj.get('catalog_identity') if isinstance(summary_obj, Mapping) else None
-                        if isinstance(cat_id, Mapping) and cat_id.get('split') in ('holdout', 'test'):
-                            return False, f'Holdout summary split found in {rel}'
                 checked_files += 1
 
         return True, f'Record folder {run_dir.name!r} clean ({checked_files} allowed files, 0 excluded)'

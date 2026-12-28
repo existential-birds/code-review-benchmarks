@@ -4,11 +4,13 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
-from loop import ledger
+from loop import contract, ledger
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH = 'diff --git a/harness.py b/harness.py\n--- a/harness.py\n+++ b/harness.py\n@@ -1 +1 @@\n-old\n+new\n'
@@ -491,3 +493,71 @@ def test_contract_v2_ledger_fixture_is_accepted_by_ledger_v2(tmp_path: Path) -> 
         agent=fixture['agent'],
     )
     assert [entry['kind'] for entry in ledger.read(fixture['run'], runs_dir=runs_dir)] == [fixture['kind'], 'forced-run']
+
+
+HASH = 'a' * 64
+START = {
+    'settings': {}, 'suite_commit': 'x', 'slots': {}, 'comparable_slots': {}, 'baseline': {'commit': 'x'},
+    'baseline_commit': 'x', 'baseline_snapshot_sha256': HASH, 'baseline_summary_sha256': HASH,
+    'noise_record_sha256': HASH, 'strength_report': {}, 'forced_weak_judge': False, 'stop_reasons': ['x'],
+    'agent_payload': {},
+}
+ITERATION = {
+    'iteration': 1, 'verdict': {'verdict': 'accepted-on-dev', 'reasons': []}, 'proposer': {},
+    'proposal': {'hypothesis': 'x', 'category': 'x', 'prediction': 'x', 'rejection_criterion': 'x', 'evidence': [],
+                 'files': []},
+    'candidate': {'commit': 'x', 'patch_id': 'x', 'snapshot_sha256': HASH}, 'scores': {'climb': {}, 'check': {}},
+    'cost': {}, 'validation': {'accepted': True, 'refusals': [], 'stage': 'x'},
+    'diagnosis': {'bottleneck_stage': 'x', 'intended_behaviour': 'x', 'observed_signal': 'x', 'corrective_edit': 'x'},
+    'snapshot': {'manifest_sha256': HASH, 'artifacts': []}, 'change_summary': {}, 'judge_unverified': True,
+    'unverified_judge': True, 'agent_payload': {},
+}
+REPORTS = {'report': {}, 'strength_report': {}, 'detail': 'x'}
+# In an order the ledger accepts: each kind is checked after the ones before it.
+FULL_PAYLOADS = [
+    ('run-start', START),
+    ('iteration', ITERATION),
+    ('confirmation', {'iteration': 1, 'verdict': 'confirmed'}),
+    ('landing', {'iteration': 1, 'url': 'x', 'branch': 'x', 'commit': 'x', 'judge_unverified': True,
+                 'unverified_judge': True}),
+    ('merge', {'iteration': 1, 'url': 'x', 'merge_commit': 'x'}),
+    ('refusal', {'precondition': 'x', 'gate': 'x', 'reason': 'x', 'detail': 'x', 'report': {}, 'missing': [],
+                 'iteration': 1}),
+    ('override', {'override': 'x', 'reason': 'x', 'operator': 'x', 'gate': 'x', **REPORTS}),
+    ('forced-run', {'override': 'x', 'reason': 'x', 'operator': 'x', 'gate': 'x', **REPORTS}),
+    ('strength', {'trigger': 'x', 'iteration': 1, 'verdict': 'x', **REPORTS}),
+    ('stop', {'reason': 'x', 'detail': 'x'}),
+]
+
+
+def altered(payload: dict) -> Iterator[dict]:
+    """The payload with a field added, and with each field, however deep, removed or given another value."""
+    yield {**payload, 'unknown': 1}
+    for key, value in payload.items():
+        yield {name: kept for name, kept in payload.items() if name != key}
+        for other in (None, True, 0, -1, 1.5, '', ' ', 'x', [], ['x'], [' '], [1], {}, {'a': ' '}, {'a': 'x'}):
+            yield {**payload, key: other}
+        if isinstance(value, dict):
+            yield from ({**payload, key: inner} for inner in altered(value))
+
+
+def test_the_published_schema_accepts_exactly_the_payloads_the_ledger_does() -> None:
+    schema = Draft202012Validator(contract.load_schema('ledger_entry'))
+    earlier: list[dict] = []
+    disagreements = []
+    for kind, full in FULL_PAYLOADS:
+        # Without each field in turn as well, since some fields are only needed when another is absent.
+        fuller = [full, *({name: kept for name, kept in full.items() if name != key} for key in full)]
+        for payload in (full, *(changed for start in fuller for changed in altered(start))):
+            entry = {'schema_version': ledger.SCHEMA_VERSION, 'agent': 'toy', 'run': 'run-1', 'prev_sha256': None,
+                     'time': '2026-01-01T00:00:00Z', 'kind': kind, 'payload': payload}
+            try:
+                ledger._check_v2(kind, payload, earlier, agent='toy')
+                accepted = True
+            except ValueError:
+                accepted = False
+            assert accepted or payload is not full, kind
+            if schema.is_valid(entry) != accepted:
+                disagreements.append((kind, 'ledger' if accepted else 'schema', payload))
+        earlier.append({'schema_version': ledger.SCHEMA_VERSION, 'kind': kind, 'agent': 'toy', 'payload': full})
+    assert disagreements == []

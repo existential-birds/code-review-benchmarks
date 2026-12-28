@@ -545,7 +545,8 @@ START = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
 @pytest.mark.parametrize('limits, prior, ran, stop', [
     (dict(run_max_cost_usd_equiv=10), dict(run_prior_cost_usd=7), 2, ('run', 'run_cost')),
     (dict(iteration_max_cost_usd_equiv=5), dict(iteration_prior_cost_usd=2), 2, ('iteration', 'iteration_cost')),
-    (dict(iteration_max_wall_hours=3), {}, 2, ('iteration', 'iteration_wall')),
+    (dict(iteration_max_wall_hours=4), dict(iteration_started_at=START - timedelta(hours=3)), 1,
+     ('iteration', 'iteration_wall')),
     (dict(run_max_wall_hours=4), dict(run_started_at=START - timedelta(hours=3)), 1, ('run', 'run_wall')),
 ], ids=['run-cost', 'iteration-cost', 'iteration-wall', 'run-wall'])
 def test_each_budget_counts_what_was_spent_before_the_round(tmp_path, limits, prior, ran, stop):

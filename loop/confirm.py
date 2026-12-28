@@ -34,6 +34,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import traceback
 from typing import Any, cast
 
 from loop import contract, rounds, settings
@@ -365,7 +366,16 @@ def confirm(
             upstreams=upstreams,
         )
         with ctx:
-            word = _invoke_adapter(resolved_adapter, ctx, limits, base_id, base_build, cand_id, cand_build)
+            try:
+                word = _invoke_adapter(resolved_adapter, ctx, limits, base_id, base_build, cand_id, cand_build)
+            except HeldOutWornError:
+                raise
+            except Exception:
+                # The adapter's error can name held-out cases, and this one goes in the run's pushed ledger.
+                log = here / 'confirm.log'
+                with open(log, 'a', encoding='utf-8') as file:
+                    traceback.print_exc(file=file)
+                raise RuntimeError(f'Confirmation failed; the cause is in {log}') from None
 
         if limit is None:
             # Counted before the verdict is written, so a crash between the two can only over-count.
@@ -500,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 adapter=adapter,
             )
     except (OSError, LookupError, ValueError, RuntimeError) as error:
-        # No verdict and nothing counted; the message names no held-out score.
+        # No verdict and nothing counted.
         print(error, file=sys.stderr)
         return 2
     print(word)

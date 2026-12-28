@@ -3,7 +3,7 @@ datasets:
   - path: artifacts/aacr/tasks
     task_names:
       - lvgl-lvgl-8129
-      - microsoft-powertoys-40814
+      - ppy-osu-31232
       - opencv-opencv-26815
       - ollama-ollama-8938
       - dbeaver-dbeaver-37564

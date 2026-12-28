@@ -323,18 +323,27 @@ def test_only_allowed_record_files_are_pushed(
     (cand_conf / 'verdict.json').write_text(json.dumps({'verdict': 'confirmed'}), encoding='utf-8')
     (cand_conf / 'request.json').write_text(json.dumps({'baseline': 'pinned', 'candidate': '1' * 40}), encoding='utf-8')
 
+    # The agent's own file, which happens to have a round summary's name.
+    (run_dir / 'snapshots/baseline/artifacts/agent').mkdir(parents=True)
+    (run_dir / 'snapshots/baseline/artifacts/agent/summary.json').write_bytes(b'not JSON \xff')
     allowed = set(_files(run_dir))
 
     # Held-out content under names that are otherwise allowed.
     other = '2' * 40
     for rel, content in {
         'artifacts/iter-9-climb/summary.json': {'split': 'holdout'},
+        'artifacts/iter-8-climb/summary.json': {'catalog_identity': {'split': 'test'}},
         'artifacts/iter-9-climb/trials/round-1/case-1.json': {'stage': 'holdout'},
+        'snapshots/baseline/artifacts/summary.json': {'catalog_identity': {'split': 'test'}},
+        'strength/summary.json': {'catalog_identity': {'split': 'test'}},
+        'snapshots/baseline/artifacts/trials.jsonl': {'stage': 'holdout'},
+        'snapshots/baseline/artifacts/trials/round-1/case-1.json': {'stage': 'holdout'},
         f'confirmations/{other}/verdict.json': {'verdict': 'confirmed', 'grounded_f1': 0.5},
         f'confirmations/{other}/request.json': {'baseline': 'pinned', 'candidate': other, 'cases': ['case-t']},
     }.items():
         (run_dir / rel).parent.mkdir(parents=True, exist_ok=True)
         (run_dir / rel).write_text(json.dumps(content))
+    (run_dir / 'artifacts/iter-9-climb/trials.jsonl').write_text('{"stage": "climb"}\n{"stage": "holdout"}\n')
     # And names that are never pushed, whatever they hold.
     for rel in (
         'holdout.txt',

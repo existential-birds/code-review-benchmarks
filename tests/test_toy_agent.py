@@ -186,9 +186,13 @@ def test_a_run_refuses_a_broken_graph_rejects_a_worse_prompt_and_confirms_a_bett
         schema = Draft202012Validator(contract.load_schema(name), format_checker=FormatChecker())
         schema.validate(json.loads(json.dumps(record)))
         assert not schema.is_valid({**record, 'holdout_score': 0.9}), name
-    leaking = {'ledger_entry': {**entries[4], 'payload': {**confirmation, 'holdout_score': 0.9}},
-               'evidence_pack': {**written['evidence_pack'], 'split': 'check'}}
-    for name, record in leaking.items():
+    for entry in entries:
+        Draft202012Validator(contract.load_schema('ledger_entry'), format_checker=FormatChecker()).validate(entry)
+    scores = {**better['scores'], 'holdout': better['scores']['check']}
+    leaking = [('ledger_entry', {**entries[4], 'payload': {**confirmation, 'holdout_score': 0.9}}),
+               ('ledger_entry', {**entries[3], 'payload': {**better, 'scores': scores}}),
+               ('evidence_pack', {**written['evidence_pack'], 'split': 'check'})]
+    for name, record in leaking:
         assert not Draft202012Validator(contract.load_schema(name)).is_valid(record), name
 
     # A proposal names all four parts of its diagnosis, and a trial may be left incomplete.

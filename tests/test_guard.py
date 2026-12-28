@@ -425,7 +425,8 @@ def _raise(error):
     # Partial output isn't a pass, even with a score.
     (lambda: [_trial_record('case-smoke', status='incomplete')], 'incomplete', 0.04),
     (lambda: [], 'incomplete', None),
-], ids=['error', 'timeout', 'unscored', 'partial', 'no-record'])
+    (lambda: [_trial_record('case-first')], 'incomplete', None),
+], ids=['error', 'timeout', 'unscored', 'partial', 'no-record', 'another-case'])
 def test_a_smoke_trial_that_fails_refuses_the_candidate_and_keeps_its_cost(fake_repo, smoke, status, cost):
     result, _ = pretrial(fake_repo, _agent(), smoke=smoke)
     assert (result['ok'], result['stage']) == (False, 'smoke')
@@ -445,3 +446,24 @@ def test_a_passing_candidate_runs_one_smoke_trial_on_the_first_climb_case_by_def
         'status': 'complete',
     }
     assert ran == [('validate', 'case-first'), ('build', fake_repo[2]), ('smoke', ['case-first'], 1)]
+
+
+@pytest.mark.parametrize('file, mention', [
+    ('acme_widgets_7-0123abcd.py', 'acme/widgets'),
+    ('acme_widgets_7-0123abcd.test.py', 'acme_widgets_7-0123abcd.py'),
+    ('old.acme_widgets_7-0123abcd.py', 'old.acme_widgets_7-0123abcd'),
+    ('test_acme_widgets_7-0123abcd-notes.py', 'acme/widgets-based'),
+], ids=['alone', 'before-extensions', 'after-a-dot', 'inside-a-name'])
+def test_a_case_name_in_the_commit_message_or_a_file_name_is_refused_without_repeating_it(
+    repo, git, gate, file, mention,
+):
+    # The message becomes a pull request, and the refusal goes in the run's pushed ledger.
+    path, base = repo
+    commit(git, path, {f'daydream/{file}': 'x = 1\n'})
+    git(path, 'commit', '-q', '--amend', '-m', f'fix: tune reviews\n\nHelps harbor runs of {mention}.')
+    head = git(path, 'rev-parse', 'HEAD').strip()
+    assert review_guard.check(path, base, head, settings.load(), NAMES)['refusals'] == [
+        dict(check='benchmark', detail="the commit message adds 'harbor'"),
+        dict(check='benchmark', detail='the commit message names a review case or its repository'),
+        dict(check='benchmark', detail='a file name names a review case or its repository'),
+    ]

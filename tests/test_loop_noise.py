@@ -170,6 +170,8 @@ def test_the_review_command_derives_a_record_from_reviewer_and_oracle_summaries(
     derived = review_noise.derive(reviewer, oracle, loaded)['derived']
     assert derived['sigma'] > 0 and record['sigma'] == derived['sigma']
     assert (record['rounds_measured'], record['build_id'], record['cases']) == (3, reviewer['side'], list(climb))
+    # The oracle's answers cover all ten references; the reviewer's cover six at most.
+    assert {counts['golden_covered_count'] for counts in record['canary_reference']['reference'].values()} == {10}
 
 
 SETTINGS = '''
