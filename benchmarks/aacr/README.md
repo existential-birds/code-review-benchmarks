@@ -145,6 +145,16 @@ Rerun in a **fresh named job**, selecting the cases you want:
   -i <case> -i <other-case> -k 1 -n 2 -r 0 --job-name <fresh-rerun-name>
 ```
 
+If the review finished and only the scoring failed, score it again without a new review.
+Harbor writes a new job and leaves the old one as it was:
+
+```sh
+.venv/bin/harbor job regrade jobs/<job> -p artifacts/aacr/<catalog> \
+  --verifier benchmarks.daydream.verifier:DaydreamVerifier --job-name <fresh-regrade-name>
+```
+
+Take `--verifier`, and a `--verifier-kwarg` for each of its `kwargs`, from the experiment the job ran.
+
 Avoid these if you want to keep what the failed run left behind:
 
 - **`harbor jobs resume`** with an error filter deletes the matching failed trials.
