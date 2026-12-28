@@ -111,14 +111,18 @@ strength_every = {strength_every}
 
 
 def report(loaded: settings.Settings, details: dict[str, Any] | None = None, **changes: Any) -> contract.StrengthReport:
-    """An adapter's passing report, its figures exactly at the limits, with ``details`` and fields changed."""
+    """An adapter's passing report, its figures exactly at the limits, with ``details`` and fields changed.
+
+    A provenance entry of None is left out."""
+    details = dict(details or {})
+    provenance = {**strength.judge_provenance(loaded.agent, prompt_hash='prompt-v1'), **details.pop('provenance', {})}
     return contract.StrengthReport(**{
         'schema_version': strength.SCHEMA_VERSION, 'agent': loaded.name, 'checked_at': '2026-12-15T00:00:00+00:00',
         'judge_slot': loaded.slot('judge'), 'verdict': 'pass', 'canary_cases': ('case-1', 'case-2'), 'thresholds': (),
         'details': {
             'mcc': 0.6, 'false_admit_rate': 0.2, 'constant_verdicts': False,
             'planted_item_check': {'passed': True}, 'mutation_check': {'passed': True},
-            'provenance': strength.judge_provenance(loaded.agent, prompt_hash='prompt-v1'), **(details or {})},
+            'provenance': {key: value for key, value in provenance.items() if value is not None}, **details},
         **changes})
 
 
@@ -230,10 +234,11 @@ OTHER_JUDGE = {'provider': 'fake', 'model': 'old-judge-0', 'effort': 'default'}
      'mcc 0.3 is below min_agreement threshold 0.6'),
     ({}, {'agent': 'another'}, "strength report agent 'another' does not match"),
     ({}, {'judge_slot': OTHER_JUDGE}, 'judge_slot'),
-    ({'provenance': {'judge_slot': OTHER_JUDGE, 'prompt_hash': 'prompt-v1'}}, {}, 'provenance.judge_slot'),
+    ({'provenance': {'judge_slot': OTHER_JUDGE}}, {}, 'provenance.judge_slot'),
     ({'provenance': {'prompt_hash': 'old'}}, {}, "prompt_hash 'old' does not match"),
-    ({'provenance': {'settings_hash': '0' * 64}, 'prompt_hash': 'prompt-v1'}, {}, "settings_hash '0000"),
-    ({'provenance': {'settings_hash': None}}, {}, 'prompt_hash is missing'),
+    ({'provenance': {'settings_hash': '0' * 64}}, {}, "settings_hash '0000"),
+    ({'provenance': {'prompt_hash': None}}, {}, 'prompt_hash is missing'),
+    ({'provenance': {'settings_hash': None}}, {}, 'settings_hash is missing'),
 ])
 def test_a_weak_or_stale_judge_fails_for_one_named_reason(tmp_path: Path, details, changes, reason) -> None:
     loaded = settings.load(write_agent(tmp_path))

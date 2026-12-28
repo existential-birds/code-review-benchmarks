@@ -335,6 +335,7 @@ def test_only_allowed_record_files_are_pushed(
     }.items():
         (run_dir / rel).parent.mkdir(parents=True, exist_ok=True)
         (run_dir / rel).write_text(json.dumps(content))
+    (run_dir / 'artifacts/iter-9-climb/trials.jsonl').write_text('{"stage": "climb"}\n{"stage": "holdout"}\n')
     # And names that are never pushed, whatever they hold.
     for rel in (
         'holdout.txt',

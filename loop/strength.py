@@ -280,26 +280,15 @@ def evaluate(
             f'provenance.judge_slot {prov["judge_slot"]!r} does not match configured judge_slot {configured_slot!r}'
         )
 
-    report_prompt_hash = prov.get('prompt_hash') if 'prompt_hash' in prov else details.get('prompt_hash')
-    expected_prompt_hash = expected_prov.get('prompt_hash')
-    if expected_prompt_hash is not None:
-        if report_prompt_hash is not None and report_prompt_hash != expected_prompt_hash:
-            failures.append(
-                f'prompt_hash {report_prompt_hash!r} does not match configured prompt_hash {expected_prompt_hash!r}'
-            )
-        elif prov and 'prompt_hash' not in prov and 'prompt_hash' not in details:
-            failures.append(
-                f'prompt_hash is missing (expected configured prompt_hash {expected_prompt_hash!r})'
-            )
-
-    report_settings_hash = prov.get('settings_hash') if 'settings_hash' in prov else details.get('settings_hash')
-    expected_settings_hash = expected_prov.get('settings_hash')
-    if expected_settings_hash is not None:
-        if report_settings_hash is not None and report_settings_hash != expected_settings_hash:
-            failures.append(
-                f'settings_hash {report_settings_hash!r} does not match configured settings_hash '
-                f'{expected_settings_hash!r}'
-            )
+    for key in ('prompt_hash', 'settings_hash'):
+        expected = expected_prov.get(key)
+        reported = prov.get(key, details.get(key))
+        if expected is None or reported == expected:
+            continue
+        if reported is None:
+            failures.append(f'{key} is missing (expected configured {key} {expected!r})')
+        else:
+            failures.append(f'{key} {reported!r} does not match configured {key} {expected!r}')
 
     constant_verdicts = bool(details.get('constant_verdicts', False))
     mcc = _lookup_metric(report, 'mcc', ('min_agreement', 'mcc'))

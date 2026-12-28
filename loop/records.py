@@ -444,6 +444,11 @@ def _validate_record_file_content(rel_posix: str, path: Path) -> None:
         data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, Mapping) or data.get('split') == 'holdout':
             raise RecordsError(f'Refusing holdout summary in run records: {rel_posix}')
+    elif len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'trials.jsonl':
+        for line in path.read_text(encoding='utf-8').splitlines():
+            data = json.loads(line) if line.strip() else {}
+            if not isinstance(data, Mapping) or data.get('stage') == 'holdout':
+                raise RecordsError(f'Refusing holdout trial record in run records: {rel_posix}')
     elif len(parts) == 5 and parts[0] == 'artifacts' and parts[2] == 'trials' and parts[4].endswith('.json'):
         data = json.loads(path.read_text(encoding='utf-8'))
         if not isinstance(data, Mapping) or data.get('stage') == 'holdout':
@@ -492,6 +497,8 @@ def _classify_allowed_rel_path(rel_posix: str, path: Path | None = None) -> str 
             _validate_record_file_content(rel_posix, path)
         return 'round_summary'
     if len(parts) == 3 and parts[0] == 'artifacts' and parts[2] == 'trials.jsonl':
+        if path is not None:
+            _validate_record_file_content(rel_posix, path)
         return 'trial_record'
     if (
         len(parts) == 5

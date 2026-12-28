@@ -14,6 +14,8 @@ def test_the_pilot_runs_each_of_its_cases_once_with_the_shared_settings(tmp_path
     pilot = load_config_source(root / 'experiments/aacr-pilot.yaml')
     config = JobConfig.model_validate(merge_config(baseline, pilot, append_paths=_APPEND_CONFIG_PATHS))
     [dataset] = pilot['datasets']
+    # Held-out cases are only for confirming a change.
+    assert not set(dataset['task_names']) & set((root / 'benchmarks/aacr/holdout.txt').read_text().split())
     for name in [*dataset['task_names'], 'unselected-case']:
         task = tmp_path / name
         (task / 'environment').mkdir(parents=True)

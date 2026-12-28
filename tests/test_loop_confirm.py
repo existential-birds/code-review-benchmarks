@@ -172,8 +172,9 @@ def test_a_failed_round_gives_no_verdict_and_the_rerun_resumes_against_the_same_
     arguments = ['--baseline', 'pinned', '--candidate', CANDIDATE]
     assert confirm.main(arguments) == 2
     out, err = capfd.readouterr()
-    assert out == '' and 'Round 2 failed (candidate-aacr-round-2-attempt-1)' in err
     here = held_out / 'confirmations' / CANDIDATE
+    assert out == '' and 'confirm.log' in err
+    assert 'Round 2 failed (candidate-aacr-round-2-attempt-1)' in (here / 'confirm.log').read_text()
     assert not (here / 'verdict.json').exists() and not (here / 'result.json').exists()
     assert not (held_out / 'confirmations/uses.json').exists() and confirm.verdict(CANDIDATE) is None
     # Started against the pinned build, it keeps that baseline.
@@ -248,7 +249,7 @@ def test_a_comparison_the_rule_cannot_make_is_counted_as_not_confirmed(held_out,
     assert confirm.uses(held_out / 'confirmations') == {'reviewbench-test': 2, 'aacr-holdout': 1}
 
 
-def test_a_held_out_case_that_fails_to_convert_once_is_not_left_out(held_out, monkeypatch):
+def test_a_held_out_case_that_fails_to_convert_once_is_neither_left_out_nor_named(held_out, monkeypatch, capfd):
     real, failures = aacr_convert.write_task, ['owner-project-3']
     def flaky(record, output, daydream, build_file, *slots):
         if aacr_convert.task_name(record) in failures:
@@ -257,13 +258,16 @@ def test_a_held_out_case_that_fails_to_convert_once_is_not_left_out(held_out, mo
         return real(record, output, daydream, build_file, *slots)
     monkeypatch.setattr(aacr_convert, 'write_task', flaky)
     harbor(monkeypatch, dict(reviewbench=GAIN, aacr=BASELINE['aacr']))
-    limits = settings.load()
-    with pytest.raises(ValueError, match="These cases failed to convert: .*owner-project-3"):
-        confirm.confirm('pinned', CANDIDATE, limits=limits)
+    assert confirm.main(['--baseline', 'pinned', '--candidate', CANDIDATE]) == 2
+    # The loop records this error and pushes it; only the log, which stays here, names the case.
+    log = Path('confirmations') / CANDIDATE / 'confirm.log'
+    out, err = capfd.readouterr()
+    assert out == '' and str(log) in err and 'owner-project-3' not in err
+    assert "These cases failed to convert: {'owner-project-3'" in (held_out / log).read_text()
     # Nothing was counted and no partial catalog stays: the next run converts every case.
     assert not (held_out / 'confirmations/uses.json').exists()
     assert not (held_out / f'confirmations/baselines/{PINNED}/aacr/catalog').exists()
-    assert confirm.confirm('pinned', CANDIDATE, limits=limits) == 'confirmed'
+    assert confirm.confirm('pinned', CANDIDATE, limits=settings.load()) == 'confirmed'
 
 
 def test_the_loop_cannot_be_pointed_at_confirmations_or_a_held_out_catalog(held_out, monkeypatch, capsys):
@@ -535,7 +539,10 @@ def test_an_isolated_confirmation_gives_the_run_one_word_once_per_candidate_unti
 def test_an_adapter_that_returns_more_than_the_word_gets_no_verdict(tmp_path):
     agent_toml, _, _, verdict_plan = _write_fake_agent(tmp_path)
     verdict_plan.write_text('{"verdict": "confirmed", "score": 0.9}\n')
-    with pytest.raises(RuntimeError, match='Confirmation verdict must be one of'):
+    with pytest.raises(RuntimeError, match='Confirmation failed') as failure:
         _isolated(tmp_path, agent_toml, 'cand-bad')
+    # Its held-out score stays in the log.
+    assert '0.9' not in str(failure.value)
+    assert 'Confirmation verdict must be one of' in (tmp_path / 'confirmations/cand-bad/confirm.log').read_text()
     assert not (tmp_path / 'confirmations/cand-bad/verdict.json').exists()
     assert not (tmp_path / 'confirmations/uses.json').exists()
