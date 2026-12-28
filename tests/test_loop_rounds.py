@@ -601,10 +601,11 @@ def test_an_interrupt_keeps_the_trials_finished_at_once_and_a_resume_runs_only_t
 
 def test_a_killed_process_loses_no_finished_trial(tmp_path):
     script = (
-        'import os, signal, sys\n'
+        'import os, signal, sys, time\n'
         'from pathlib import Path\n'
         'from test_loop_rounds import PerCaseAdapter, names, per_case\n'
-        "die = lambda case: case == 'case-04' and os.kill(os.getpid(), signal.SIGKILL)\n"
+        # The kill may land a moment late, so the case waits for it rather than finishing.
+        "die = lambda case: case == 'case-04' and (os.kill(os.getpid(), signal.SIGKILL), time.sleep(60))\n"
         'per_case(PerCaseAdapter(on_case=die), Path(sys.argv[1]), names(6))\n')
     root = Path(__file__).resolve().parents[1]
     killed = subprocess.run([sys.executable, '-c', script, str(tmp_path / 'run')], cwd=tmp_path, capture_output=True,
