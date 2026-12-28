@@ -13,6 +13,7 @@ from harbor.models.trial.config import TaskConfig, TrialConfig
 from harbor.models.trial.result import AgentInfo, ExceptionInfo, TrialResult
 from harbor.models.verifier.result import VerifierResult
 
+from benchmarks.aacr.metric import COUNTS, compute
 from benchmarks.aacr.report import RATES, report
 
 PINNED, CANDIDATE = 'p' * 40, 'c' * 40
@@ -20,12 +21,9 @@ PINNED, CANDIDATE = 'p' * 40, 'c' * 40
 
 def reward(expected, generated, matched_generated, matched_references):
     """A verifier reward as score.py writes it: one case's rates and its four counts."""
-    precision = round(matched_generated / generated, 3) if generated else 0.0
-    recall = round(matched_references / expected, 3)
-    balanced = round(2 * precision * recall / (precision + recall), 3) if precision + recall else 0.0
-    return dict(file_semantic_match_rate=precision, file_semantic_recall_rate=recall, balanced_score=balanced,
-                expected_notes=expected, generated_notes=generated, matched_generated_notes=matched_generated,
-                matched_file_semantic_notes=matched_references)
+    counts = dict(zip(COUNTS, (expected, generated, matched_generated, matched_references)))
+    pooled = compute([counts])
+    return {rate: pooled[rate] for rate in RATES} | counts
 
 
 def write_job(job: Path, catalog: Path, trials: dict, build: str, finished=True) -> Path:

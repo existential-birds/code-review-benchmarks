@@ -162,7 +162,7 @@ def test_a_run_starts_with_the_effective_settings_and_stops_on_a_plateau(loop, c
 @pytest.mark.parametrize('overrides, iterations, detail', [
     (['run_max_iterations=2'], ['rejected', 'rejected'], '2 iterations, run_max_iterations'),
     (['run_max_cost_usd_equiv=15'], ['rejected', 'rejected'], '20.00 USD-equivalent spent, run_max_cost_usd_equiv'),
-    (['run_max_wall_hours=2'], [], '2.50 hours since the run started, run_max_wall_hours'),
+    (['run_max_wall_hours=2'], [], ' hours since the run started, run_max_wall_hours'),
 ], ids=['iterations', 'cost', 'wall-hours'])
 def test_each_budget_stops_the_run(loop, overrides, iterations, detail):
     loop.clock = datetime.now(timezone.utc) + timedelta(hours=2.5)

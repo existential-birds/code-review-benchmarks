@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,10 +120,9 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private token", json.dumps(saved))
 
     async def test_an_answer_slower_than_ten_minutes_is_kept(self):
-        # Only Harbor's verifier timeout, which may be longer, limits a call. The event loop's
-        # clock jumps ahead, so a deadline of the client's own would fire.
-        loop = asyncio.get_running_loop()
-        now, ahead = loop.time, 0
+        # Only Harbor's verifier timeout, which may be longer, limits a call. The clock that
+        # the event loop and the client share jumps ahead, so a deadline of the client's own would fire.
+        now, ahead = time.monotonic, 0
 
         async def slow(_request):
             nonlocal ahead
@@ -130,7 +130,7 @@ class PiJudgeClientTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
             return json.dumps(self.success()).encode(), b""
 
-        with self.helper(self.success()), patch.object(loop, "time", lambda: now() + ahead):
+        with self.helper(self.success()), patch("time.monotonic", lambda: now() + ahead):
             self.process.communicate = slow
             self.process.kill, self.process.wait = Mock(), AsyncMock()
             response = await self.call()

@@ -192,9 +192,9 @@ def test_validation_time_grows_linearly_and_does_not_recurse() -> None:
     def seconds(n: int) -> float:
         spec, best = _chain(n), float('inf')
         for _ in range(3):
-            start = time.perf_counter()
+            start = time.process_time()  # Other processes' load doesn't count.
             report = validate_spec(spec)
-            best = min(best, time.perf_counter() - start)
+            best = min(best, time.process_time() - start)
         assert report.refusals == ()
         assert (report.nodes_checked, report.edges_checked, report.template_vars_checked) == (n, n - 1, n)
         return best
