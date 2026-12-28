@@ -5,7 +5,7 @@
 
 The ratios are upstream's own ``aggregate``. Until ``judge.py`` has judged the comments that
 matched no labelled bug, ``precision`` counts every one of them as wrong, and there is no
-``judged_precision`` or ``f1``. A null reward is a trial that produced no score.
+``judged_precision`` or ``f1``. A null or empty reward is a trial that produced no score.
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from benchmarks.validationbench.upstream.metrics import aggregate
 
 
 def compute(rewards: list[dict | None]) -> dict[str, int | float]:
-    scored = [reward for reward in rewards if reward is not None]
-    return {'total_trials': len(rewards), 'missing_trials': len(rewards) - len(scored), **aggregate(scored)}
+    metrics = aggregate(rewards)
+    return {'total_trials': len(rewards), 'missing_trials': len(rewards) - metrics['graded_trials'], **metrics}
 
 
 if __name__ == '__main__':

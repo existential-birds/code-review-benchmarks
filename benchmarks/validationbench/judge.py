@@ -14,6 +14,7 @@ are kept beside the copies, so running this again judges only what is missing.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import csv
 import json
 import os
@@ -80,7 +81,7 @@ def summarize(job: Path, trials: dict[Path, dict], staged: list[Path], judge_cod
     costs = [read['usage']['cost_usd'] for read in scored if read['usage'].get('cost_usd') is not None]
     seconds = [read['elapsed_seconds'] for read in scored if read['elapsed_seconds'] is not None]
     planned = json.loads((job / 'result.json').read_text())['n_total_trials']
-    tasks = {read['task'] for read in entries}
+    attempts = Counter(read['task'] for read in scored)
     return dict(
         row=dict(zip(COLUMNS, (
             'Daydream', f"{execution['build']['version']} · {reviewer['model']} · {reviewer['effort']}",
@@ -93,7 +94,7 @@ def summarize(job: Path, trials: dict[Path, dict], staged: list[Path], judge_cod
         unscored_trials=planned - len(scored), priced_reviews=len(costs),
         # Pull requests differ in how hard their bugs are, so a run missing any isn't comparable. Nor is one whose
         # judges failed: upstream then counts every comment they didn't reach as wrong.
-        full_run=(len(tasks) == FULL_RUN[0] and len(scored) == planned == FULL_RUN[0] * FULL_RUN[1]
+        full_run=(len(attempts) == FULL_RUN[0] and set(attempts.values()) == {FULL_RUN[1]} and len(scored) == planned
                   and judge_code == 0 and metrics.get('judged_trials') == planned))
 
 

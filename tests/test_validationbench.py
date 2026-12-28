@@ -144,8 +144,8 @@ def test_harbor_metric_pools_scored_trials_and_counts_missing_ones(tmp_path, mon
     # A different cwd exercises script imports, not an installed copy of this repo.
     monkeypatch.chdir(tmp_path)
     script = ROOT / 'benchmarks/validationbench/metric.py'
-    result = UvScript(script).compute([reward(2, 1, 4, 2), reward(1, 0, 1, 1), None])
-    assert (result['total_trials'], result['graded_trials'], result['missing_trials']) == (3, 2, 1)
+    result = UvScript(script).compute([reward(2, 1, 4, 2), reward(1, 0, 1, 1), None, {}])
+    assert (result['total_trials'], result['graded_trials'], result['missing_trials']) == (4, 2, 2)
     assert result['recall_p0p1'] == pytest.approx(1 / 2) and result['precision'] == pytest.approx(3 / 5)
     # No F1 until the unmatched comments are judged.
     assert 'f1' not in result
@@ -218,11 +218,13 @@ def test_judge_scores_copies_on_upstreams_tasks_and_leaves_the_job_alone(tmp_pat
 
 def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_results(
         tmp_path, upstream, stand_in_judge, monkeypatch, capsys):
-    monkeypatch.setattr(judge, 'FULL_RUN', (2, 1))
-    unscored = write_job(tmp_path / 'unscored', [(NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], None)], 2)
-    judge.judge(unscored, upstream, tmp_path / 'judged')
-    assert 'Greptile' not in capsys.readouterr().out
-    job = write_job(tmp_path, [(NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], reward(0, 0, 1, 0))], 2)
+    monkeypatch.setattr(judge, 'FULL_RUN', (2, 2))
+    first, second = (NAMES[0], reward(2, 1, 4, 2)), (NAMES[1], reward(0, 0, 1, 0))
+    for name, trials in {'unscored': [first, first, second, (NAMES[1], None)],
+                         'uneven': [first, first, first, second]}.items():
+        judge.judge(write_job(tmp_path / name, trials, 4), upstream, tmp_path / 'judged')
+        assert 'Greptile' not in capsys.readouterr().out
+    job = write_job(tmp_path, [first, first, second, second], 4)
     judge.judge(job, upstream, tmp_path / 'judged')
     printed = capsys.readouterr().out.splitlines()
     scores = [float(line.split(' | ')[4]) for line in printed[2:]]
@@ -232,7 +234,7 @@ def test_only_a_fully_scored_and_judged_run_is_ranked_among_the_published_result
     stand_in_judge()
     assert judge.judge(job, upstream, tmp_path / 'judged') == 3
     printed = capsys.readouterr().out
-    assert 'Greptile' not in printed and 'Not ranked' in printed and '2 comments have no verdict' in printed
+    assert 'Greptile' not in printed and 'Not ranked' in printed and '4 comments have no verdict' in printed
 
 
 def test_judge_needs_both_keys_except_to_count(tmp_path, upstream, stand_in_judge, monkeypatch):
