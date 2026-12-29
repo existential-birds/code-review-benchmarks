@@ -4,7 +4,7 @@ Upstream publishes one Harbor task per pull request. This keeps its snapshot of 
 pull request, ground truth and unchanged grader, and swaps in the pinned Daydream
 reviewer, or a candidate build, under the configured reviewer slot. The grader moves to
 its own container with a second checkout of the pull request, where ``judge.mjs`` runs it
-and upstream's precision instruction on the configured judge slot, a Pi subscription login.
+and upstream's precision instruction on ``JUDGE``, through a Pi subscription login.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ GRADER_HOSTS = 'allowed_hosts = ["api.anthropic.com"]\n'
 GRADER_KEY = '[verifier.env]\nANTHROPIC_API_KEY = "${ANTHROPIC_API_KEY}"\n'
 # The judge's subscription token goes straight to OpenAI's API.
 JUDGE_HOSTS = 'allowed_hosts = ["api.openai.com"]\n'
+# Its own judge, not the loop's: the loop's baselines and noise record are tied to the slot in agent.toml.
+JUDGE = dict(harness='pi', provider='openai', model='gpt-6.2-sol', effort='default')
 # Within the login's validity in experiments/validationbench.yaml.
 JUDGE_TIMEOUT_SEC = 2100.0
 BASE_IMAGE = (f'FROM {build.NODE_IMAGE}\n'
@@ -132,11 +134,10 @@ def configure_task(task: Path, pr: dict, image: tuple[str, dict[str, bytes], dic
 def generate_catalog(upstream: Path, output: Path, *, task_names: list[str] | None = None,
                      build_file: Path | None = None, reviewer: dict | None = None,
                      judge: dict | None = None) -> list[Path]:
-    """Every pull request, or the named ones, under the reviewer and judge slots, by default
-    those in ``adapters/review/agent.toml``."""
-    default_reviewer, default_judge = default_slots() if reviewer is None or judge is None else (None, None)
-    reviewer = slots.reviewer(reviewer if reviewer is not None else default_reviewer)
-    judge = slots.judge(judge if judge is not None else default_judge)
+    """Every pull request, or the named ones, under the reviewer slot, by default that in
+    ``adapters/review/agent.toml``, and the judge slot, by default ``JUDGE``."""
+    reviewer = slots.reviewer(reviewer if reviewer is not None else default_slots()[0])
+    judge = slots.judge(judge if judge is not None else JUDGE)
     upstream, output = Path(upstream).resolve(), Path(output).resolve()
     check_source(upstream)
     image = build.reviewer_image(build_file)

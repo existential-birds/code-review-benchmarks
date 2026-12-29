@@ -36,7 +36,8 @@ Daydream reviews on its Pi backend through OpenRouter with
 `deepseek/deepseek-v4.1-flash-1017`, `gpt-6.1-sol` judges through Pi on a ChatGPT
 subscription, and Codex with `gpt-6.2-sol` proposes. The converters bake the reviewer
 and judge slots into each catalog, so regenerate a catalog after changing them, and the
-loop compares only scores made under the same comparable slots.
+loop compares only scores made under the same comparable slots. Validation Bench isn't
+part of the loop and has a judge of its own, `gpt-6.2-sol`.
 
 ## Quick start
 
