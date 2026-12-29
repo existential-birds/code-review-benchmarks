@@ -83,7 +83,9 @@ def configure_judge(tests: Path, pr: dict, snapshot: str, instruction: str, judg
     (tests / 'Dockerfile').write_text(
         BASE_IMAGE + f'RUN npm install --global {BUN}\n'
         'COPY suite/benchmarks/pi/ /tests/suite/benchmarks/pi/\n'
-        'RUN npm ci --omit=dev --prefix /tests/suite/benchmarks/pi\n' + SNAPSHOT_STEP + snapshot + 'COPY . /tests/\n')
+        'RUN npm ci --omit=dev --prefix /tests/suite/benchmarks/pi\n' + SNAPSHOT_STEP + snapshot +
+        # The judge's agent reads the checkout as another user.
+        'RUN git config --system --add safe.directory /app\nCOPY . /tests/\n')
 
 
 def configure_task(task: Path, pr: dict, image: tuple[str, dict[str, bytes], dict], reviewer: dict,

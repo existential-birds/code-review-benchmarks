@@ -53,15 +53,17 @@ def summarize(job: Path, trials: dict[Path, dict]) -> dict:
     if len(judges) != 1:
         raise ValueError(f'{job} needs one judge, not {sorted(judges)}')
     metrics = aggregate(read['reward'] for read in scored.values())
-    execution = json.loads((next(iter(scored)) / 'agent/execution.json').read_text())
-    reviewer = execution['reviewer']
+    executions = [json.loads((trial / 'agent/execution.json').read_text()) for trial in scored]
+    reviewer = executions[0]['reviewer']
+    if any(execution['reviewer'] != reviewer for execution in executions):
+        raise ValueError(f'{job} needs one reviewer slot')
     costs = [read['usage']['cost_usd'] for read in scored.values() if read['usage'].get('cost_usd') is not None]
     seconds = [read['elapsed_seconds'] for read in scored.values() if read['elapsed_seconds'] is not None]
     planned = json.loads((job / 'result.json').read_text())['n_total_trials']
     attempts = Counter(read['task'] for read in scored.values())
     return dict(
         row=dict(zip(COLUMNS, (
-            'Daydream', f"{execution['build']['version']} · {reviewer['model']} · {reviewer['effort']}",
+            'Daydream', f"{executions[0]['build']['version']} · {reviewer['model']} · {reviewer['effort']}",
             _percent(metrics.get('recall_p0p1')), _percent(metrics.get('judged_precision')), _percent(metrics.get('f1')),
             # Over the reviews that reported a cost, as upstream averages it.
             round(statistics.fmean(costs), 4) if costs else None,

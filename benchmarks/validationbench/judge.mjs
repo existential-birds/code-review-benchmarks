@@ -5,7 +5,7 @@
 // request's code by a Pi agent, with upstream's instruction. The reward is written last, so a review
 // whose judge failed partway has no score rather than a low one.
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { SDK_VERSION, completeJudge, failure, judgeSlot, openJudge, safeFailure } from '../pi/pi_judge.mjs';
@@ -18,9 +18,16 @@ const CLAIMS_PER_SESSION = 15;
 const REAL_SEVERITIES = ['p0', 'p1', 'p2'];
 const SEVERITIES = [...REAL_SEVERITIES, 'p3'];
 
+// A failure whose message is this file's own, so it is safe to log.
+class JudgingError extends Error {}
+
 // The JSON object in a reply that may wrap it in prose or a code fence.
 function jsonIn(text) {
-  return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  try {
+    return JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
+  } catch {
+    throw new JudgingError('not valid JSON');
+  }
 }
 
 // Answers the grader's Messages API requests with the Pi judge. The grader retries what fails.
@@ -56,7 +63,7 @@ async function grade(runtime, judge, usage, directory) {
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${server.address().port}` },
     });
     const code = await new Promise((resolve, reject) => grader.on('error', reject).on('exit', resolve));
-    if (code !== 0) throw new Error(`The grader exited with ${code}`);
+    if (code !== 0) throw new JudgingError(`The grader exited with ${code}`);
   } finally {
     server.close();
   }
@@ -83,14 +90,14 @@ export function precisionPrompt(instruction, pr, claims) {
 export function readJudgments(text, claims) {
   const { judgments } = jsonIn(text ?? '');
   if (!Array.isArray(judgments) || judgments.length !== claims.length) {
-    throw new Error(`expected exactly ${claims.length} judgments`);
+    throw new JudgingError(`expected exactly ${claims.length} judgments`);
   }
   return claims.map(({ id }) => {
     const judgment = judgments.find((candidate) => candidate?.id === id);
-    if (!judgment) throw new Error(`no judgment for ${id}`);
+    if (!judgment) throw new JudgingError(`no judgment for ${id}`);
     if (typeof judgment.real !== 'boolean' || typeof judgment.onDiff !== 'boolean'
         || !SEVERITIES.includes(judgment.severity) || typeof judgment.reasoning !== 'string') {
-      throw new Error(`${id} needs boolean real and onDiff, a severity of ${SEVERITIES.join(', ')}, and reasoning`);
+      throw new JudgingError(`${id} needs boolean real and onDiff, a severity of ${SEVERITIES.join(', ')}, and reasoning`);
     }
     return judgment;
   });
@@ -117,6 +124,15 @@ export async function askJudge(session, prompt, claims) {
   }
 }
 
+// Pull requests and comments are untrusted, so what they talk the agent into running runs as a user
+// that can read the checkout but not the judge's login, and can write neither scores nor code.
+export function asNobody({ command, cwd }) {
+  return {
+    command: 'exec setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs bash -c "$JUDGE_COMMAND"',
+    cwd, env: { PATH: process.env.PATH, HOME: '/tmp', JUDGE_COMMAND: command },
+  };
+}
+
 // An agent that reads the checkout, and takes nothing from it: no project instructions, skills or extensions.
 async function openSession(pi, runtime, judge) {
   const agentDir = '/tmp/judge-agent';
@@ -130,7 +146,9 @@ async function openSession(pi, runtime, judge) {
   if (!model) throw failure('runtime', 'Pinned judge model unavailable');
   const { session } = await pi.createAgentSession({
     cwd: REPOSITORY, agentDir, settingsManager, resourceLoader, modelRuntime: runtime, model,
-    tools: ['read', 'bash', 'grep', 'ls'], sessionManager: pi.SessionManager.inMemory(REPOSITORY),
+    // Pi's other tools run inside this process, as root.
+    tools: ['bash'], customTools: [pi.createBashToolDefinition(REPOSITORY, { spawnHook: asNobody })],
+    sessionManager: pi.SessionManager.inMemory(REPOSITORY),
     ...(judge.effort === 'default' ? {} : { thinkingLevel: judge.effort }),
   });
   return session;
@@ -140,11 +158,17 @@ async function main() {
   const json = async (path) => JSON.parse(await readFile(path, 'utf8'));
   const judge = judgeSlot(await json('/tests/judge.json'));
   const { pi, runtime } = await openJudge();
+  await mkdir(OUTPUT, { recursive: true });
+  // Closes the scores to the agent's user. The folder below is shared from the host, and Docker on macOS
+  // ignores the modes there.
+  await chmod('/logs', 0o700);
   const matching = [];
   await grade(runtime, judge, matching, '/tmp/grade');
+  const grading = await json('/tmp/grade/grading.json');
+  const reward = await json('/tmp/grade/reward.json');
   // The agent below judges comments without the labelled bugs in reach.
   await rm(GROUND_TRUTH);
-  const grading = await json('/tmp/grade/grading.json');
+  await rm('/tmp/grade', { recursive: true });
   const claims = grading.unmatchedComments.map((comment, index) => ({ ...comment, id: `c${index + 1}` }));
   const instruction = await readFile('/tests/precision.md', 'utf8');
   const pr = await json('/tests/pr.json');
@@ -159,7 +183,6 @@ async function main() {
       session.dispose();
     }
   }
-  await mkdir(OUTPUT, { recursive: true });
   await writeFile(`${OUTPUT}/grading.json`, JSON.stringify({
     ...grading,
     precisionJudgments: claims.map((claim, index) => (
@@ -167,7 +190,7 @@ async function main() {
     judge: { ...judge, sdk_version: SDK_VERSION, matching_usage: matching, precision_usage: sessions },
   }, null, 2));
   await writeFile(`${OUTPUT}/reward.json`, JSON.stringify({
-    ...await json('/tmp/grade/reward.json'),
+    ...reward,
     judged_true_positives: judgments.filter(isRealBug).length, unjudged_comments: 0,
   }));
 }
@@ -176,8 +199,8 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   try {
     await main();
   } catch (error) {
-    // SDK errors can carry request details, so only their category is logged.
-    console.error('Judging failed:', error?.category || error?.code ? safeFailure(error) : error.message);
+    // Anything but this file's own and system errors can carry request details, so only its category is logged.
+    console.error('Judging failed:', error instanceof JudgingError || error?.syscall ? error.message : safeFailure(error));
     process.exitCode = 1;
   }
 }

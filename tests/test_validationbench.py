@@ -82,6 +82,9 @@ def test_task_reviews_upstreams_snapshot_and_isolates_the_grader(tmp_path, upstr
     assert (tests / 'ground_truth.json').read_bytes() == (upstream / 'tasks' / NAMES[0] / 'tests/ground_truth.json').read_bytes()
     assert convert.SNAPSHOT_STEP + SNAPSHOT in (tests / 'Dockerfile').read_text() and (tests / 'snapshot.sh').is_file()
     assert json.loads((tests / 'judge.json').read_text()) == JUDGE
+    # What the container runs is there: its script, and the Pi judge the script imports.
+    script = tests / Path((tests / 'test.sh').read_text().split()[-1]).relative_to('/tests')
+    assert script.name == 'judge.mjs' and script.is_file() and (script.parent / '../pi/pi_judge.mjs').is_file()
     # Upstream's instruction, but the verdicts are the reply.
     assert (tests / 'precision.md').read_text() == (
         'Judge @TITLE@ @DESCRIPTION@.\nReply with only a JSON object giving exactly one judgment per comment.\n@CLAIMS@\n')
@@ -192,7 +195,7 @@ def printed_rows(printed: str) -> list[dict]:
             for line in printed.splitlines()[2:] if line.startswith('| ')]
 
 
-def test_report_scores_a_job_and_refuses_mixed_builds_or_judges(tmp_path, capsys):
+def test_report_scores_a_job_and_refuses_mixed_builds_judges_or_reviewers(tmp_path, capsys):
     job = write_job(tmp_path, [FIRST, SECOND, (NAMES[1], None)], 4)
     summary = report.report(job, tmp_path / 'reports')
     assert json.loads((tmp_path / 'reports/run.json').read_text()) == summary
@@ -205,11 +208,14 @@ def test_report_scores_a_job_and_refuses_mixed_builds_or_judges(tmp_path, capsys
     assert [row['reviewer'] for row in printed_rows(printed)] == ['Daydream'] and 'Not ranked' in printed
     assert '2 of 4 planned reviews have no score' in printed and 'openai/gpt-6.1-sol@high' in printed
     for name, old, new, message in (('verifier/grading.json', 'gpt-6.1-sol', 'gpt-6.2-sol', 'needs one judge'),
-                                    ('agent/execution.json', 'd' * 40, 'e' * 40, 'needs one Daydream build')):
-        path = next(job.glob(f'*/{name}'))
-        path.write_text(path.read_text().replace(old, new))
+                                    ('agent/execution.json', 'd' * 40, 'e' * 40, 'needs one Daydream build'),
+                                    ('agent/execution.json', PI['model'], 'other/model', 'needs one reviewer slot')):
+        path = next(job.glob(f'{NAMES[0]}__*/{name}'))
+        original = path.read_text()
+        path.write_text(original.replace(old, new))
         with pytest.raises(ValueError, match=message):
             report.report(job, tmp_path / 'reports')
+        path.write_text(original)
 
 
 def test_only_a_fully_scored_run_is_ranked_among_the_published_results(tmp_path, monkeypatch, capsys):
