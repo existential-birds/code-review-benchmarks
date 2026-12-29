@@ -4,7 +4,7 @@ Measures Daydream on [Validation Bench](https://github.com/greptileai/validation
 v0.1, Greptile's benchmark of 168 merged pull requests labelled with the 1,046 bugs they
 introduced. Upstream publishes each pull request as a
 [Harbor](https://github.com/harbor-framework/harbor) task. Daydream reviews it in a
-sandbox, and this suite's own judge, `gpt-6.1-sol` on your ChatGPT subscription, scores the
+sandbox, and `gpt-6.2-sol` on your ChatGPT subscription scores the
 review with upstream's grader, prompts and formulas. No API key is needed for scoring.
 
 ## What the scores mean

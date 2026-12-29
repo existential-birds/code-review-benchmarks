@@ -149,8 +149,8 @@ Together they hold 87 reference findings:
 | Area | Validation Bench | This suite |
 |---|---|---|
 | Matching, thresholds and formulas | — | Unchanged |
-| Matching model | Claude Sonnet 5.5 at low effort, with its answer's JSON schema enforced | `gpt-6.1-sol` on a ChatGPT subscription, with the schema given in the prompt |
-| Precision judges | Claude Opus 5.5 in Claude Code and GPT-6.2 Sol in Codex, both at high effort, which must agree | `gpt-6.1-sol` at Pi's default effort, as a Pi agent |
+| Matching model | Claude Sonnet 5.5 at low effort, with its answer's JSON schema enforced | `gpt-6.2-sol` on a ChatGPT subscription, with the schema given in the prompt |
+| Precision judges | Claude Opus 5.5 in Claude Code and GPT-6.2 Sol in Codex, both at high effort, which must agree | `gpt-6.2-sol` at Pi's default effort, as a Pi agent |
 | Precision instruction | Verdicts written to a file | The same, except that the verdicts are the reply |
 | Repeated comments | The same comment on a pull request is judged once | Judged once per review |
 | Reviewer | Commercial reviewers, Claude Code, Codex and Gemini CLI | Daydream's committed review under its default profile. Every finding is sent, without a severity, which no score reads |
