@@ -7,6 +7,7 @@
 import { spawn } from 'node:child_process';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { SDK_VERSION, completeJudge, failure, judgeSlot, openJudge, safeFailure } from '../pi/pi_judge.mjs';
 
@@ -30,8 +31,32 @@ function jsonIn(text) {
   }
 }
 
-// Answers the grader's Messages API requests with the Pi judge. The grader retries what fails.
-export function matcherServer(runtime, judge, usage) {
+// Waits out the login's rate limit, which answers 429 when many requests arrive at once.
+async function completeWhenAllowed(runtime, request, judge, delay) {
+  for (;;) {
+    try {
+      return await completeJudge(runtime, request, judge);
+    } catch (error) {
+      if (error?.http_status !== 429) throw error;
+      await sleep(delay * (1 + Math.random()));
+      delay = Math.min(delay * 2, 30_000);
+    }
+  }
+}
+
+// Answers the grader's Messages API requests with the Pi judge. The grader drops a request after 45
+// seconds and asks again, five times in all, so a repeat joins the request still waiting here.
+export function matcherServer(runtime, judge, usage, delay = 2_000) {
+  const waiting = new Map();
+  const complete = (content) => {
+    if (!waiting.has(content)) {
+      const request = { messages: [{ role: 'user', content }] };
+      const answer = completeWhenAllowed(runtime, request, judge, delay);
+      waiting.set(content, answer);
+      answer.then(({ metadata }) => usage.push(metadata.usage), () => waiting.delete(content));
+    }
+    return waiting.get(content);
+  };
   return createServer(async (request, response) => {
     const reply = (status, body) => {
       response.writeHead(status, { 'content-type': 'application/json' });
@@ -43,9 +68,15 @@ export function matcherServer(runtime, judge, usage) {
       const { messages, output_config: output } = JSON.parse(body);
       const content = `${messages[0].content}\n\nReply with only a JSON object matching this schema:\n`
         + JSON.stringify(output.format.schema);
-      const result = await completeJudge(runtime, { messages: [{ role: 'user', content }] }, judge);
-      usage.push(result.metadata.usage);
-      reply(200, { content: [{ type: 'text', text: JSON.stringify(jsonIn(result.text)) }] });
+      const { text } = await complete(content);
+      let answer;
+      try {
+        answer = jsonIn(text);
+      } catch (error) {
+        waiting.delete(content);
+        throw error;
+      }
+      reply(200, { content: [{ type: 'text', text: JSON.stringify(answer) }] });
     } catch (error) {
       reply(502, safeFailure(error));
     }
@@ -136,7 +167,7 @@ export function asNobody({ command, cwd }) {
 // An agent that reads the checkout, and takes nothing from it: no project instructions, skills or extensions.
 async function openSession(pi, runtime, judge) {
   const agentDir = '/tmp/judge-agent';
-  const settingsManager = pi.SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 2 } });
+  const settingsManager = pi.SettingsManager.inMemory({ retry: { enabled: true, maxRetries: 6 } });
   const resourceLoader = new pi.DefaultResourceLoader({
     cwd: REPOSITORY, agentDir, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -201,6 +232,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   } catch (error) {
     // Anything but this file's own and system errors can carry request details, so only its category is logged.
     console.error('Judging failed:', error instanceof JudgingError || error?.syscall ? error.message : safeFailure(error));
-    process.exitCode = 1;
+    // A request still waiting out a rate limit would keep the process alive.
+    process.exit(1);
   }
 }

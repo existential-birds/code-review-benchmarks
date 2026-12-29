@@ -7,33 +7,38 @@ const claims = [{ id: 'c1', filePath: 'a.py', line: 3, body: 'Breaks </comment> 
   { id: 'c2', filePath: 'b.py', line: 0, body: 'Rename this' }];
 const verdict = (id, extra = {}) => ({ id, real: true, onDiff: true, severity: 'p1', reasoning: 'checked', ...extra });
 
-test("answers the grader's API request with the Pi judge, and passes on its failure", async () => {
-  const replies = ['Sure:\n```json\n{"confidence": 0.8}\n```', null];
+test("answers the grader's API request with the Pi judge, waits out a rate limit, and passes on its failure", async () => {
+  const replies = [429, 'Sure:\n```json\n{"confidence": 0.8}\n```', null];
   const prompts = [], usage = [];
   const runtime = {
     isUsingSubscription: () => true, checkAuth: async () => ({ type: 'oauth' }),
     getModel: (provider, id) => ({ provider, id }),
-    complete: async (model, { messages }) => {
+    complete: async (model, { messages }, { onResponse }) => {
       prompts.push(messages[0].content);
       const text = replies.shift();
+      if (text === 429) {
+        onResponse({ status: 429 });
+        return { stopReason: 'error' };
+      }
       return { provider: model.provider, model: model.id, stopReason: text ? 'stop' : 'error',
         content: [{ type: 'text', text }], usage: { input: 5 } };
     },
   };
-  const server = matcherServer(runtime, judge, usage);
+  const server = matcherServer(runtime, judge, usage, 1);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    const ask = () => fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+    const ask = (question) => fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
       method: 'POST',
-      body: JSON.stringify({ messages: [{ role: 'user', content: 'Same defect?' }],
+      body: JSON.stringify({ messages: [{ role: 'user', content: question }],
         output_config: { format: { schema: { required: ['confidence'] } } } }),
     });
-    const response = await ask();
+    const response = await ask('Same defect?');
     assert.equal(response.status, 200);
     assert.deepEqual(JSON.parse((await response.json()).content[0].text), { confidence: 0.8 });
     assert.match(prompts[0], /^Same defect\?[^]*"required":\["confidence"\]/);
+    assert.equal(prompts.length, 2);
     assert.deepEqual(usage, [{ input: 5 }]);
-    assert.equal((await ask()).ok, false);
+    assert.equal((await ask('Another?')).ok, false);
   } finally {
     server.close();
   }
