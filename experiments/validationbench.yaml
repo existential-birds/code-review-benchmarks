@@ -6,6 +6,20 @@ n_concurrent_trials: 1
 retry:
   # As upstream runs reviewers: a review that fails is retried, never scored as finding nothing.
   max_retries: 2
+  # A retry deletes the review, so one that finished is never retried for its scoring: these are
+  # Harbor's own exclusions and a judge login that can't be used.
+  exclude_exceptions:
+    - AgentTimeoutError
+    - VerifierTimeoutError
+    - RewardFileNotFoundError
+    - RewardFileEmptyError
+    - VerifierOutputParseError
+    - ApiUsageLimitError
+    - AgentSafetyRefusalError
+    - AgentAuthenticationError
+    - ModelNotFoundError
+    - UnsupportedModelParametersError
+    - JudgeLoginError
 agents:
   - import_path: benchmarks.daydream.agent:DaydreamAgent
     kwargs:
@@ -14,9 +28,10 @@ agents:
     env:
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
 verifier:
-  # Upstream's grader, in its own container. The task hands it ANTHROPIC_API_KEY, read from
-  # where harbor run starts.
-  import_path: benchmarks.daydream.verifier:CompletedReviewVerifier
+  import_path: benchmarks.daydream.verifier:DaydreamVerifier
+  kwargs:
+    # The task's 35-minute verifier timeout plus five minutes' margin; see reviewbench.yaml.
+    min_judge_validity_sec: 2400
 environment:
   type: docker
   delete: true

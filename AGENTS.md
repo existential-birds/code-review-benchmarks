@@ -31,5 +31,5 @@ Tracked skills live in `.agents/skills/`, linked from `.claude/skills/`.
   [Add an agent](docs/loop-add-an-agent.md), [Noise measurement](docs/loop-noise.md),
   [Graph spec](docs/loop-spec.md), and [Glossary](GLOSSARY.md).
 - **Verification**: Run `make test` (`ruff`, `mypy --strict loop/contract.py`,
-  `mypy --strict loop_spec`, `pytest tests`, `node --test tests/pi_judge.test.mjs`) and
+  `mypy --strict loop_spec`, `pytest tests`, `node --test tests/*.test.mjs`) and
   `python -m loop conformance --agent <path>` when touching adapters or loop contracts.

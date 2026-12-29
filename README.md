@@ -15,10 +15,9 @@ findings. The benchmarks are
 [AACR-Bench](benchmarks/aacr/README.md), [ReviewBench](benchmarks/reviewbench/README.md)
 and [Validation Bench](benchmarks/validationbench/README.md).
 
-Scores are precision, recall and their F1, pooled across review cases. AACR-Bench and
-ReviewBench scores aren't comparable with those benchmarks' published results, because the
-judge differs. Validation Bench runs its publisher's own judges, to compare Daydream with
-the published reviewers. See [score equivalence](docs/citing.md#score-equivalence).
+Scores are precision, recall and their F1, pooled across review cases. They aren't
+comparable with the benchmarks' published results, because the judge differs.
+See [score equivalence](docs/citing.md#score-equivalence).
 
 Every benchmark runs the one Daydream build pinned in
 [`benchmarks/daydream/build.json`](benchmarks/daydream/build.json), currently the
@@ -70,8 +69,8 @@ not copies ([what each container sees](benchmarks/aacr/README.md#logins)). Add
 The [AACR guide](benchmarks/aacr/README.md) covers full runs, reruns and reading
 results. The [ReviewBench guide](benchmarks/reviewbench/README.md) runs the same
 reviewer and logins on ReviewBench's pull requests. The
-[Validation Bench guide](benchmarks/validationbench/README.md) runs it on Validation
-Bench's, and needs Anthropic and OpenAI API keys for the judges.
+[Validation Bench guide](benchmarks/validationbench/README.md) runs them on Validation
+Bench's.
 
 To tune Daydream or any other adapter with the general loop, which proposes changes,
 scores them on dev cases and confirms kept ones on held-out, see [Run the loop](docs/loop.md).

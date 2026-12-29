@@ -3,9 +3,8 @@
 # ///
 """Pool scored Validation Bench rewards into one metric; Harbor runs this as a uv script.
 
-The ratios are upstream's own ``aggregate``. Until ``judge.py`` has judged the comments that
-matched no labelled bug, ``precision`` counts every one of them as wrong, and there is no
-``judged_precision`` or ``f1``. A null or empty reward is a trial that produced no score.
+The ratios are upstream's own ``aggregate``. ``precision`` counts every comment that matched no
+labelled bug as wrong; ``judged_precision`` and ``f1`` count those the judge found real. A null or empty reward is a trial that produced no score.
 """
 from __future__ import annotations
 

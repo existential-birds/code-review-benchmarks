@@ -135,17 +135,23 @@ export async function requirePinnedRuntime() {
   }
 }
 
+// The pinned SDK, and its runtime on the login the verifier uploaded.
+export async function openJudge() {
+  await requirePinnedRuntime();
+  const pi = await import('@earendil-works/pi-coding-agent');
+  const runtime = await pi.ModelRuntime.create({
+    authPath: '/run/judge-pi/auth.json', modelsPath: null, allowModelNetwork: false,
+  });
+  return { pi, runtime };
+}
+
 async function main() {
   try {
-    await requirePinnedRuntime();
     let input = '';
     for await (const chunk of process.stdin) input += chunk;
     const request = JSON.parse(input);
     const judge = process.argv[2] ? JSON.parse(process.argv[2]) : DEFAULT_JUDGE;
-    const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
-    const runtime = await ModelRuntime.create({
-      authPath: '/run/judge-pi/auth.json', modelsPath: null, allowModelNetwork: false,
-    });
+    const { runtime } = await openJudge();
     process.stdout.write(JSON.stringify(await completeJudge(runtime, request, judge)) + '\n');
   } catch (error) {
     process.stdout.write(JSON.stringify({ ok: false, error: safeFailure(error) }) + '\n');
