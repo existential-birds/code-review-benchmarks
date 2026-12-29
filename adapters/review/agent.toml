@@ -275,7 +275,7 @@ check_cases = [
 [harness]
 layout = "external_repo"
 location = "https://github.com/existential-birds/daydream"
-baseline_commit = "5cfc1182739e4b1aa53d0d91e04f911d150fa4f9"
+baseline_commit = "98a2d2e0a212283cb2223a6077f6ccdf66e8786d"
 editable_paths = ["daydream/", "tests/"]
 protected_paths = [
     "Makefile",
