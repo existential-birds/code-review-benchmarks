@@ -56,7 +56,7 @@ https://github.com/existential-birds/code-review-benchmarks
 | [`benchmarks/reviewbench/upstream/metric.py`](../benchmarks/reviewbench/upstream/metric.py) | ReviewBench `scripts/harbor/metric.py`, unchanged | [MIT](../benchmarks/reviewbench/upstream/LICENSE) |
 | ReviewBench tasks, golden findings and judge | ReviewBench's exporter, run at conversion and not stored here | [MIT](../benchmarks/reviewbench/upstream/LICENSE) |
 | [`benchmarks/validationbench/upstream/metrics.py`](../benchmarks/validationbench/upstream/metrics.py) | Validation Bench `judge/`, unchanged | [Apache-2.0](../benchmarks/validationbench/upstream/LICENSE) |
-| Validation Bench tasks, ground truth, grader and judges | Validation Bench's checkout, read at conversion and judging and not stored here | Apache-2.0 for code, CC BY 4.0 for data |
+| Validation Bench tasks, ground truth, grader and precision instruction | Validation Bench's checkout, read at conversion and not stored here | Apache-2.0 for code, CC BY 4.0 for data |
 | [`benchmarks/validationbench/published.csv`](../benchmarks/validationbench/published.csv) | Scores published at [validationbench.com](https://validationbench.com/#results) | Greptile's published results |
 | Repository contexts in generated tasks | Each reviewed project, not stored here | Each project's license |
 | [`.agents/skills/test-audit/`](../.agents/skills/test-audit/) | Adapted in part from [OpenClaw](https://github.com/openclaw/openclaw)'s test-audit guidance | [MIT](../.agents/skills/test-audit/LICENSE) |
@@ -140,7 +140,7 @@ Together they hold 87 reference findings:
 
 | Input | Value |
 |---|---|
-| Tasks, ground truth, grader and judges | [`greptileai/validation-bench`](https://github.com/greptileai/validation-bench) v0.1.0 at `96e5d54709397244b9b21899fdb4e7fa8e823dd3` |
+| Tasks, ground truth, grader and precision instruction | [`greptileai/validation-bench`](https://github.com/greptileai/validation-bench) v0.1.0 at `96e5d54709397244b9b21899fdb4e7fa8e823dd3` |
 | Review cases | All 168 pull requests, with 1,046 labelled bugs |
 | Repository contexts | GitHub, fetched by upstream's own snapshot script when each task image builds |
 
@@ -148,26 +148,28 @@ Together they hold 87 reference findings:
 
 | Area | Validation Bench | This suite |
 |---|---|---|
-| Matching, judging, prompts, models and formulas | — | Unchanged |
+| Matching, thresholds and formulas | — | Unchanged |
+| Matching model | Claude Sonnet 5.5 at low effort, with its answer's JSON schema enforced | `gpt-6.1-sol` on a ChatGPT subscription, with the schema given in the prompt |
+| Precision judges | Claude Opus 5.5 in Claude Code and GPT-6.2 Sol in Codex, both at high effort, which must agree | `gpt-6.1-sol` at Pi's default effort, as a Pi agent |
+| Precision instruction | Verdicts written to a file | The same, except that the verdicts are the reply |
+| Repeated comments | The same comment on a pull request is judged once | Judged once per review |
 | Reviewer | Commercial reviewers, Claude Code, Codex and Gemini CLI | Daydream's committed review under its default profile. Every finding is sent, without a severity, which no score reads |
 | Review image | Debian bookworm with Node 22, Claude Code and Codex | Debian trixie with Node 24 and Daydream. The pull request's files are the same, but keep their committed line endings |
 | Grafted history | For 64 pull requests, a Git replacement ref puts the head on its merge base | The graft commit is checked out instead, since Daydream ignores replacement refs. The tree and diff are the same |
 | Review network | Web search allowed and GitHub blocked, where upstream controlled it | The reviewer's model API only |
 | Review limits | 6,000 seconds, 2 CPUs and 4 GB | 6,000 seconds, 4 CPUs and 8 GB |
 | Grader container | The reviewer's own | A separate one, which starts only after Daydream finishes |
-| Harbor | 0.30.0 | This suite's pin for reviews and grading, 0.30.0 for the precision judges |
+| Harbor | 0.30.0 | This suite's pin |
 
 ## Score equivalence
 
-Validation Bench scores here use the published results' grader, judges and formulas, so
-they are meant to be read beside them after a full run. Greptile lists only reviewers it
-runs itself, and hasn't checked these.
+Scores here aren't comparable with any of the three benchmarks' published results, and no
+run has been checked against them, because a different judge can change which findings
+match. ReviewBench's leaderboard and public dataset use a Claude Opus 5 judge, AACR-Bench's
+results come from its own pipeline, and Validation Bench uses three Claude and GPT models.
+Its report still lists the published rows beside a full run's, as a guide. Greptile lists
+only reviewers it runs itself, and hasn't checked these scores.
 
-AACR-Bench and ReviewBench scores here aren't comparable with those benchmarks' published
-results, and no run has been checked against them. ReviewBench's leaderboard and public dataset use
-a Claude Opus 5 judge, AACR-Bench's results come from its own pipeline, and a
-different judge can change which findings match.
-
-For those two, compare scores only between runs of this suite with the same review cases and
+Compare scores only between runs of this suite with the same review cases and
 scoring settings. The one checked claim is that the imported evaluator matches the
 pinned AACR source apart from the changes listed above.

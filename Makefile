@@ -40,7 +40,7 @@ help:
 	@echo 'make setup               Build the pinned Daydream and install the suite into .venv'
 	@echo 'make aacr-source         Fetch the pinned AACR-Bench into $(SRC)/aacr-bench'
 	@echo 'make reviewbench-source  Fetch the pinned ReviewBench into $(SRC)/ReviewBench'
-	@echo 'make validation-bench-source  Fetch the pinned Validation Bench into $(SRC)/validation-bench, and install its judge'
+	@echo 'make validation-bench-source  Fetch the pinned Validation Bench into $(SRC)/validation-bench'
 	@echo 'make test                Lint and run the tests'
 
 quickstart: prereqs $(QUICKSTART)/catalog.json
@@ -62,7 +62,7 @@ test: $(SETUP) $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT)
 	$(PY) -m mypy --strict loop/contract.py
 	$(PY) -m mypy --strict loop_spec
 	$(PY) -m pytest tests -q
-	node --test tests/pi_judge.test.mjs
+	node --test tests/*.test.mjs
 
 prereqs:
 	@docker info >/dev/null 2>&1 || { echo 'Docker is not running.'; exit 1; }
@@ -99,9 +99,6 @@ $(SRC)/.ReviewBench-$(REVIEWBENCH_COMMIT):
 	npm ci --prefix $(SRC)/ReviewBench
 	touch $@
 
-# Its judge pins a later Harbor than this suite, so it gets its own environment.
 $(SRC)/.validation-bench-$(VALIDATION_BENCH_COMMIT):
 	$(call fetch,https://github.com/greptileai/validation-bench,$(VALIDATION_BENCH_COMMIT),validation-bench)
-	uv venv --clear --quiet --python 3.14 .cache/validation-bench-judge
-	uv pip install --python .cache/validation-bench-judge/bin/python $(SRC)/validation-bench/harness $(SRC)/validation-bench/judge
 	touch $@
